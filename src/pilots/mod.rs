@@ -154,7 +154,8 @@ pub fn antigravity_plugin_files(cfg: &Config, bin: &str) -> BTreeMap<String, Val
         (format!("{}/hooks.json", AGY_PLUGIN), json!({
             "sortie-lock": {"PreToolUse": [hgrp(Some(AGY_PRETOOL_MATCHER), mk_cmd(bin, &["gate", "pretool"], false), 30)]},
             "hot-index": {"PostToolUse": [hgrp(Some(AGY_POSTTOOL_MATCHER), mk_cmd(bin, &["gate", "posttool"], false), 10)]},
-            "prompt-router": {"PreInvocation": [hgrp(None, mk_cmd(bin, &["gate", "prompt"], false), 10)]},
+            // SessionStart / PreInvocation / PostInvocation / Stop take handlers flat under the event key; one nested under `hooks` makes Antigravity drop the whole plugin hook file (2026-12-04).
+            "prompt-router": {"PreInvocation": [{"type": "command", "command": mk_cmd(bin, &["gate", "prompt"], false), "timeout": 10}]},
             "boot-panel": {"SessionStart": [{"type": "command", "command": mk_cmd(bin, &["--root", &root, "status", "--emit", "antigravity"], false), "timeout": 30}]}
         })),
     ])
@@ -251,6 +252,7 @@ pub fn audit_pilot(cfg: &Config, pilot: PilotKind) -> PilotAudit {
             if std::fs::read_to_string(&cfg_p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.pointer("/plugins/entryplug/enabled").and_then(|b| b.as_bool())) == Some(false) {
                 issues.push(format!("entryplug plugin is disabled in {}", util::posix_str(&cfg_p)));
             }
+            if val.as_object().into_iter().flat_map(|g| g.values()).any(|grp| ["SessionStart", "PreInvocation", "PostInvocation", "Stop"].iter().any(|ev| grp.get(*ev).and_then(|v| v.as_array()).map(|a| a.iter().any(|h| h.get("command").and_then(|c| c.as_str()).is_none())).unwrap_or(false))) { issues.push("antigravity hooks.json nests a SessionStart/PreInvocation/PostInvocation/Stop handler under `hooks`: Antigravity then loads none of the plugin's hooks (run plug init --pilot antigravity)".into()); }
             let rm = |p: &str, t: &str| Regex::new(p).map(|r| r.is_match(t)).unwrap_or(false);
             let bash: Vec<_> = cfg.outbound.iter().filter(|r| rm(&r.tool, "Bash")).collect();
             for t in ["run_command", "send_command_input"] { if !bash.is_empty() && !bash.iter().all(|r| rm(&r.tool, t)) { issues.push(format!("plug.yaml outbound shell rules missing {}", t)); } }

@@ -294,6 +294,26 @@ fn v2_unified_diff_apply_exact_matcher_drift_and_worktree_locks() {
         assert!(so.contains("PATTERN ORANGE") && so.contains("[NG] Sortie lock"), "1-char drift in {} did not flip status orange:\n{}", rel, so);
         fs::write(&p, orig).unwrap();
     }
+
+    // 3b. (2026-12-04) Antigravity takes SessionStart / PreInvocation / PostInvocation / Stop handlers flat under the event key.
+    // One handler nested under `hooks` there and it loads none of the plugin's hooks: no gate, no boot panel, no telemetry row, with `plug status` still green.
+    let agy_p = root.join(".agents/plugins/entryplug/hooks.json");
+    let agy_orig = fs::read_to_string(&agy_p).unwrap();
+    let agy_v: Value = serde_json::from_str(&agy_orig).unwrap();
+    for (grp, ev) in [("prompt-router", "PreInvocation"), ("boot-panel", "SessionStart")] {
+        let hs = agy_v[grp][ev].as_array().unwrap_or_else(|| panic!("{} {} missing", grp, ev));
+        assert!(!hs.is_empty() && hs.iter().all(|h| h["type"] == "command" && h["command"].is_string() && h.get("hooks").is_none()), "{} {} is not a flat handler list: {}", grp, ev, agy_v[grp][ev]);
+    }
+    for (grp, ev) in [("sortie-lock", "PreToolUse"), ("hot-index", "PostToolUse")] {
+        assert!(agy_v[grp][ev].as_array().unwrap().iter().all(|g| g["matcher"].is_string() && g["hooks"].as_array().map(|a| !a.is_empty()).unwrap_or(false)), "{} {} lost its matcher group", grp, ev);
+    }
+    let mut nested = agy_v.clone();
+    let flat = nested["prompt-router"]["PreInvocation"].take();
+    nested["prompt-router"]["PreInvocation"] = json!([{"hooks": flat}]);
+    fs::write(&agy_p, serde_json::to_string_pretty(&nested).unwrap()).unwrap();
+    let so = String::from_utf8_lossy(&run_plug(&root, &["status"], None, &penv, &[]).stdout).to_string();
+    assert!(so.contains("PATTERN ORANGE") && so.contains("[NG] Sortie lock"), "a nested PreInvocation handler did not flip status orange:\n{}", so);
+    fs::write(&agy_p, agy_orig).unwrap();
     let _ = fs::remove_dir_all(&base);
 }
 
