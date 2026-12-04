@@ -15,7 +15,7 @@ pub struct ToolDecl {
 }
 #[derive(Debug, Clone)] pub struct CorpusDecl { pub path: String, pub sub: String, pub tool: String }
 #[derive(Debug, Clone, Deserialize, Default)] pub struct PilotSkills { #[serde(default)] pub skills: String, #[serde(default)] pub user_skills: String }
-#[derive(Debug, Clone, Deserialize)] pub struct OutboundRule { pub tool: String, #[serde(rename = "match", default)] pub match_re: String }
+#[derive(Debug, Clone, Deserialize)] pub struct OutboundRule { pub tool: String, #[serde(rename = "match", default)] pub match_re: String, #[serde(default)] pub except: String }
 #[derive(Debug, Clone, Deserialize)] pub struct PromptHint { pub id: String, pub pattern: String, pub hint: String, #[serde(default = "d_cool")] pub cooldown_hours: f64 }
 #[derive(Debug, Clone)] pub struct Policy { pub protected: Vec<String>, pub unprotected: Vec<String>, pub protect: Vec<String>, pub tools: Vec<(String, String)> }
 #[derive(Debug, Clone)] pub struct WalkFile { pub path: PathBuf, pub rel: String, pub area: String, pub sub: String, pub tool: String, pub mtime_ns: i64, pub size: i64 }

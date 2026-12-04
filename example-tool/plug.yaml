@@ -26,6 +26,7 @@ pilots:                         # plug index mirrors every SKILL.md into these d
   antigravity: {skills: .agents/skills, user_skills: "~/.gemini/config/skills"}   # the app and the agy CLI alike; shares the Codex mirror
 
 outbound:                       # sortie lock: a hit is a deny decision on stdout (tool = regex on the tool name; match = regex on the command)
+                                # optional third key, except: the rule stands down only when the WHOLE command matches it, first character to last (D102). Describe one complete invocation and leave no room for free text.
   - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"   # every shell tool the pilots expose; PowerShell is a real tool on Windows; run_command and send_command_input are Antigravity's
     match: "(?i)\\b(curl|wget|ssh|scp|sendmail|Invoke-WebRequest|Invoke-RestMethod)\\b"
   - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"   # git [options] push — options may sit between; `git stash push` and a commit message saying push do not match

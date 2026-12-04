@@ -55,16 +55,22 @@ pub fn run_pretool() -> i32 {
     if cfg.plug_off() { return 0; }
     util::stamp_hook(&cfg.hooks_dir(), "outbound");
     let target_text = call.command.clone().unwrap_or_else(|| serde_json::to_string(&call.raw_args).unwrap_or_default());
+    let mut excepted = false;
     for rule in &cfg.outbound {
         if Regex::new(&rule.tool).map(|r| r.is_match(&call.tool_name)).unwrap_or(false)
             && (rule.match_re.trim().is_empty() || Regex::new(&rule.match_re).map(|r| r.is_match(&target_text)).unwrap_or(false))
         {
-            let reason = format!("sortie lock: {} matched outbound rule ({}) — outward actions need the owner's own hands: {}", call.tool_name, rule.tool, target_text.chars().take(100).collect::<String>());
+            // D102: `except` stands a rule down only when the WHOLE command matches it. It is anchored here, so nothing can ride along before or after
+            // (a chained command, a second URL, a pipe); a pattern that does not compile exempts nothing. The other rules still judge the same call.
+            if !rule.except.trim().is_empty() && Regex::new(&rule.except).is_ok() && Regex::new(&format!(r"\A(?:{})\z", rule.except)).map(|r| r.is_match(target_text.trim())).unwrap_or(false) { excepted = true; continue; }
+            let hint = if rule.except.trim().is_empty() { "" } else { " · this rule's `except` in plug.yaml names the one whole-command shape it lets through" };
+            let reason = format!("sortie lock: {} matched outbound rule ({}) — outward actions need the owner's own hands: {}{}", call.tool_name, rule.tool, target_text.chars().take(100).collect::<String>(), hint);
             telemetry::log_span(&cfg, "gate_deny", &reason, call.pilot.name(), "", sid, Some("sortie_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
             println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
         }
     }
-    telemetry::log_span(&cfg, "gate_allow", &call.tool_name, call.pilot.name(), "", sid, Some("allow"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+    let (rule, detail) = if excepted { ("sortie_except", format!("{}: {}", call.tool_name, target_text.chars().take(100).collect::<String>())) } else { ("allow", call.tool_name.clone()) };
+    telemetry::log_span(&cfg, "gate_allow", &detail, call.pilot.name(), "", sid, Some(rule), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
     0
 }
 
