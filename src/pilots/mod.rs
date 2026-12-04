@@ -69,6 +69,12 @@ fn collect_file_paths(args: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn str_leaves<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v { Value::String(s) => out.push(s), Value::Array(a) => a.iter().for_each(|x| str_leaves(x, out)), Value::Object(o) => o.values().for_each(|x| str_leaves(x, out)), _ => {} }
+}
+/// A shell command that hands `apply_patch` a patch body: Codex applies it as a patch whichever tool carried it.
+pub fn is_shell_patch(cmd: &str) -> bool { cmd.contains("apply_patch") && cmd.contains("*** Begin Patch") }
+
 fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> { v.get(k).and_then(|x| x.as_str()) }
 
 pub fn detect_and_parse_stdin(raw: &str) -> Option<HookCall> {
@@ -96,10 +102,11 @@ pub fn detect_and_parse_stdin(raw: &str) -> Option<HookCall> {
     let (tool_name, args) = (jstr(&val, "tool_name").unwrap_or("").to_string(), val.get("tool_input").cloned().unwrap_or_else(|| json!({})));
     let (command, mut file_paths) = (jstr(&args, "command").map(String::from), Vec::new());
     collect_file_paths(&args, &mut file_paths);
-    if tool_name == "apply_patch" {
-        for l in jstr(&args, "input").or_else(|| jstr(&args, "patch")).unwrap_or("").lines() {
-            for pre in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] { if let Some(p) = l.strip_prefix(pre) { file_paths.push(p.trim().into()); } }
-        }
+    // Patch targets are read from every string in tool_input, never from one key name: Codex has put the patch under `input`, `patch`, `command` or sent it as a bare string, and takes `apply_patch <<EOF` typed into its shell too (2026-12-04: 0.172 patched a protected file past the gate).
+    let mut leaves: Vec<&str> = Vec::new();
+    if tool_name == "apply_patch" { str_leaves(&args, &mut leaves); } else if let Some(c) = command.as_deref().filter(|c| is_shell_patch(c)) { leaves.push(c); }
+    for l in leaves.iter().flat_map(|s| s.lines()) {
+        for pre in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] { if let Some(p) = l.trim_start().strip_prefix(pre) { file_paths.push(p.trim().into()); } }
     }
     let prompt = jstr(&val, "prompt").or_else(|| jstr(&val, "userPrompt")).or_else(|| jstr(&val, "user_prompt")).map(String::from);
     let event_name = jstr(&val, "hook_event_name").or_else(|| jstr(&val, "hookEventName")).unwrap_or("").into();

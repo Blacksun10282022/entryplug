@@ -14,7 +14,7 @@ fn agy_empty(p: PilotKind) -> i32 { if p == PilotKind::Antigravity { println!("{
 fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
     if std::env::var("KB_APPROVE").ok().as_deref() == Some("1") { return None; }
     let hooks_pre = format!("{}/", cfg.hooks_rel.trim_matches('/'));
-    if EDIT_TOOLS.contains(&call.tool_name.as_str()) {
+    if EDIT_TOOLS.contains(&call.tool_name.as_str()) || call.command.as_deref().map_or(false, pilots::is_shell_patch) {
         let (policy, _) = cfg.head_policy();
         for rel in call.file_paths.iter().filter_map(|r| config::canonical_rel_inside(&cfg.root, r)) {
             if config::is_protected(&policy, &rel) || rel.starts_with(&hooks_pre) || rel == cfg.hooks_rel.trim_matches('/') {
@@ -22,7 +22,8 @@ fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
             }
         }
     }
-    if let Some(cmd) = &call.command {
+    // A patch body is not a shell line: its targets were checked above, and a quoted `>` or `rm` in the text it adds is not a write.
+    if let Some(cmd) = call.command.as_ref().filter(|_| call.tool_name != "apply_patch") {
         // `2>&1`, `2>/dev/null`, `> $null` write nowhere: drop them, or every read that silences stderr reads as a write.
         static RE_SAFE: OnceLock<Regex> = OnceLock::new(); let cmd = &RE_SAFE.get_or_init(|| Regex::new(r"(?i)\d?>&\d|\d?>>?\s*(?:/dev/null|\$null|nul)\b").unwrap()).replace_all(cmd, " ").into_owned();
         static RE_MUT: OnceLock<Regex> = OnceLock::new(); static RE_RED: OnceLock<Regex> = OnceLock::new();

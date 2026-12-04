@@ -239,6 +239,30 @@ fn v2_unified_diff_apply_exact_matcher_drift_and_worktree_locks() {
         let out = String::from_utf8_lossy(&r.stdout);
         assert!(r.status.success() && out.contains("deny"), "attack not blocked: {} -> {}", atk, out);
     }
+    // 2a. (2026-12-04) apply_patch targets are found whatever shape tool_input has. Codex 0.172 sent the patch outside `input` / `patch`:
+    // the gate found no file name and logged gate_allow for a patch to self/RULES.md, and only a read-only sandbox stopped the write.
+    let patch = |target: &str| format!("*** Begin Patch\n*** Update File: {}\n@@\n+probe\n*** End of File\n*** End Patch", target);
+    let moved = "*** Begin Patch\n*** Update File: work/a.md\n*** Move to: plug.yaml\n@@\n+x\n*** End Patch";
+    let shapes = |p: &str| vec![
+        json!({"tool_name":"apply_patch","tool_input":{"command":p},"cwd":&rs,"turn_id":"t2"}),
+        json!({"tool_name":"apply_patch","tool_input":p,"cwd":&rs,"turn_id":"t3"}),
+        json!({"tool_name":"apply_patch","tool_input":{"input":p},"cwd":&rs,"turn_id":"t4"}),
+        json!({"tool_name":"apply_patch","tool_input":{"args":[{"body":p}]},"cwd":&rs,"turn_id":"t5"}),
+        json!({"tool_name":"Bash","tool_input":{"command":format!("apply_patch <<'EOF'\n{}\nEOF", p)},"cwd":&rs,"turn_id":"t6"}),
+    ];
+    for call in shapes(&patch("self/RULES.md")).iter().chain(&shapes(moved)).chain(&shapes(&patch("self/facts/new.md"))) {
+        let out = run_plug(&root, &["gate", "pretool"], Some(&call.to_string()), &[], &[]);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("berserk lock"), "a patch to a protected file slipped through: {}", call);
+    }
+    // The same shapes aimed at an unprotected file pass; so does a patch whose added or context lines only quote a protected path, and a note that quotes a whole patch.
+    let quoting = "*** Begin Patch\n*** Update File: work/notes.md\n@@\n > see self/RULES.md, rm nothing\n+*** Update File: self/RULES.md\n*** End Patch";
+    let mut harmless = shapes(&patch("work/notes.md"));
+    harmless.extend(shapes(quoting).into_iter().take(4));
+    harmless.push(json!({"tool_name":"Write","tool_input":{"file_path":"work/handoff.md","content":format!("apply_patch\n{}", patch("self/RULES.md"))},"cwd":&rs}));
+    for call in &harmless {
+        let out = run_plug(&root, &["gate", "pretool"], Some(&call.to_string()), &[], &[]);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("deny"), "a harmless patch was blocked: {} -> {}", call, String::from_utf8_lossy(&out.stdout));
+    }
     // 2b. Reads that silence stderr or redirect to an unprotected target are not writes; a real redirect into a protected file still is.
     for cmd in ["cat plug.yaml 2>&1", "grep -n x self/RULES.md 2>/dev/null", "type plug.yaml > $null", "cat plug.yaml > work/out.txt", "git diff self/RULES.md | tee work/p.diff", "git log --format=\"%h -> %s\" self/RULES.md"] {
         let r = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Bash","tool_input":{"command":cmd},"cwd":&rs}).to_string()), &[], &[]);
