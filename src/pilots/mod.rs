@@ -29,7 +29,8 @@ impl PilotKind {
 #[derive(Debug, Clone)]
 pub struct HookCall {
     pub pilot: PilotKind, pub tool_name: String, pub command: Option<String>, pub file_paths: Vec<String>,
-    pub raw_args: Value, pub cwd: Option<String>, pub prompt: Option<String>, pub event_name: String, pub transcript_path: Option<String>,
+    pub raw_args: Value, pub cwd: Option<String>, pub prompt: Option<String>, pub event_name: String,
+    pub transcript_path: Option<String>, pub session_id: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct PilotAudit { pub pilot: PilotKind, pub installed: bool, pub ok: bool, pub issues: Vec<String> }
@@ -75,6 +76,7 @@ pub fn detect_and_parse_stdin(raw: &str) -> Option<HookCall> {
     let obj = val.as_object()?;
     let cwd = jstr(&val, "cwd").map(String::from).or_else(|| val.get("workspacePaths").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()).map(String::from));
     let transcript_path = jstr(&val, "transcript_path").map(String::from);
+    let session_id = jstr(&val, "session_id").or_else(|| jstr(&val, "conversationId")).or_else(|| jstr(&val, "turn_id")).map(String::from);
     if let Some(tc) = val.get("toolCall").filter(|v| v.is_object()) {
         let (raw_name, args) = (jstr(tc, "name").unwrap_or(""), tc.get("args").cloned().unwrap_or_else(|| json!({})));
         let (mut tool_name, mut command, mut file_paths) = (raw_name.to_string(), None, Vec::new());
@@ -87,7 +89,7 @@ pub fn detect_and_parse_stdin(raw: &str) -> Option<HookCall> {
             _ => {}
         }
         collect_file_paths(&args, &mut file_paths);
-        return Some(HookCall { pilot: PilotKind::Antigravity, tool_name, command, file_paths, raw_args: args, cwd, prompt: None, event_name: jstr(&val, "hookEventName").unwrap_or("PreToolUse").into(), transcript_path });
+        return Some(HookCall { pilot: PilotKind::Antigravity, tool_name, command, file_paths, raw_args: args, cwd, prompt: None, event_name: jstr(&val, "hookEventName").unwrap_or("PreToolUse").into(), transcript_path, session_id });
     }
     let pilot = if obj.contains_key("hookEventName") || obj.contains_key("workspacePaths") || obj.contains_key("conversationId") { PilotKind::Antigravity }
         else if obj.contains_key("turn_id") { PilotKind::Codex } else { PilotKind::ClaudeCode };
@@ -101,7 +103,7 @@ pub fn detect_and_parse_stdin(raw: &str) -> Option<HookCall> {
     }
     let prompt = jstr(&val, "prompt").or_else(|| jstr(&val, "userPrompt")).or_else(|| jstr(&val, "user_prompt")).map(String::from);
     let event_name = jstr(&val, "hook_event_name").or_else(|| jstr(&val, "hookEventName")).unwrap_or("").into();
-    Some(HookCall { pilot, tool_name, command, file_paths, raw_args: args, cwd, prompt, event_name, transcript_path })
+    Some(HookCall { pilot, tool_name, command, file_paths, raw_args: args, cwd, prompt, event_name, transcript_path, session_id })
 }
 
 pub fn format_deny(pilot: PilotKind, reason: &str) -> String {

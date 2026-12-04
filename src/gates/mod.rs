@@ -1,15 +1,7 @@
-use crate::config::{self, Config};
-use crate::domain::{quotes, shapes};
-use crate::pilots::{self, HookCall, PilotKind};
-use crate::store::{self, index, telemetry};
-use crate::util;
+use crate::{config::{self, Config}, domain::{quotes, shapes}, pilots::{self, HookCall, PilotKind}, store::{self, index, telemetry}, util};
 use regex::Regex;
 use serde_json::json;
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::OnceLock, time::{Instant, SystemTime, UNIX_EPOCH}};
 
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "apply_patch"];
 
@@ -51,12 +43,13 @@ fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
 }
 
 pub fn run_pretool() -> i32 {
+    let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return 0 };
+    let sid = call.session_id.as_deref();
     if let Some(reason) = check_worktree_lock(&cfg, &call) {
-        telemetry::log_event(&cfg, "gate_deny", &reason, call.pilot.name(), "");
-        println!("{}", pilots::format_deny(call.pilot, &reason));
-        return 0;
+        telemetry::log_span(&cfg, "gate_deny", &reason, call.pilot.name(), "", sid, Some("berserk_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+        println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
     }
     if cfg.plug_off() { return 0; }
     util::stamp_hook(&cfg.hooks_dir(), "outbound");
@@ -66,19 +59,19 @@ pub fn run_pretool() -> i32 {
             && (rule.match_re.trim().is_empty() || Regex::new(&rule.match_re).map(|r| r.is_match(&target_text)).unwrap_or(false))
         {
             let reason = format!("sortie lock: {} matched outbound rule ({}) — outward actions need the owner's own hands: {}", call.tool_name, rule.tool, target_text.chars().take(100).collect::<String>());
-            telemetry::log_event(&cfg, "gate_deny", &reason, call.pilot.name(), "");
-            println!("{}", pilots::format_deny(call.pilot, &reason));
-            return 0;
+            telemetry::log_span(&cfg, "gate_deny", &reason, call.pilot.name(), "", sid, Some("sortie_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+            println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
         }
     }
+    telemetry::log_span(&cfg, "gate_allow", &call.tool_name, call.pilot.name(), "", sid, Some("allow"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
     0
 }
 
-fn verify_record_quotes_fast(cfg: &Config, body: &str) -> Vec<String> {
+fn verify_record_quotes_fast(cfg: &Config, body: &str) -> (usize, Vec<String>) {
     let qrefs = quotes::extract_quotes(body);
-    if qrefs.is_empty() { return Vec::new(); }
-    let Ok(con) = store::open_ro(&cfg.index_path()) else { return Vec::new() };
-    let Ok(mut st) = con.prepare("SELECT DISTINCT doc, title, file FROM chunks WHERE scope = 'corpus'") else { return Vec::new() };
+    if qrefs.is_empty() { return (0, Vec::new()); }
+    let Ok(con) = store::open_ro(&cfg.index_path()) else { return (qrefs.len(), Vec::new()) };
+    let Ok(mut st) = con.prepare("SELECT DISTINCT doc, title, file FROM chunks WHERE scope = 'corpus'") else { return (qrefs.len(), Vec::new()) };
     let rows: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok().into_iter().flatten().filter_map(Result::ok).collect();
     let (mut cache, mut bad) = (HashMap::<String, String>::new(), Vec::new());
     for qr in &qrefs {
@@ -88,10 +81,11 @@ fn verify_record_quotes_fast(cfg: &Config, body: &str) -> Vec<String> {
         let ok = cands.iter().any(|(_, _, f)| quotes::quote_matches_text(&qr.quote, cache.entry(f.clone()).or_insert_with(|| fs::read_to_string(cfg.root.join(f)).map(|t| quotes::compact_ws(&t)).unwrap_or_default())));
         if !ok { bad.push(format!("quote not found in '{}':「{}」", qr.doc_hint, qr.quote.chars().take(28).collect::<String>())); }
     }
-    bad
+    (qrefs.len(), bad)
 }
 
 pub fn run_posttool() -> i32 {
+    let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
     let mut advs = Vec::new();
@@ -105,11 +99,15 @@ pub fn run_posttool() -> i32 {
             if shapes::record_kind(&p.fm) == shapes::RecordKind::Decision && !v.is_empty() {
                 telemetry::record_blind_commitment(&cfg, &rel, &text, &v, !shapes::fm_str(&p.fm, "chosen").is_empty());
             }
-            let bad = verify_record_quotes_fast(&cfg, &p.body);
+            let (qtotal, bad) = verify_record_quotes_fast(&cfg, &p.body);
+            let tool = shapes::fm_str(&p.fm, "tool");
+            let ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
             if !bad.is_empty() {
                 let msg = format!("entryplug quote verify ({}): {}", rel, bad.join("; "));
-                telemetry::log_event(&cfg, "quote_reject", &msg, call.pilot.name(), &shapes::fm_str(&p.fm, "tool"));
+                telemetry::log_span(&cfg, "quote_reject", &msg, call.pilot.name(), &tool, call.session_id.as_deref(), Some("quote_verify"), ms, Some(qtotal));
                 advs.push(msg);
+            } else if qtotal > 0 {
+                telemetry::log_span(&cfg, "quote_pass", &rel, call.pilot.name(), &tool, call.session_id.as_deref(), Some("quote_verify"), ms, Some(qtotal));
             }
         }
         let pk = [shapes::fm_str(&p.fm, "topic"), shapes::fm_str(&p.fm, "tool")].into_iter().find(|s| !s.is_empty() && s != "none").unwrap_or_default();

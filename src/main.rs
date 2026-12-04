@@ -47,7 +47,7 @@ fn main() {
             "init" => "plug init [--pilot claude-code|codex|antigravity|both|all] [--link-skills] [--print]",
             "eval" => "plug eval [--scope <scope>] [-k N] <goldset>", "hash" => "plug hash <file>",
             "trace" => "plug trace sync [--pilot <p>] [--dry-run]",
-            "review" => "plug review [--since 7d|30d|2w] [--topic <t>] [--json] [--full] [--mark-reviewed]",
+            "review" => "plug review [--since 7d|30d|2w] [--topic <t>] [--json] [--otel] [--full] [--mark-reviewed]",
             "gate" | "outbound" => "plug gate <pretool|posttool|prompt|precommit|precompact|stop>",
             _ => "plug [--root <dir>] <index|search|mcp|status|check|apply|init|eval|hash|trace|review|gate> [args]",
         };
@@ -113,7 +113,7 @@ fn main() {
                     Ok(st) => { println!("trace sync: scanned {} file(s), {} turns across {} day(s), masked {} secret(s)", st.files_scanned, st.turns_written, st.days_touched, st.masked_hits); 0 }
                     Err(e) => { eprintln!("trace: {}", e); 1 }
                 },
-                "review" => cmd::review::run(&cfg, flag_val(rest, &["--since"]).unwrap_or("7d"), flag_val(rest, &["--topic"]), rest.iter().any(|a| a == "--json"), rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--mark-reviewed")),
+                "review" => cmd::review::run(&cfg, flag_val(rest, &["--since"]).unwrap_or("7d"), flag_val(rest, &["--topic"]), rest.iter().any(|a| a == "--json"), rest.iter().any(|a| a == "--otel"), rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--mark-reviewed")),
                 other => { eprintln!("plug: unknown command '{}'", other); 1 }
             }
         }

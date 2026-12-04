@@ -43,7 +43,7 @@ entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出
 | `plug apply <proposal>` | 仅限主人的改装审批：校验 `base` 短哈希，支持 ```diff Unified Diff（新增文件用 `base: new` 全文或 `retire` 退役），引入新 ERROR 或提交失败自动完整回滚，`--only` 原子提交并重建索引；修改 `plug.yaml` 时自动同步已装驾驶员配置 |
 | `plug gate <subcommand>` | 内置原生钩子（`pretool` / `posttool` / `prompt` / `precommit` / `precompact` / `stop`）：三驾驶员统一工作区暴走锁 + 出击封锁、并发 WAL 单文件热索引 + 盲测承诺 + 快速引文核验、跨驾驶员 `prompt_hints` 与 `topic_pulse` |
 | `plug trace sync` | 从 Claude Code / Codex / Antigravity 的 JSONL 会话日志按字节偏移增量抽取对话（按仓名过滤，脱敏密钥/私钥/密码/卡号/证件号，超长粘贴分流到 `粘贴/`），落盘 `logs/` 并供 `scope=logs` 检索 |
-| `plug review` | 汇总到期决策、`topic_pulse` 热点主题、零命中查询与引文/门禁异常，生成供主人复盘的摘要（`--mark-reviewed` 重置计数，绝不自动改写规则或记忆） |
+| `plug review [--since] [--topic] [--json] [--otel]` | 汇总到期决策、`topic_pulse` 热点主题与 Loop B 可观测指标（门禁拦截率与 P95 延迟、检索 P50/P95 与零命中率、实时引用核验率、按驾驶员分组），生成供主人复盘的摘要；`--otel` 导出按会话 `traceId` 串联的 OpenTelemetry OTLP/JSON spans（`--mark-reviewed` 重置计数，绝不自动改写规则或记忆） |
 | `plug eval` / `plug hash` | 黄金集 recall@10（支持 YAML 与 Markdown 表，中文召回为零即 ERROR）与本地 git blob 8 位短哈希 |
 | `plug init --pilot claude-code\|codex\|antigravity\|both\|all` | 幂等装配 `pre-commit`、Claude `.claude/settings.json` + `.mcp.json`、Codex `.codex/hooks.json` + `.codex/config.toml`、Antigravity `.agents/plugins/entryplug/`、内嵌地图模板（仅缺失时写入）、说明书镜像及 `work/` / `workshop/` |
 

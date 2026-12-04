@@ -4,6 +4,7 @@ use crate::store::{self, index, telemetry};
 use rusqlite::{params_from_iter, types::Value as SqlVal, Connection};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool }
@@ -45,6 +46,7 @@ fn run_single_db(con: &Connection, fts_expr: &str, opts: &SearchOpts, is_books: 
 }
 
 pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
+    let t0 = Instant::now();
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} — refusing to run", cfg.shape_version)); }
     let (k, per_doc) = (opts.k.clamp(1, 60), opts.per_doc.clamp(1, 5));
     let lim = (k * 25).max(200);
@@ -84,8 +86,10 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         }
         if !moved { break; }
     }
-    if total == 0 && opts.record_telemetry && cfg.kb_dir().is_dir() {
-        telemetry::log_event(cfg, "zero_hit", &format!("scope={} q={}", opts.scope, opts.queries.join(" | ")), "", "");
+    if opts.record_telemetry && cfg.kb_dir().is_dir() {
+        let (ms, qd) = (t0.elapsed().as_secs_f64() * 1000.0, format!("scope={} q={}", opts.scope, opts.queries.join(" | ")));
+        telemetry::log_span(cfg, "search_call", &qd, "", opts.tool.as_deref().unwrap_or(""), None, Some(&opts.scope), Some(ms), Some(total));
+        if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", opts.tool.as_deref().unwrap_or(""), None, Some(&opts.scope), Some(ms), Some(0)); }
     }
     Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone() })
 }

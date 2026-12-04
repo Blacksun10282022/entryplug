@@ -426,3 +426,73 @@ fn v2_posttool_concurrency_blind_quotes_spine_books_trace_prompt_review() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v2_observability_metrics_and_otel_export() {
+    let base = mktemp("obs");
+    let root = base.join("repo");
+    copy_dir(&repo_root().join("example-tool"), &root);
+    let rs = root.to_string_lossy().to_string();
+    assert!(run_plug(&root, &["index", "--full"], None, &[], &[]).status.success());
+
+    // 1. Multi-pilot PreToolUse calls (allow + berserk_lock deny + sortie_lock deny) sharing/splitting session IDs
+    let calls = [
+        json!({"session_id":"sess-claude-1","tool_name":"Bash","tool_input":{"command":"git status"},"cwd":&rs}),
+        json!({"session_id":"sess-claude-1","tool_name":"Edit","tool_input":{"file_path":"self/RULES.md"},"cwd":&rs}),
+        json!({"conversationId":"conv-agy-1","hookEventName":"PreToolUse","workspacePaths":[&rs],"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main"}}}),
+        json!({"turn_id":"turn-codex-1","tool_name":"Bash","tool_input":{"command":"ls"},"cwd":&rs}),
+    ];
+    for c in &calls { assert!(run_plug(&root, &["gate", "pretool"], Some(&c.to_string()), &[], &[]).status.success()); }
+
+    // 2. Search telemetry: 1 hit + 1 zero-hit
+    assert!(run_plug(&root, &["search", "诡道", "--scope", "corpus"], None, &[], &[]).status.success());
+    assert!(run_plug(&root, &["search", "ZZZ不存在的观测词999", "--scope", "tools"], None, &[], &[]).status.success());
+
+    // 3. PostToolUse quote grounding: 1 pass + 1 reject
+    let rec_ok = root.join("self/records/2026-12-04-obs-pass.md");
+    fs::write(&rec_ok, "---\ntool: sunzi\nby: antigravity · neon · 2026-12-04\nsituation: obs\nverdict: ok\n---\n## 依据\n《始计第一》[¶3]「兵者，诡道也」\n## 最强反证\nb\n## 什么会改判\nc\n").unwrap();
+    let rec_bad = root.join("self/records/2026-12-04-obs-bad.md");
+    fs::write(&rec_bad, "---\ntool: sunzi\nby: claude-code · opus · 2026-12-04\nsituation: obs\nverdict: bad\n---\n## 依据\n《始计第一》[¶3]「完全编造的假引文xyz」\n## 最强反证\nb\n## 什么会改判\nc\n").unwrap();
+    for (sid, rec) in [("conv-agy-1", &rec_ok), ("sess-claude-1", &rec_bad)] {
+        let p = json!({"session_id":sid,"tool_name":"Write","tool_input":{"file_path":rec.to_string_lossy()},"cwd":&rs});
+        assert!(run_plug(&root, &["gate", "posttool"], Some(&p.to_string()), &[], &[]).status.success());
+    }
+
+    // 4. Verify review --json observability summary + text Loop B + --otel OTLP JSON
+    let rev = run_plug(&root, &["review", "--since", "7d", "--json"], None, &[], &[]);
+    assert!(rev.status.success());
+    let j: Value = serde_json::from_slice(&rev.stdout).expect("review json");
+    let obs = &j["observability"];
+    assert_eq!(obs["gate_calls"].as_u64(), Some(4));
+    assert_eq!(obs["gate_denies"].as_u64(), Some(2));
+    assert_eq!(obs["gate_block_pct"].as_f64(), Some(50.0));
+    assert!(obs["gate_p95_ms"].as_f64().is_some());
+    assert_eq!(obs["search_calls"].as_u64(), Some(2));
+    assert_eq!(obs["zero_hits"].as_u64(), Some(1));
+    assert_eq!(obs["zero_hit_pct"].as_f64(), Some(50.0));
+    assert!(obs["search_p50_ms"].as_f64().is_some() && obs["search_p95_ms"].as_f64().is_some());
+    assert_eq!(obs["quote_checks"].as_u64(), Some(2));
+    assert_eq!(obs["quote_pass"].as_u64(), Some(1));
+    assert_eq!(obs["quote_reject"].as_u64(), Some(1));
+    assert_eq!(obs["quote_pass_pct"].as_f64(), Some(50.0));
+    assert_eq!(obs["by_rule"]["berserk_lock"].as_u64(), Some(1));
+    assert_eq!(obs["by_rule"]["sortie_lock"].as_u64(), Some(1));
+    assert_eq!(obs["sessions"].as_u64(), Some(3));
+    assert!(obs["by_pilot"]["claude-code"].as_u64().unwrap_or(0) >= 2 && obs["by_pilot"]["antigravity"].as_u64() == Some(1) && obs["by_pilot"]["codex"].as_u64() == Some(1));
+
+    let txt = run_plug(&root, &["review", "--since", "7d"], None, &[], &[]);
+    let txt_s = String::from_utf8_lossy(&txt.stdout);
+    assert!(txt.status.success() && txt_s.contains("- Observability: gates 2/4 denied (50.0%") && txt_s.contains("quotes 1/2 passed (50.0%)"), "review text:\n{}", txt_s);
+
+    let otel = run_plug(&root, &["review", "--since", "7d", "--otel"], None, &[], &[]);
+    assert!(otel.status.success());
+    let oj: Value = serde_json::from_slice(&otel.stdout).expect("otel json");
+    let spans = oj["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().expect("otel spans");
+    assert!(spans.len() >= 8, "expected >=8 otel spans, got {}", spans.len());
+    let claude_traces: Vec<&str> = spans.iter().filter(|s| s["attributes"].as_array().unwrap().iter().any(|a| a["key"] == "entryplug.session_id" && a["value"]["stringValue"] == "sess-claude-1")).filter_map(|s| s["traceId"].as_str()).collect();
+    assert!(claude_traces.len() == 3 && claude_traces.iter().all(|t| *t == claude_traces[0] && t.len() == 32), "same session must share 32-hex traceId: {:?}", claude_traces);
+    assert!(spans.iter().any(|s| s["name"] == "entryplug.gate_deny" && s["status"]["code"] == 2));
+    assert!(spans.iter().any(|s| s["name"] == "entryplug.gate_allow" && s["status"]["code"] == 1));
+
+    let _ = fs::remove_dir_all(&base);
+}
