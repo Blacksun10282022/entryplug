@@ -76,9 +76,11 @@ fn no_leak_public_repo_hygiene() {
     let re_bv = Regex::new(r"BV1[0-9A-Za-z]{9}").unwrap();
     let re_forbidden_dir = Regex::new(r"(^|/)(records|proposals|materials|corpus|self)/").unwrap();
 
+    // Content-repo paths may appear in two places only: example-tool/ (the Sunzi fixture) and example-en/ (the English example).
+    let in_example = |rel: &str| rel.starts_with("example-tool/") || rel.starts_with("example-en/");
     for rel in &files {
-        if !rel.starts_with("example-tool/") {
-            assert!(!re_forbidden_dir.is_match(rel) && !rel.ends_with(".sqlite"), "private dir or sqlite outside example-tool: {}", rel);
+        if !in_example(rel) {
+            assert!(!re_forbidden_dir.is_match(rel) && !rel.ends_with(".sqlite"), "private dir or sqlite outside the example repos: {}", rel);
         }
         let p = root.join(rel);
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
@@ -100,7 +102,7 @@ fn no_leak_public_repo_hygiene() {
             assert!(cjk <= 20_000, "long Chinese text ({} chars) in {}", cjk, rel);
         }
         if rel.ends_with("plug.yaml") {
-            assert!(rel.starts_with("example-tool/"), "sample plug.yaml outside example-tool: {}", rel);
+            assert!(in_example(rel), "sample plug.yaml outside the example repos: {}", rel);
         }
     }
 
@@ -118,4 +120,30 @@ fn no_leak_public_repo_hygiene() {
             }
         }
     }
+}
+
+/// Han, kana, CJK punctuation and full-width forms: anything that would make an English page not English.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+#[test]
+fn ratchet_english_surfaces_stay_english() {
+    let root = repo_root();
+    // README.md: line 1 is the language switch and carries the link to the Chinese page; nothing below it may carry CJK.
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    assert!(readme.lines().next().unwrap_or("").contains("(README.zh-CN.md)"), "README.md line 1 must link the Chinese README");
+    for (i, line) in readme.lines().enumerate().skip(1) {
+        assert!(!line.chars().any(is_cjk), "README.md:{} carries CJK text: {}", i + 1, line.chars().take(80).collect::<String>());
+    }
+    // The English example content repo and its boot panel: no CJK anywhere, the pages the machine writes included.
+    let mut seen = 0;
+    for rel in git_files(&root).iter().filter(|r| r.starts_with("example-en/") || r.as_str() == "docs/boot-panel-en.svg") {
+        let txt = fs::read_to_string(root.join(rel)).unwrap_or_else(|_| panic!("{} is not UTF-8 text", rel));
+        if let Some((n, line)) = txt.lines().enumerate().find(|(_, l)| l.chars().any(is_cjk)) {
+            panic!("{}:{} carries CJK text: {}", rel, n + 1, line.chars().take(80).collect::<String>());
+        }
+        seen += 1;
+    }
+    assert!(seen >= 12, "example-en/ looks incomplete: only {} file(s) found", seen);
 }

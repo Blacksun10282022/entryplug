@@ -19,7 +19,8 @@ This is the entry plug's machine repo. Here you only fix the machine; you never 
 - Shape v1's required fields (`entryplug/shapes.py` SHAPES): only optional fields may be added. Changing a
   required field means shape v2 and a `plug migrate`, not an edit to the table. The Chinese section headings
   (依据 / 最强反证 / 什么会改判 / 改成什么 / 为什么 / 观察 …) are on-disk shape vocabulary, not prose: they stay
-  as they are even though everything the machine says is in English.
+  as they are even though everything the machine says is in English. Each has an English alias read at parse time
+  (D103, table in `docs/SHAPES.md`); the Chinese names remain the keys inside the machine, so add aliases, never rename.
 - The gates only block at the tool-call boundary: no rewriting tool input with updatedInput, no pushing search
   results into the prompt, no injecting the rules in full at boot, and no Stop hook that blocks. The Stop hook
   (`gates/stop.py`) is reminder-level — it prints at most one nudge and always exits 0.

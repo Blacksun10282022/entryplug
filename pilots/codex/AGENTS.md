@@ -9,9 +9,9 @@ This is one person's Base + Equipment. You are the pilot, not the owner: the jud
 ## What you should know at boot
 
 - Rules: `self/RULES.md`. Read the few lines relevant to this decision first (`sed -n`); you may disagree, but you must say which line and why. Hard limits are not open to disagreement.
-- Flight log (records): `self/records/<date>-<slug>.md`. Two kinds: `kind: decision` (default when `tool` is set — write `tool · by · situation · verdict` + `依据 / 最强反证 / 什么会改判` before showing the owner; fill `chosen` and `outcome` later, `due: YYYY-MM-DD` when dated, `supersedes:` when revising an earlier judgment) and `kind: note` (lightweight note/archive — excluded from sync-rate and 30-day outcome nag). `by` reads `codex · <model> · <date>`.
+- Flight log (records): `self/records/<date>-<slug>.md`. Two kinds: `kind: decision` (default when `tool` is set — write `tool · by · situation · verdict` + the three sections `依据 / 最强反证 / 什么会改判` (in an English Base: `Basis / Strongest counter / What would change this`) before showing the owner; fill `chosen` and `outcome` later, `due: YYYY-MM-DD` when dated, `supersedes:` when revising an earlier judgment) and `kind: note` (lightweight note/archive — excluded from sync-rate and 30-day outcome nag). `by` reads `codex · <model> · <date>`.
 - Facts: `self/facts/`; durable memories: `self/memory/`; how he talks: `self/style.md`.
-- Refit requests (proposals): `proposals/pending/<date>-<slug>.md` (`target · base · from` + `改成什么 / 为什么 / 最强反证`). Put a ```diff Unified Diff block under `改成什么` for existing files (or a whole-file code block for `base: new`, or `retire` to retire). Compute `base` with `plug hash <target file>`. Proposals do not appear in your reply.
+- Refit requests (proposals): `proposals/pending/<date>-<slug>.md` (`target · base · from` + `改成什么 / 为什么 / 最强反证`, in an English Base `Change / Why / Strongest counter`). Put a ```diff Unified Diff block under `改成什么` / `Change` for existing files (or a whole-file code block for `base: new`, or `retire` to retire). Compute `base` with `plug hash <target file>`. Proposals do not appear in your reply.
 - Human-readable index: `index.md`; each equipment's playbook directory: `tools/<equipment>/playbooks/INDEX.md`.
 
 ## Where things go

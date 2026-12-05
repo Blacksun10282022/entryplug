@@ -129,7 +129,7 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
     let scope = if wf.area == "proposal" { "proposals" } else { "tools" };
     let htt = tokenize::tokenize_text(&format!("{} {} {} {} {}", title, shapes::fm_list(&p.fm, "aliases").join(" "), fm_sit, shapes::fm_str(&p.fm, "verdict"), topic));
     for (h, sb, ls) in shapes::section_blocks(&body_ls) {
-        if wf.area == "proposal" && h != "为什么" && h != "最强反证" { continue; }
+        if wf.area == "proposal" && !matches!(shapes::canon_heading(h.split(['（', '(']).next().unwrap_or(&h).trim()), "为什么" | "最强反证") { continue; }
         let bs = ls.join("\n"); let tr = bs.trim();
         if tr.is_empty() && h.is_empty() { continue; }
         seq += 1;

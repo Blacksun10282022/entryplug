@@ -32,7 +32,9 @@ fn copy_dir(src: &Path, dst: &Path) {
     for ent in fs::read_dir(src).unwrap().flatten() {
         let s = ent.path();
         let d = dst.join(ent.file_name());
-        if s.is_dir() { copy_dir(&s, &d); } else { fs::copy(&s, &d).unwrap(); }
+        // What `plug` leaves behind when an example is run in place (the index, telemetry, hook stamps, mirrored manuals) is not part of the
+        // example: copied along, an earlier `plug search` in the README's five minutes would be counted by the telemetry assertions below.
+        if s.is_dir() { if !matches!(ent.file_name().to_str(), Some(".kb" | ".claude" | ".agents")) { copy_dir(&s, &d); } } else { fs::copy(&s, &d).unwrap(); }
     }
 }
 
@@ -92,13 +94,15 @@ fn trust_codex_hooks(root: &Path, codex_home: &Path) {
     fs::write(codex_home.join("config.toml"), toml_out).unwrap();
 }
 
-fn setup_example(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+fn setup_example(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) { setup_repo(tag, "example-tool") }
+
+fn setup_repo(tag: &str, example: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let base = mktemp(tag);
     let root = base.join("content");
     let codex_home = base.join("codexhome");
     let agy_conf = base.join("agyconf");
     fs::create_dir_all(&agy_conf).unwrap();
-    copy_dir(&repo_root().join("example-tool"), &root);
+    copy_dir(&repo_root().join(example), &root);
     fs::write(root.join(".gitignore"), ".kb/\n.claude/skills/\n.agents/skills/\n").unwrap();
     assert!(git(&root, &["init", "-q", "-b", "main"]).status.success());
     assert!(git(&root, &["config", "user.name", "test"]).status.success());
@@ -623,5 +627,148 @@ fn outbound_except_stands_down_only_for_the_whole_command() {
         with_except(bad);
         assert!(gate(&agy(&p)).contains("deny"), "a loose or broken `except` let the call through: {}", bad);
     }
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// D103: an English Base is read by the same code as a Chinese one. `example-en/` is a whole content repo written in English; this
+/// runs it as shipped, then breaks a temporary copy once per English alias (section names, RULES.md markers, the observation
+/// section and its `[unanchored]` mark, the owner's assent words, the settlement words), so each one is shown to be read.
+#[test]
+fn example_en_is_a_whole_english_base_and_every_alias_is_read() {
+    let (base, root, codex_home, agy_conf) = setup_repo("en", "example-en");
+    let ch = codex_home.to_string_lossy().to_string();
+    let ac = agy_conf.to_string_lossy().to_string();
+    let penv = [("CODEX_HOME", ch.as_str()), ("PLUG_AGY_CONFIG", ac.as_str())];
+    let rs = root.to_string_lossy().replace('\\', "/");
+    let so = |o: &Output| String::from_utf8_lossy(&o.stdout).to_string();
+    let plug = |args: &[&str]| so(&run_plug(&root, args, None, &penv, &[]));
+    let check = || plug(&["check", "--no-expire"]);
+    let numbers = || fs::read_to_string(root.join("self/numbers.md")).unwrap();
+    let search = |args: &[&str]| { let mut a = vec!["search"]; a.extend(args); plug(&a) };
+
+    // 1. As shipped, the way the README runs it: a plain check with 0 ERROR, the numbers page read from English records, a 100% panel.
+    let pending = "proposals/pending/j4-termination-clause.md";
+    let chk = run_plug(&root, &["check"], None, &penv, &[]);
+    let chk_s = so(&chk);
+    assert!(chk.status.success() && chk_s.contains("errors 0") && !chk_s.contains("ERROR "), "example-en check:\n{}", chk_s);
+    // `plug check` moves a pending request to rejected/ 30 days after the date its name starts with. The example's has no date, so it stays.
+    assert!(root.join(pending).is_file() && !pending.rsplit('/').next().unwrap().starts_with(|c: char| c.is_ascii_digit()), "the example's pending request must survive a plain check");
+    let n0 = numbers();
+    for want in ["| rule references real | 4/4 |", "| four elements present | 2/2 |", "it was right 0 · I was right 0 · unclear 1", "decision records 2 (adr 2) · unanswered 0 · outcome pending 0"] {
+        assert!(n0.contains(want), "numbers page lacks `{}`:\n{}", want, n0);
+    }
+    let st = run_plug(&root, &["status"], None, &penv, &[]);
+    let st_s = so(&st);
+    assert!(st.status.success() && st_s.contains("SYNC RATE 100.0%") && st_s.contains("ALL SYSTEMS NOMINAL") && st_s.contains("1 registered (adr) · 1 pending"), "example-en status:\n{}", st_s);
+    let pin = so(&run_plug(&root, &["gate", "precompact"], Some(&json!({"hook_event_name":"PreCompact","cwd":&rs}).to_string()), &[], &[]));
+    assert!(pin.contains("answer in: English"), "pin:\n{}", pin);
+
+    // English search: an alias reaches its entry and expands to the entry's other names; D84 holds for English headings
+    // (a pending request is indexed from `Why` and `Strongest counter`, never from `Change`), and a heading is shown as the file spells it.
+    let hit = search(&["lock-in"]);
+    assert!(hit.contains("tools/adr/dict/reversibility.md") && hit.contains("tools/adr/playbooks/new-datastore.md"), "alias search:\n{}", hit);
+    let why = search(&["hole", "--scope", "proposals"]);
+    assert!(why.contains("proposals/pending/j4-termination-clause.md#L") && why.contains(" [Why] "), "the request's `Why` is not indexed:\n{}", why);
+    assert!(search(&["refuse", "--scope", "proposals"]).contains(" [Strongest counter] "), "the request's `Strongest counter` is not indexed");
+    assert!(search(&["gains", "--scope", "proposals"]).contains("showing 0/0"), "the request's `Change` section must stay out of the index");
+    assert!(search(&["measuring", "--scope", "tools"]).contains("[Basis]"), "a record's `Basis` should be found under its own English heading");
+    // A gloss after the name does not hide a request's two indexed sections: `check` reads `## 最强反证 (对 B)` as 最强反证, so the index
+    // has to as well, in both languages and with or without a space before the bracket, or a request passes the check-up and cannot be found.
+    let (glossed, shipped) = ("proposals/pending/j4-glossed.md", fs::read_to_string(root.join(pending)).unwrap());
+    for (why_h, counter_h) in [("Why (short)", "Strongest counter (to the clause)"), ("为什么（简）", "最强反证（对 B）"), ("为什么 (简)", "最强反证 （对 B）")] {
+        fs::write(root.join(glossed), shipped.replace("## Why", &format!("## {}", why_h)).replace("## Strongest counter", &format!("## {}", counter_h))).unwrap();
+        assert!(run_plug(&root, &["index"], None, &penv, &[]).status.success());
+        for (word, head) in [("hole", why_h), ("refuse", counter_h)] {
+            let s = search(&[word, "--scope", "proposals"]);
+            assert!(s.contains(&format!("{}#L", glossed)) && s.contains(&format!(" [{}] ", head)), "`## {}` of a request is not indexed:\n{}", head, s);
+        }
+    }
+    fs::remove_file(root.join(glossed)).unwrap();
+    assert!(run_plug(&root, &["index"], None, &penv, &[]).status.success());
+
+    // 2. The owner's look-first line: prints the Unified Diff, writes nothing, and is open to an agent environment too.
+    let rules_p = root.join("self/RULES.md");
+    let rules0 = fs::read_to_string(&rules_p).unwrap();
+    let dry = run_plug(&root, &["apply", pending, "--dry-run"], None, &[("CLAUDECODE", "1")], &[]);
+    let dry_s = so(&dry);
+    assert!(dry.status.success() && dry_s.contains("+- J4 · ") && dry_s.contains("without a termination clause"), "dry-run:\n{}", dry_s);
+    assert!(fs::read_to_string(&rules_p).unwrap() == rules0 && root.join(pending).is_file(), "--dry-run changed something");
+
+    // 3. Section names: every alias, any letter case, a parenthetical gloss after the name.
+    let rec = |name: &str, front: &str, body: &str| -> String {
+        let rel = format!("self/records/{}.md", name);
+        fs::write(root.join(&rel), format!("---\ntool: adr\nby: claude-code · test · 2026-12-01\nsituation: {}\n{}---\n{}", name, front, body)).unwrap();
+        rel
+    };
+    let three = "## Basis\nno similar record\n## Strongest counter\nc\n## What would change this\nw\n";
+    let alt = rec("2026-12-01-alias-table", "verdict: keep the monthly plan\n", "## EVIDENCE\nJ4 · first year with this vendor · No Similar Record so far\n## Counter (to the monthly plan)\nc\n## what would flip it\nw\n");
+    let c = check();
+    assert!(c.contains("errors 0"), "the alternate section names were not read:\n{}", c);
+    assert!(numbers().contains("| four elements present | 3/3 |") && numbers().contains("| rule references real | 5/5 |"), "alias-table record not counted:\n{}", numbers());
+    fs::write(root.join(&alt), fs::read_to_string(root.join(&alt)).unwrap().replace("## Counter (to the monthly plan)\nc\n", "")).unwrap();
+    let c = check();
+    assert!(c.contains(&format!("ERROR shape {} · body is missing section ## 最强反证 (or ## Strongest counter)", alt)), "a missing section should be named in both languages:\n{}", c);
+    // pre-commit reads the same shapes: the broken record is refused, a whole one commits freely.
+    git(&root, &["add", "self/records"]);
+    let bad_c = git(&root, &["commit", "-q", "-m", "broken record"]);
+    assert!(!bad_c.status.success() && String::from_utf8_lossy(&bad_c.stderr).contains("(or ## Strongest counter)"), "pre-commit let a record with a missing section through");
+    fs::write(root.join(&alt), fs::read_to_string(root.join(&alt)).unwrap().replace("## what would flip it", "## Strongest Counter\nc\n## What would change this")).unwrap();
+    git(&root, &["add", "self/records"]);
+    let ok_c = git(&root, &["commit", "-q", "-m", "record"]);
+    assert!(ok_c.status.success(), "an English record did not commit: {}", String::from_utf8_lossy(&ok_c.stderr));
+
+    // 4. Rule ids in `Basis`: a `### Rules` heading makes an id a citation (an unknown one is an ERROR), and `## Retired` is the retired tier.
+    let cited = rec("2026-12-01-cited", "verdict: v\n", "## Basis\n### Rules\nJ9\n### Earlier records\nno similar record, and J0 · self-host everything\n## Strongest counter\nc\n## What would change this\nw\n");
+    let c = check();
+    assert!(c.contains(&format!("ERROR rid {} · J9 not in RULES.md", cited)), "an id under `### Rules` should be a citation:\n{}", c);
+    assert!(c.contains(&format!("WARNING rid_retired {} · J0 retired", cited)), "`## Retired` was not read as the retired tier:\n{}", c);
+    fs::remove_file(root.join(&cited)).unwrap();
+
+    // 5. RULES.md markers in any letter case: `expires [on][:] <day>` in a section title, `review [by][:] <month>` on a line; an undated line under `Retired` is not nagged.
+    assert!(rules0.contains("(expires 2027-12-31;") && rules0.contains("(review by 2027-12)"), "the example's markers moved; update this test");
+    fs::write(&rules_p, format!("{}- J8 · an old habit, kept for the trail\n", rules0.replace("(expires 2027-12-31;", "(Expires on: 2020-01-31;").replace("(review by 2027-12)", "(REVIEW BY 2020-01)"))).unwrap();
+    let c = check();
+    assert!(c.contains("WARNING rules_expired self/RULES.md · section 'Current plan (Expires on: 2020-01-31;") && c.contains("expired (2020-01-31)"), "`expires` marker not read:\n{}", c);
+    assert!(c.contains("WARNING rules_review self/RULES.md · J4 due for review in 2020-01"), "`review by` marker not read:\n{}", c);
+    assert!(!c.contains("J8 carries no date"), "an undated line under `## Retired` should not be nagged:\n{}", c);
+    fs::write(&rules_p, &rules0).unwrap();
+
+    // 6. `## Observations` is the observation section and `[unanchored]` its mark: without the mark a line with no quote is an ERROR.
+    let dict_p = root.join("tools/adr/dict/reversibility.md");
+    let dict0 = fs::read_to_string(&dict_p).unwrap();
+    assert!(dict0.contains("(src: owner 2026-08 [unanchored])") && dict0.contains("(src: owner 2026-10 [unanchored])"), "the example's observation lines moved; update this test");
+    fs::write(&dict_p, dict0.replace("(src: owner 2026-08 [unanchored])", "(src: owner 2026-08)").replace("(src: owner 2026-10 [unanchored])", "(src: owner 2026-10 [Unanchored])")).unwrap();
+    let c = check();
+    assert!(c.matches("ERROR obs_src tools/adr/dict/reversibility.md:").count() == 1 && c.contains(" · src lacks quote or ^p ref"), "only the line that lost its mark should fail:\n{}", c);
+    fs::write(&dict_p, &dict0).unwrap();
+
+    // 7. The owner's words. Four new decisions are committed blind (PostToolUse sees them before `chosen` exists), then answered in English:
+    // two assents, two disagreements settled either way. The shipped pair has no blind commitment and one `unclear`.
+    let answered = [
+        ("2026-12-02-assent-a", "Renew for 12 months", "Agree, renewed for 12 months", ""),
+        ("2026-12-02-assent-b", "Stay on the current queue", "followed it", "it was right, but that is not a disagreement"),
+        ("2026-12-02-split-a", "Do not migrate this quarter", "Migrated anyway", "It was right: the migration ate the quarter"),
+        ("2026-12-02-split-b", "Buy the hosted one", "Built it in-house", "the vendor folded in March, so I was right"),
+    ];
+    for &(name, verdict, _, _) in &answered {
+        let rel = rec(name, &format!("verdict: {}\nchosen:\noutcome:\n", verdict), three);
+        let r = run_plug(&root, &["gate", "posttool"], Some(&json!({"tool_name":"Write","tool_input":{"file_path":rel},"cwd":&rs}).to_string()), &[], &[]);
+        assert!(r.status.success(), "posttool failed for {}", rel);
+    }
+    for &(name, verdict, chosen, outcome) in &answered { rec(name, &format!("verdict: {}\nchosen: {}\noutcome: \"{}\"\n", verdict, chosen, outcome), three); }
+    check();
+    let n1 = numbers();
+    assert!(n1.contains("| agreement rate (blind-valid) | 2/4  (2 without blind commitment) |"), "English assent words not read:\n{}", n1);
+    assert!(n1.contains("it was right 1 · I was right 1 · unclear 1"), "English settlement words not read:\n{}", n1);
+
+    // 8. The owner approves: the Unified Diff lands, is committed with its proposal hash, and the repo is still whole.
+    let app = run_plug(&root, &["apply", pending], None, &penv, &[]);
+    assert!(app.status.success(), "apply failed: {}", so(&app));
+    assert!(fs::read_to_string(&rules_p).unwrap().contains("and no term of any length without a termination clause (review by 2027-12)") && !root.join(pending).exists());
+    assert!(String::from_utf8_lossy(&git(&root, &["log", "-1", "--format=%B"]).stdout).contains("Proposal-Sha:"));
+    assert!(run_plug(&root, &["index"], None, &penv, &[]).status.success());
+    let c = check();
+    let st_s = plug(&["status"]);
+    assert!(c.contains("errors 0") && st_s.contains("SYNC RATE 100.0%") && st_s.contains("1 registered (adr) · 0 pending"), "after apply:\n{}\n{}", c, st_s);
     let _ = fs::remove_dir_all(&base);
 }

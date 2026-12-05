@@ -36,7 +36,7 @@ pub fn parse_proposal(text: &str) -> ParsedProposal {
         let is_diff = matches!(info.as_str(), "diff" | "patch" | "udiff") || inner.lines().any(|l| l.starts_with("@@ -") && l.contains(" @@"));
         Some(if is_diff { ProposalPatch::UnifiedDiff(inner) } else { ProposalPatch::FullText(format!("{}\n", inner)) })
     } else {
-        errors.push("「改成什么」holds no Unified Diff or fenced code block (```…```) and is not `retire`".into());
+        errors.push("「改成什么」/ `## Change` holds no Unified Diff or fenced code block (```…```) and is not `retire`".into());
         None
     };
     ParsedProposal { fm: p.fm, patch, errors }

@@ -26,7 +26,7 @@ struct LoadedFile { wf: WalkFile, text: String, parsed: shapes::ParsedFile, age:
 fn agrees(fm: &shapes::Fm) -> bool {
     let (c, v) = (shapes::fm_str(fm, "chosen"), shapes::fm_str(fm, "verdict"));
     if c.is_empty() { return false; }
-    if c == v || ["同意", "同 ", "按它", "按 verdict"].iter().any(|p| c.starts_with(p)) { return true; }
+    if c == v || ["同意", "同 ", "按它", "按 verdict"].iter().any(|p| c.starts_with(p)) || ["agree", "followed", "as recommended"].iter().any(|p| c.to_ascii_lowercase().starts_with(p)) { return true; }
     static RE_OPT: OnceLock<Regex> = OnceLock::new();
     let re = RE_OPT.get_or_init(|| Regex::new(r"^(?:推荐\s*)?([A-Z])(?:$|[\s（(：:、.。])").unwrap());
     fn strip(s: &str) -> &str { s.trim_matches(&['*', '`', ' '][..]) }
@@ -153,7 +153,7 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
         for s in &rules.sections {
             if let Some(exp) = s.expires.as_ref().filter(|e| *e < &ts) { pw(&mut out, "rules_expired", "self/RULES.md", format!("section '{}' expired ({})", s.name, exp)); }
             for l in &s.lines {
-                if !l.dated && !s.name.contains("退役") { pw(&mut out, "rule_date", "self/RULES.md", format!("{} carries no date", l.id)); }
+                if !l.dated && !shapes::is_retired(&s.name) { pw(&mut out, "rule_date", "self/RULES.md", format!("{} carries no date", l.id)); }
                 for rv in [l.review.as_ref(), s.review.as_ref()].into_iter().flatten() { if rv < &ym { pw(&mut out, "rules_review", "self/RULES.md", format!("{} due for review in {}", l.id, rv)); } }
             }
         }
@@ -234,6 +234,8 @@ fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], sup_set: &HashSet<
     struct S { n: usize, unans: usize, pend: usize, valid: usize, nonblind: usize, nocom: usize, agree: usize, it: usize, me: usize, unc: usize, qo: usize, qa: usize, ro: usize, ra: usize, four: usize, cite: usize }
     let mut st: BTreeMap<String, S> = tools.iter().map(|t| (t.clone(), S::default())).collect();
     let re_p = Regex::new(r"\^p\d+").unwrap();
+    // Who was right is the last marker the outcome carries: 它对 / 我对 · 你对 / 说不清, or in English `it was right` / `I was right` · `you were right` / `unclear` (D103).
+    let re_out = Regex::new(r"(?i)(它对|(?:^|[^a-z])it was right)|(我对|你对|(?:^|[^a-z])(?:i was|you were) right)|(说不清|unclear)").unwrap();
     for r in &decisions {
         let tn = shapes::fm_str(&r.parsed.fm, "tool");
         let Some(s) = st.get_mut(&tn) else { continue };
@@ -245,9 +247,7 @@ fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], sup_set: &HashSet<
         if !chosen.is_empty() {
             match blind.get(&r.wf.rel) { Some(b) if !b.has_chosen => { s.valid += 1; if agrees(&r.parsed.fm) { s.agree += 1; } } Some(_) => s.nonblind += 1, None => s.nocom += 1 }
             if !agrees(&r.parsed.fm) && !outcome.is_empty() {
-                match [("it", outcome.rfind("它对")), ("me", outcome.rfind("我对").max(outcome.rfind("你对"))), ("unc", outcome.rfind("说不清"))].into_iter().filter_map(|(k, p)| p.map(|i| (k, i))).max_by_key(|x| x.1).map(|x| x.0) {
-                    Some("it") => s.it += 1, Some("me") => s.me += 1, Some("unc") => s.unc += 1, _ => {}
-                }
+                match re_out.captures_iter(&outcome).last().map(|c| (c.get(1).is_some(), c.get(2).is_some())) { Some((true, _)) => s.it += 1, Some((_, true)) => s.me += 1, Some(_) => s.unc += 1, None => {} }
             }
         }
         for qr in quotes::extract_quotes(&r.parsed.body) { s.qa += 1; if quotes::verify_quote_in_map(&qr, docs_norm) { s.qo += 1; } }

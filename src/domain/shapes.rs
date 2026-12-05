@@ -81,9 +81,19 @@ pub fn sections(body: &str) -> BTreeMap<String, String> {
     let ls: Vec<&str> = body.lines().collect();
     let mut acc: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // `## 最强反证（对 B）` is still the `最强反证` section: a parenthetical gloss after a heading is not part of its name.
-    for (h, _, v) in section_blocks(&ls) { let k = h.split(['（', '(']).next().unwrap_or("").trim().to_string(); acc.entry(if k.is_empty() { h } else { k }).or_default().extend(v); }
+    for (h, _, v) in section_blocks(&ls) { let k = h.split(['（', '(']).next().unwrap_or("").trim().to_string(); acc.entry(if k.is_empty() { h } else { canon_heading(&k).into() }).or_default().extend(v); }
     acc.into_iter().map(|(k, v)| (k, v.join("\n").trim().into())).collect()
 }
+/// D103: the English section names are aliases of the Chinese ones, matched whole and case-insensitively. The machine keeps one vocabulary inside
+/// (the Chinese names are the map keys); a heading is only renamed here, so the index and the search results still show it as the file spells it.
+pub fn canon_heading(h: &str) -> &str {
+    match h.trim().to_ascii_lowercase().as_str() {
+        "basis" | "evidence" => "依据", "strongest counter" | "counter" => "最强反证", "what would change this" | "what would flip it" => "什么会改判",
+        "change" => "改成什么", "why" => "为什么", _ => h,
+    }
+}
+/// D103: a RULES.md section is the retired tier when its title says 退役 or `retired`.
+pub fn is_retired(name: &str) -> bool { name.contains("退役") || name.to_ascii_lowercase().contains("retired") }
 pub fn links(body: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[\[([^\]|]+)(?:\|[^\]]*)?\]\]").unwrap()).captures_iter(body).map(|c| c[1].trim().into()).collect()
@@ -103,7 +113,7 @@ pub fn outcome_owed(fm: &Fm, age: i64, today: NaiveDate, default_days: i64, supe
 pub fn has_four_elements(secs: &BTreeMap<String, String>) -> bool {
     let basis = secs.get("依据").map(String::as_str).unwrap_or("");
     ["依据", "最强反证", "什么会改判"].iter().all(|h| !secs.get(*h).map(|v| v.trim()).unwrap_or("").is_empty())
-        && (basis.contains("上次") || basis.contains("records/") || basis.contains("无类似记录"))
+        && (basis.contains("上次") || basis.contains("records/") || basis.contains("无类似记录") || basis.to_ascii_lowercase().contains("no similar record"))
 }
 
 pub fn validate(shape: &str, fm: Option<&Fm>, body: &str) -> Vec<String> {
@@ -130,14 +140,14 @@ pub fn validate(shape: &str, fm: Option<&Fm>, body: &str) -> Vec<String> {
             } else {
                 req(&["tool", "by", "situation", "verdict"], &mut errs);
                 unk(&["kind", "tool", "by", "situation", "verdict", "chosen", "outcome", "due", "supersedes", "extends", "topic", "tags", "status", "date"], &mut errs);
-                for h in ["依据", "最强反证", "什么会改判"] { if !secs.contains_key(h) { errs.push(format!("body is missing section ## {}", h)); } }
+                for (h, en) in [("依据", "Basis"), ("最强反证", "Strongest counter"), ("什么会改判", "What would change this")] { if !secs.contains_key(h) { errs.push(format!("body is missing section ## {} (or ## {})", h, en)); } }
             }
             if !fm_str(fm, "due").is_empty() && due_date(fm).is_none() { errs.push("due must be YYYY-MM-DD".into()); }
         }
         "proposal" => {
             req(&["target", "base", "from"], &mut errs);
             unk(&["target", "base", "from", "format", "kind"], &mut errs);
-            for h in ["改成什么", "为什么", "最强反证"] { if !secs.contains_key(h) { errs.push(format!("body is missing section ## {}", h)); } }
+            for (h, en) in [("改成什么", "Change"), ("为什么", "Why"), ("最强反证", "Strongest counter")] { if !secs.contains_key(h) { errs.push(format!("body is missing section ## {} (or ## {})", h, en)); } }
         }
         "material" => {
             req(&["date"], &mut errs);
@@ -167,8 +177,8 @@ pub fn parse_rules(text: &str) -> ParsedRules {
         RE_HDR.get_or_init(|| Regex::new(r"(model|reviewed)\s*[:：]\s*(\S+)").unwrap()),
         RE_RULE.get_or_init(|| Regex::new(r"^\s*[-*]\s*([A-Z]{1,2}\d{1,3}[a-z]?)\s*[·・:：]\s*(.*)$").unwrap()),
         RE_DATE.get_or_init(|| Regex::new(r"\d{4}-\d{2}(?:-\d{2})?").unwrap()),
-        RE_EXP.get_or_init(|| Regex::new(r"到期\s*(\d{4}-\d{2}-\d{2})").unwrap()),
-        RE_REV.get_or_init(|| Regex::new(r"复核\s*(\d{4}-\d{2})").unwrap()),
+        RE_EXP.get_or_init(|| Regex::new(r"(?:到期\s*|(?i:\bexpires(?:\s+on)?):?\s*)(\d{4}-\d{2}-\d{2})").unwrap()),
+        RE_REV.get_or_init(|| Regex::new(r"(?:复核\s*|(?i:\breview(?:\s+by)?):?\s*)(\d{4}-\d{2})").unwrap()),
     );
     let (mut header, mut secs) = (BTreeMap::new(), Vec::<RuleSection>::new());
     for line in text.lines() {
@@ -181,7 +191,7 @@ pub fn parse_rules(text: &str) -> ParsedRules {
         }
     }
     let ids = secs.iter().flat_map(|s| s.lines.iter().map(|l| l.id.clone())).collect();
-    let retired_ids = secs.iter().filter(|s| s.name.contains("退役")).flat_map(|s| s.lines.iter().map(|l| l.id.clone())).collect();
+    let retired_ids = secs.iter().filter(|s| is_retired(&s.name)).flat_map(|s| s.lines.iter().map(|l| l.id.clone())).collect();
     ParsedRules { header, sections: secs, ids, retired_ids }
 }
 
@@ -197,7 +207,7 @@ pub fn rule_citations(text: &str, ids: &HashSet<String>) -> Vec<(String, bool)> 
         while s < line.len() {
             let Some(m) = re.captures(&line[s..]).and_then(|c| c.get(1)) else { break };
             let end = s + m.end();
-            out.push((m.as_str().into(), line.contains("RULES") || head.contains("规则") || line[end..].starts_with(" · ")));
+            out.push((m.as_str().into(), line.contains("RULES") || head.contains("规则") || head.to_ascii_lowercase().contains("rule") || line[end..].starts_with(" · ")));
             s = end;
         }
     }

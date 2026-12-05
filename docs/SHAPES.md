@@ -4,9 +4,26 @@
 required fields may not. An unknown key in one of the three strict shapes is an ERROR. The truth of the field
 table is `validate()` in `src/domain/shapes.rs`.
 
-The frontmatter keys are English; the section headings are Chinese. Both are on-disk vocabulary, not prose:
-they are what the shape *is*, so they stay put even though everything the machine says is in English. Changing
-one is shape v2 and a `plug migrate`, not an edit.
+The frontmatter keys are English. The section headings and a handful of markers are on-disk vocabulary, not
+prose: they are what the shape *is*. Each of them has two spellings, Chinese and English, and the machine reads
+either one (D103). A Base written in English uses the right-hand column; nothing written in Chinese has to change,
+and the two may be mixed in one repo. The English spellings are matched case-insensitively.
+
+| where | Chinese | English |
+|---|---|---|
+| record sections | `依据` · `最强反证` · `什么会改判` | `Basis` (or `Evidence`) · `Strongest counter` (or `Counter`) · `What would change this` (or `What would flip it`) |
+| proposal sections | `改成什么` · `为什么` · `最强反证` | `Change` · `Why` · `Strongest counter` |
+| "nothing earlier", in a record's basis | `无类似记录` | `no similar record` |
+| a heading inside the basis that marks rule ids as citations | `规则` | any heading containing `rule` (`### Rules`) |
+| the owner agreed (`chosen`) | starts with `同意` · `同 ` · `按它` · `按 verdict` | starts with `agree` · `followed` · `as recommended` |
+| who was right (`outcome`) | `它对` · `我对` / `你对` · `说不清` | `it was right` · `I was right` / `you were right` · `unclear` |
+| RULES.md markers | `到期 2026-12-31` · `复核 2026-12` · a section whose title says `退役` | `expires 2026-12-31` (or `expires on`) · `review by 2026-12` (or `review`) · a section whose title says `retired` |
+| dictionary observations | `## 观察` · `[未锚]` | `## Observations` · `[unanchored]` |
+
+Inside the machine there is one vocabulary: a heading is mapped to its Chinese name when a file is parsed, and
+every check reads that. Search results and the index show a heading as the file spells it. A section name is
+matched whole, after any parenthetical gloss is dropped (`## Strongest counter (to B)` is `Strongest counter`).
+Changing what a name *means* is still a new shape version and a `plug migrate`, not an edit.
 
 ## Entry (dictionary `dict/*.md` and playbooks `playbooks/*.md` share one shape)
 
@@ -19,16 +36,20 @@ one is shape v2 and a `plug migrate`, not an edit.
 | legacy_id · origin | optional | old id; where it came from |
 
 Body sections: dictionary `定义 · 观察 · 关系 · 注`; playbook `原理 · 问题 · 练习 · 信号 / 反模式 / 退出条件`
-(and optionally `动作`). Links are `[[title or alias]]`; across equipment, `[[equipment/title]]` — and that
-equipment has to be declared in plug.yaml's `depends`.
+(and optionally `动作`). In English: `Definition · Observations · Relations · Note` and `Principle · Questions ·
+Exercise · Signals / anti-patterns / exit`. Of these the machine reads only the observation section; the other
+names are a convention, so keep to one set per Base. Links are `[[title or alias]]`, matched exactly as the title
+or alias is written; across equipment, `[[equipment/title]]` — and that equipment has to be declared in
+plug.yaml's `depends`.
 
-Observation lines (the `- ` lines under `## 观察`):
+Observation lines (the `- ` lines under `## 观察` or `## Observations`):
 
 ```
 - statement [[link]]* ^pNNNN (src: doc-id#seq "anchor sentence")   sourced: the sentence must grep in that doc
 - [?] statement … (src: …)                                          unreviewed (used during migration)
 - a synthesis ^pNNNN (src: ^p0001 ^p0002)                           synthesis: cites other lines' anchors, which must exist
-- a line with no original (src: doc-id p.12 [未锚])                 only from a proposal the owner approved
+- a line with no original (src: doc-id p.12 [未锚])                 only from a proposal the owner approved;
+                                                                    in English `(src: owner 2026-08 [unanchored])`
 ```
 
 ## Record (the flight log, `self/records/<date>-<slug>.md`)
@@ -37,11 +58,13 @@ Observation lines (the `- ` lines under `## 观察`):
 |---|---|---|
 | kind | no (v2) | `decision` (default when `tool` is set) or `note` (auto-inferred when `tool` is absent or `none`; notes only need `situation`, `title`, or body and are excluded from sync-rate and 30-day outcome warnings) |
 | tool · by · situation · verdict | yes for `decision` | by = pilot · model · date; written before the owner sees it (`PostToolUse` records a pre-reveal hash in `.kb/blind.jsonl`) |
-| chosen · outcome | filled in later | chosen = what the owner picked; outcome may say 它对 / 我对 / 说不清 |
+| chosen · outcome | filled in later | chosen = what the owner picked; it counts as agreement when it equals the verdict, opens with an assent word (`同意` / `按它` / `agree` / `followed` / `as recommended`), or opens with the same option letter as the verdict. outcome may say `它对` / `我对` / `说不清`, or `it was right` / `I was right` / `unclear`; the last such marker in the text is the one counted |
 | due | no | calendar day this judgment is settled, `YYYY-MM-DD`; from that day `plug status` shows one informational line and `plug check` a `due` WARNING until `outcome` is filled |
 | supersedes · extends · topic · date | no (v2) | `supersedes` links to an older record (hidden by default Active-Heads search, visible with `--history` and `--view spine`); `topic` feeds `topic_pulse` and `plug review` |
 
-Three fixed body sections (for `decision` records): `依据` (any R-id it names must exist; citing `records/…` counts as citing a record; `(src: doc#seq "sentence")` or `^pNNNN` counts as a quote) · `最强反证` · `什么会改判`. A disagreement is `verdict != chosen`, computed when asked and never stored.
+Three fixed body sections (for `decision` records): `依据` / `Basis` (any R-id it names must exist; citing `records/…` counts as citing a record, and `无类似记录` / `no similar record` says there is none; `(src: doc#seq "sentence")` or `^pNNNN` counts as a quote) · `最强反证` / `Strongest counter` · `什么会改判` / `What would change this`. A disagreement is `verdict != chosen`, computed when asked and never stored.
+
+One thing to know when writing `verdict` and `chosen` in English: a value that opens with a single capital letter and a space or a colon is read as an option letter, so `A: sign for 12 months` against `A` is agreement, and so is `I would wait` against `I signed anyway`. Open a free-text verdict with a word, not with `A …` or `I …`.
 
 The Stop hook (`plug gate stop`) nudges once at the end of a session if none was written; it never blocks, and `.plug-off` silences it.
 
@@ -53,7 +76,7 @@ The Stop hook (`plug gate stop`) nudges once at the end of a session if none was
 | base | yes | the target's current git blob short hash (`plug hash <file>`); `new` for a new file |
 | from | yes | the record that triggered it, or `学:doc-id` |
 
-Three body sections: `改成什么` (a ```diff Unified Diff code block for existing files, a whole-file ```` ```md ```` code block for `base: new` or full replacement, or `retire` on the first line) · `为什么` · `最强反证`. Approved ones go to `applied/`, rejected or expired ones to `rejected/` with a final `rejected: date · reason` line.
+Three body sections: `改成什么` / `Change` (a ```diff Unified Diff code block for existing files, a whole-file ```` ```md ```` code block for `base: new` or full replacement, or `retire` on the first line) · `为什么` / `Why` · `最强反证` / `Strongest counter`. Approved ones go to `applied/`, rejected or expired ones to `rejected/` with a final `rejected: date · reason` line. A pending one expires 30 days after the date its file name starts with (or, with no date in the name, after its first commit).
 
 Every proposal ends with the owner's copy-paste block — `plug check` warns (code `footer`) when a pending one
 does not have it. Two forms, because `!` runs inside the pilot's own environment and `plug apply` refuses that:
@@ -71,8 +94,9 @@ look first (anyone, anywhere):  plug apply proposals/pending/<file>.md --dry-run
 ## The rule file self/RULES.md (not a shape — one file)
 
 Header `model: … reviewed: YYYY-MM-DD`; `## section` = a tier; every line `- R12 · statement [YYYY-MM · source]`.
-`到期 YYYY-MM-DD` in a section title (expired = the whole section is void → WARNING) and `复核 YYYY-MM` (past →
-WARNING) are read by the machine. The file ends with `## 已退役`.
+`到期 YYYY-MM-DD` / `expires YYYY-MM-DD` in a section title (expired = the whole section is void → WARNING) and
+`复核 YYYY-MM` / `review by YYYY-MM` (past → WARNING) are read by the machine. The file ends with `## 已退役` /
+`## Retired`: a rule cited from there draws a `rid_retired` WARNING, and its lines need no date.
 
 ## Material (`tools/<t>/materials/*.md`)
 
@@ -125,6 +149,8 @@ Deny rules and pre-commit only ever cover `self/` and the equipment registered i
 ## plug.yaml
 
 `machine` (pins the machine version) · `shape_version` (1 or 2) · `self` · `proposals` · `index` (default `.kb/state.sqlite`) · `books_index` (default `.kb/books.sqlite`) · `index_md` · `numbers` · `hooks` · `pin` · `memory` (default `self/memory`) · `logs` (optional multi-pilot transcript dir) · `language` · `tools[{name, path, depends, ttl_days, unreviewed, outcome_days}]` · `pilots{name: {skills, user_skills}}` · `outbound[{tool, match, except}]` · `protected` / `unprotected` · `protect` · `exclude` · `corpus[{path, tool, sub}]` · `books` · `aliases` (YAML/TSV/Markdown alias files or inline map) · `prompt_hints[{id, pattern, hint, cooldown_hours}]` · `outcome_days` · `review_interval_days` · `topic_pulse_sessions` · `topic_pulse_fragments`. The only place in a content repo where a path may appear.
+
+Two defaults are Chinese: when plug.yaml does not set them, `numbers` is `self/数字.md` and `language` is `中文`. An English Base sets both, as `example-en/plug.yaml` does (`numbers: self/numbers.md`, `language: English`).
 
 `exclude:` is a list of globs that `walk()` skips, so those files never reach the index, the check-up or the
 human-readable index. It is a **visibility** switch and nothing else: an excluded file is exactly as protected as

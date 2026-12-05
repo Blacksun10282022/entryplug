@@ -11,13 +11,13 @@ Both limits are enforced in code, not in the prompt:
 - **Protected files.** A unified `PreToolUse` worktree lock (across Claude Code, Codex and Antigravity), Claude Code `permissions.deny`, and a Git `pre-commit` hook refuse edits and commits to the person's rules, facts, `plug.yaml` and approved tools. The agent writes a Unified Diff refit request instead; only the owner can apply it.
 - **Outbound actions.** The same `PreToolUse` hook (`plug gate pretool`) refuses common outbound write commands (`git push`, `gh`, HTTP POST, mail, publish and send tools), verified in Claude Code, Codex and Antigravity. It is a tripwire, not a sandbox: code outside its list can still reach the network.
 
-Measured (details in [How it is measured](#how-it-is-measured)): release binary is **3.05 MB** (3,399 production Rust LOC); retrieval recall@10 is **0.98** on the public 50-case gold set with zero external segmenter; the locks, gates, concurrency, and no-leak ratchets pass `cargo test --offline` in ~6 s. In a private blind benchmark, answers with EntryPlug were preferred on all six situations for each of four agent models (one judge, situations chosen by the author; caveats below).
+Measured (details in [How it is measured](#how-it-is-measured)): release binary is **3.08 MB** (3,390 production Rust LOC); retrieval recall@10 is **0.98** on the public 50-case gold set with zero external segmenter; the locks, gates, concurrency, and no-leak ratchets pass `cargo test --offline` in ~5 s. In a private blind benchmark, answers with EntryPlug were preferred on all six situations for each of four agent models (one judge, situations chosen by the author; caveats below).
 
 The rest of this README uses the project's own vocabulary: the agent is the **pilot**, the person's notes are the **Base**, their tools are **Equipment**, and the two limits are the **berserk lock** and the **sortie lock**.
 
 ---
 
-entryplug is the plug that lets a coding agent work from one person's written judgment without ever rewriting it. Three file shapes, one read-only search interface, two machine-enforced locks, one self-check. It does not judge, it does not orchestrate, and it does not learn on its own. A Sunzi example equipment ships with it, so the automated acceptance suite and a reproducible benchmark both run in five minutes. This is something I use myself. It is not a general-purpose product.
+entryplug is the plug that lets a coding agent work from one person's written judgment without ever rewriting it. Three file shapes, one read-only search interface, two machine-enforced locks, one self-check. It does not judge, it does not orchestrate, and it does not learn on its own. An English example Base ships with it (`example-en/`: an engineering lead's rules and one piece of equipment for reviewing technical and vendor decisions), so the whole machine runs on your screen in five minutes; the acceptance suite and a reproducible retrieval benchmark run from the same clone. A Base can be written in English or in Chinese: every section name and marker the machine reads has both spellings. This is something I use myself. It is not a general-purpose product.
 
 *Entryplug is the plug any pilot (Claude Code, Codex or Antigravity) inserts into one person's **Base** (rules, records, memory, facts) to fight with that person's **Equipment** (tools). The owner never pilots; the pilot never edits the Base. The pattern is called **Base and Equipment**.*
 
@@ -29,7 +29,7 @@ entryplug is the plug that lets a coding agent work from one person's written ju
 Three things are measured, three separate ways, and never mixed into one number:
 
 - Retrieval runs against a **public gold set** of 50 cases anyone can rerun: recall@10 is 0.98 (Chinese 0.96, English 1.00).
-- The locks, gates, concurrency, and no-leak ratchets run in `cargo test --offline` (6/6 Rust integration & ratchet suites, plus live 4-step `plug check --contact` across Claude Code, Codex, and Antigravity).
+- The locks, gates, concurrency, and no-leak ratchets run in `cargo test --offline` (10/10 Rust integration & ratchet tests, plus live 4-step `plug check --contact` across Claude Code, Codex, and Antigravity).
 - A **private blind benchmark** runs on the owner's own situations, registered as hashes: the equipped answer was the blind pick on all six situations for each of four different pilots (95% interval 0.61 to 1.00).
 
 ## What it does (all of it is in the machine; the content is never here)
@@ -39,7 +39,7 @@ Three things are measured, three separate ways, and never mixed into one number:
 | `plug index [--full] [--books]` | walks the content repo in parallel (rayon), validates shapes, chunks, and indexes pure CJK 2-grams + lowercased ASCII into Schema v2 `.kb/state.sqlite` (contentless 2-column FTS5 with 20× title boost) and optional cold `.kb/books.sqlite`; writes the bounded Active-Heads `index.md` (<=50 KB) and each equipment's `playbooks/INDEX.md`, and mirrors manuals into pilot skill dirs |
 | `plug search` / MCP `search` | strictly read-only (`SQLITE_OPEN_READ_ONLY`): multi-query round-robin merge, alias expansion, scopes (`tools` · `corpus` · `books` · `logs` · `memory` · `all`), Active Heads default (`--history` shows superseded records), `--view compact\|spine`, date/series/tool/kind filters. **No reranking**: reading the window and weighing it is the pilot's job. Never writes on MCP; surfaces staleness ahead of hits |
 | `plug status [--emit] [--json]` | boot self-check across 7 layers (index, Base, AT-Field, berserk lock, sortie lock with exact matcher audit, Worktree vs `HEAD`, equipment bay) plus `.plug-off`, `Records due`, and `Review due`. Exits nonzero only when the index itself is unusable |
-| `plug check [--contact <pilot>]` | check-up: ERROR / WARNING one line at a time, shape v1/v2 validation, quote & rule-id verification, tracked-clean equipment `checks/*.py`, 30-day proposal expiry, revived decision-only `self/数字.md` (with `.kb/blind.jsonl` commitment check), and 4-step `--contact` smoke test |
+| `plug check [--contact <pilot>]` | check-up: ERROR / WARNING one line at a time, shape v1/v2 validation, quote & rule-id verification, tracked-clean equipment `checks/*.py`, 30-day proposal expiry, the decision-only numbers page `self/numbers.md` (with `.kb/blind.jsonl` commitment check), and 4-step `--contact` smoke test |
 | `plug apply <proposal>` | owner-only approval: verifies `base` short hash, applies ```diff Unified Diff (or full-text for `base: new`, or `retire`), rolls back on any introduced ERROR or commit failure, commits with `--only`, re-indexes, and auto-syncs installed pilot wiring when `plug.yaml` changes |
 | `plug gate <subcommand>` | built-in native hooks (`pretool`, `posttool`, `prompt`, `precommit`, `precompact`, `stop`): unified worktree berserk + sortie locks, concurrent WAL hot-indexing + blind commitment + fast quote verification, cross-pilot prompt hints & `topic_pulse` |
 | `plug trace sync` | incrementally extracts Claude Code / Codex / Antigravity JSONL transcripts (workspace-filtered, secret/PEM/card/ID masked, >2000-char pastes offloaded) into `logs/` searchable via `scope=logs` |
@@ -70,25 +70,29 @@ A blind judge once wrote a complete, confident verdict from the file names alone
 ```
 git clone <this repo> entryplug && cd entryplug
 cargo build --release       # produces target/release/plug(.exe), ~3 MB, zero runtime deps
-plug --root example-tool index --full
-plug --root example-tool status
-plug --root example-tool search 诡道
-plug --root example-tool check
-plug --root example-tool eval bench/public/goldset-sunzi.yaml
-cargo test --offline        # C0-C4 acceptance, v2 gates/concurrency/diffs, LOC & no-leak ratchets
+plug --root example-en index --full
+plug --root example-en status
+plug --root example-en search "lock-in"
+plug --root example-en check
+plug --root example-en apply proposals/pending/j4-termination-clause.md --dry-run
+cargo test --offline        # acceptance on both examples, gates/concurrency/diffs, LOC, no-leak & English-only ratchets
 ```
 
-`plug search` covers the dictionary, the playbooks and the records by default; the corpus needs `--scope corpus` (`scope=corpus` over MCP). With no hits the tail line says which scope was searched and when the index was built; with no index it says so and exits 1.
+`plug` here is `target/release/plug` (`plug.exe` on Windows); put that directory on your PATH or type the path.
+
+`example-en/` is a small synthetic Base: an engineering lead's rules (`self/RULES.md`), checkable facts, two past decisions, and one piece of equipment, `adr`, that reviews a technical or vendor decision before it is made. `index` builds the search index; `status` prints the boot panel; `search "lock-in"` reaches the dictionary entry through an alias; `check` validates every shape and reports 0 errors; `apply … --dry-run` prints the rule change a pilot has proposed and the owner has not yet approved. Two things in that output are the machine telling the truth about a repo nobody has wired yet: `status` shows the two locks as not installed, and `check` warns that four hooks have never fired. `plug init` in a content repo of your own is what arms them.
+
+`plug search` covers the dictionary, the playbooks and the records by default; the corpus needs `--scope corpus` (`scope=corpus` over MCP). With no hits the last line reads `showing 0/0`; with no index it says so and exits 1.
 
 That is the machine running on the example. To run it on your own judgment, build your own Base (next section). Integration templates are in `pilots/claude-code/`, `pilots/codex/` and `pilots/antigravity/`, the native gates in `src/gates/mod.rs`, the shapes in `docs/SHAPES.md`, and every call made along the way in `docs/DECISIONS.md`.
 
 ## Your own Base
 
-entryplug is the machine: clone it once and keep your own material out of it. Your Base is a separate git repository of your own, shaped like `example-tool/`. Work **from inside that repository**: open Claude Code, Codex or Antigravity there, not in `entryplug/`, because the deny rules only bind a session whose project root is the content repo, and Antigravity finds its plugin only by walking up from where it was started.
+entryplug is the machine: clone it once and keep your own material out of it. Your Base is a separate git repository of your own, shaped like `example-en/`. Work **from inside that repository**: open Claude Code, Codex or Antigravity there, not in `entryplug/`, because the deny rules only bind a session whose project root is the content repo, and Antigravity finds its plugin only by walking up from where it was started.
 
 ```
 mkdir my-unit && cd my-unit && git init
-cp <entryplug>/example-tool/plug.yaml .     # then set tools: [] and your language:, keep the outbound: block
+cp <entryplug>/example-en/plug.yaml .       # then set tools: [] and your language:, keep the outbound: block
 mkdir -p self/facts self/records proposals/pending
 # write self/RULES.md, self/style.md and one file in self/facts/ (see below), then:
 git add -A && git commit -m "Base: first rules"
@@ -103,11 +107,11 @@ Order matters. Settle `plug.yaml` and write the first rules **before** `plug ini
 
 ### What goes in it
 
-- **`self/RULES.md`**: five to ten decisions you keep making again. Two tiers work well, as in the example: hard lines (the pilot stops and names the conflict; it cannot overrule them) and judgment rules (it may disagree, naming the rule and why, and you decide). One rule per line, `- J1 · statement [YYYY-MM · source]`. The file opens with `model: … reviewed: YYYY-MM-DD` and ends with a `## 已退役` section, where a rule goes when it retires instead of being deleted. The machine reads three markers as written, in an English Base too: `复核 YYYY-MM` (review by), `到期 YYYY-MM-DD` in a section title (the section expires), and `退役` in a section title (retired). The full format is in `docs/SHAPES.md`.
+- **`self/RULES.md`**: five to ten decisions you keep making again. Two tiers work well, as in the example: hard lines (the pilot stops and names the conflict; it cannot overrule them) and judgment rules (it may disagree, naming the rule and why, and you decide). One rule per line, `- J1 · statement [YYYY-MM · source]`. The file opens with `model: … reviewed: YYYY-MM-DD` and ends with a `## Retired` section, where a rule goes when it retires instead of being deleted. The machine reads three markers: `review by YYYY-MM` on a rule line (due for a second look from the next month on), `expires YYYY-MM-DD` in a section title (the whole section lapses after that day), and `Retired` in a section title. The full format, with the Chinese spelling of every marker and section name, is in `docs/SHAPES.md`.
 - **`self/facts/`**: what is true and checkable about your situation (dates, numbers, constraints), each with its source. Not opinions.
 - **`self/style.md`**: how answers should read: language, length, what to leave out.
 - **`self/records/`**: leave it empty. The pilot writes the flight log as you work, and new rules come out of it.
-- **`tools/`**: no equipment on day one. When the same kind of question keeps coming back, build one in `workshop/` on the pattern of `example-tool/tools/sunzi/`, then register it with a refit request.
+- **`tools/`**: no equipment on day one. When the same kind of question keeps coming back, build one in `workshop/` on the pattern of `example-en/tools/adr/`, then register it with a refit request.
 
 ### Building it with your pilot
 
@@ -115,7 +119,7 @@ Most people will let the pilot do the typing. Do it in the new, empty folder, be
 
 ```
 Set up an entryplug content repo in this folder, using <entryplug>/docs/SHAPES.md and
-<entryplug>/example-tool/ as the reference. Copy plug.yaml from the example, set tools: [] and
+<entryplug>/example-en/ as the reference. Copy plug.yaml from the example, set tools: [] and
 language: English, keep the outbound: block. Create self/RULES.md with the header and two tiers but
 no rules, plus self/style.md, self/facts/ and self/records/. Then interview me, one question at a
 time, about decisions I keep making again, and write my answers as rules in my words. Do not invent
@@ -132,9 +136,9 @@ A Base the model wrote on its own holds the model's judgment, not yours; the loc
 
 `plug status` is the boot self-check. It is a panel of measured facts: the index is really queried and timed. It is never the rules and never a search result.
 
-![boot panel](docs/boot-panel.svg)
+![boot panel](docs/boot-panel-en.svg)
 
-The panel above is the Sunzi example equipment as it ships, before `plug init`. The self-check finds the index, the Base, the worktree, and the equipment bay healthy (`[OK]`) and the locks not installed (`[NG]`), and names what to run (`plug init --pilot all`). The panel reports whatever it actually finds: `plug init` in a content repo arms the berserk lock, and the sortie lock arms per pilot once that pilot has trusted the hooks. Reporting orange until those locks are armed is the self-check doing its job.
+The panel above is the English example as it ships, before `plug init`. The self-check finds the index, the Base, the worktree, and the equipment bay healthy (`[OK]`) and the locks not installed (`[NG]`), and names what to run (`plug init --pilot all`). The panel reports whatever it actually finds: `plug init` in a content repo arms the berserk lock, and the sortie lock arms per pilot once that pilot has trusted the hooks. Reporting orange until those locks are armed is the self-check doing its job.
 
 `plug init` wires the panel into SessionStart. By hand it is:
 
@@ -150,72 +154,85 @@ A record may carry `due: YYYY-MM-DD`, the day its judgment is to be settled. Fro
 
 ## With the plug and without it
 
-Below is one pair: the same situation answered twice on the Sunzi example equipment by the same model (gpt-6-astra), once with the equipment and once as the bare model. There is no score attached. Read the two and see the difference yourself.
+Below is one pair: the same message answered twice by the same model, Claude Fable 5.2 (`claude-fable-5-2`), on 2026-12-05. Once it was the pilot of a fresh copy of `example-en/` with the `adr` equipment installed; once it was the bare model, handed the message and nothing else. Each arm ran once and is printed whole, unedited. There is no score attached. Read the two and see the difference yourself.
 
-> 一个合作方谈了两个月，每次都说「再等等，下周给答复」，但每次会面又主动加新条件。我这边预算月底到期。要不要现在给最后期限？
-
-*Link targets shortened to repo paths; nothing else edited.*
+> Our managed Postgres vendor just offered 38% off if we commit to three years, and the quote expires Friday. We've been with them five months, month to month, with no incidents. Finance wants the saving for next year's cost target. Should I sign?
 
 <details>
-<summary>A. With the plug (the Sunzi equipment)</summary>
+<summary>A. With the plug (the adr equipment)</summary>
 
-**要，现在就设定本轮合作的截止日。日期从预算月底到期往前倒排，留足你方审批、签约或下单的时间；到点拿不到必要确认，就停止为这一轮继续等待。** 前提是，这个后果你确实会执行。
+No. Not three years, and not by Friday. Ask them for a 12-month price instead.
 
-[my reading] 我读这个局面，最关键的是：**答复不断往后移，条件却不断往前加。** 对方每次会面都有机会增加要求，你却越来越接近预算到期。即使你还没有接受任何新增条件，继续这样谈，也会压缩你审核条件和决定退出的时间。
+**Why**
 
-用 sunzi 的几个概念拆开看：
+- **J4.** No term over 12 months in the first year with a vendor, and you are five months in (since 2026-07-01). I agree with it here. [my reading] No incident in five months means you have not seen how they handle one, and for a database that is what you are buying.
+- **J2.** No exit cost is written down anywhere I can see, so I started one in `work/adr/2026-12-05-postgres-exit-cost.md`. At the $2,400/month you pay (2026-11):
+  - Saving over the term: $32,832 ($912/month). The vendor's 38%, if it comes off today's price and holds for 36 months.
+  - Spend committed: $53,568 (36 × $1,488).
+  - Exit cost today: $0 committed, plus a migration and an egress price nobody has sized.
 
-- **形：先看你能守住什么。** 目前确定的是你的预算有期限；你有没有替代方案、能否延期、接受不了哪些条件，还不清楚。先把最晚确认日和可接受条件定下来，才能知道自己能等到哪里。《形》引用的“不可胜在己，可胜在敌”，落在这里，就是先安排好自己能控制的部分。[《形》·观察 ^p0012](example-tool/tools/sunzi/dict/xing.md)
-- **势：[my reading] 时间正在增加你这边的压力。** 对方等一天付出多少，我们不知道；但你的剩余办理时间确实在减少。已经谈了两个月，也容易让你为了不白谈而接受最后一轮条件。
-- **虚实：[my reading] 现在谈判的节奏主要跟着对方走。** “下周答复”和“再加一项”不断改变你接下来要处理的事。设截止日，是把你方资源安排重新放进谈判。《虚实》以“致人而不致于人”观察这种主动权关系。[《虚实》·观察 ^p0021](example-tool/tools/sunzi/dict/xu-shi.md)
+  [my reading] With no way out, that beats month to month only if you are still there in month 23. Leave in month 18 and you still owe $26,784.
+- **October.** `records/2026-10-20-observability-three-year-term.md` is the same shape of offer. Verdict: 12 months. You signed 24 months with no termination clause. Outcome: unclear. It saves $660 a month, and the per-host price change in month two cannot be escaped.
+- **Finance.** The 2027 target is about $1,650/month (15% off about $11,000/month, 2026-11). The 38% is 55% of it. [my reading] A 12-month term signed this month ends December 2027. Its whole saving lands in the target year. Its renewal lands when J4 is up for review and P1 expires.
 
-目录匹配是 **partial（部分命中）**：[《对方在谈判里拖延》](example-tool/tools/sunzi/playbooks/opponent-delays.md) 的“信号／反模式／退出条件”覆盖反复改期和新增条件；但你没有说自己准备让步，也没有交代对方是否已经给过书面时间表，不能把整个打法照套。
+**Strongest counter**
 
-**最强反证是：对方可能真的卡在内部审批。** 联系人可能没有拍板权，新条件可能来自不同审批人的陆续反馈。期限过短，可能让本来能成的合作提前结束。因此，我还看不清他们是否故意拖延，也不能判断给期限能否促成成交；现有信息足够支持你限制等待时间。
+$10,944 a year is over half the target in one signature. Postgres is the piece you are least likely to leave. [my reading] It is also one of the easier ones to move, so the lock is money, not technology. Stay 23 months and three years wins. A 12-month counter may come back far below 38%. If they refuse everything, waiting out the first year costs $6,384 in savings not taken (7 × $912).
 
-**会让我改判的，是可核实的推进证据：** 谁最终拍板、还有哪些审批事项、完整条件是什么、何时完成，并由实际负责人确认。如果这些节点能赶上你的预算窗口，可以按节点继续等。“下周应该可以”本身还不够。如果你的预算实际上可以延期，也应重新计算期限。
+**What would change this**
 
-今天先做一件事：**确认你方使用这笔预算必须完成哪些手续、需要几天，从月底倒推出最晚确认日。** 同时想清楚，到那一天仍没确认，你是否接受本轮不成。没有这个准备，最后期限很容易又变成一次延期。
+A written right to end for convenience at a capped fee, with unit prices locked for the 36 months. Then I judge it again, probably yes. J4's wording would still say no; setting it aside is your call. A price lock alone does not change it. Time does: after 2027-07-01, with one bad month handled well.
 
-日期核定后，你可以这样说：
+**Next step**
 
-> 为安排本轮合作，请在［日期］前确认完整条件及［本轮所需文件］；如仍有审批未完成，请一并列明剩余事项、负责人和完成时间。这个日期之后，我们无法继续按本轮预算安排；后续合作需重新确认预算和条件。
+Say this to the vendor. Nothing has been sent; the draft is in `work/adr/2026-12-05-postgres-vendor-reply-draft.md`.
 
-新增条件可以评估，但每次增加条件，都应重新核算成本和所需时间，不能默认再换来一周。
+> We don't sign terms over 12 months in our first year with a vendor, so I can't take 36 months by Friday. Please send me your 12-month price in writing. On the 36-month quote I need three answers in writing: the fee to end it for convenience, whether unit prices are fixed for the whole term, and what the 38% is taken off. Can you hold the quote until I have those?
 
-你有两个具体选项：
+If the offer is still there next week, the deadline was a tactic.
 
-- **A｜现在明确本轮截止日。** 适合预算期限确定、你也准备到点停止等待的情况。要求此前交齐必要确认，逾期结束这一轮预算安排，保留以后重谈的余地。
-- **B｜先给一次短的核实窗口。** 例如两个工作日，且不能超过你方最晚确认日。让对方说明拍板人、剩余审批和书面时间表；能落实就按节点等，仍只有“下周”就执行本轮截止。
+[what I did not look up] The quote itself (what the 38% is taken off, any price lock, the cost of leaving early); their 12-month and egress prices; the engineer-weeks a move takes; your own alerts for the five months (the facts row cites their status page); whether a DPA with them is signed (B1).
 
-[what I did not look up] 未核查对方真实审批链、最近五次原始往来、双方替代方案及预算文件；未打开语料原文或外部行情材料。
-
-你选什么？（一句话 / A / B；不想说就跳过）
+Which way, or neither? Hold at 12 months: you send the note today or Monday, and I set their price against the 38% and the target when it arrives, ready for Finance. Or go past J4 again for the 38%: I cut the note down to the exit fee and the price lock, and an engineer times an off-peak dump and restore of the 310 GB (2026-11) before Friday, so the exit cost holds a measured number when you decide.
 
 </details>
 
 <details>
 <summary>B. Without the plug (the bare model)</summary>
 
-**建议现在给出明确期限，并把它定义为“本轮预算和方案的有效期”。** 你有真实的时间约束，继续开放式等待，会让预算风险全部落在你这边。
+No, not this offer as it stands, and don't let Friday decide it. Go back to the vendor this week with a counter instead.
 
-值得警惕的是：对方一边推迟答复，一边增加条件，说明谈判还没有真正收口。原因可能是内部无法拍板、合作优先级低，也可能是在持续争取更好的条件。现在不必猜透动机，关键是检验对方能否作出具体承诺。主动见面说明有兴趣，不能等同于准备成交。
+Why not the three-year as written:
 
-可以按三个步骤推进：
+- **Term:** Finance needs a saving next year, and the vendor is asking for three. A one-year term would also produce a saving, at a smaller discount. The extra two years are the vendor's ask, and they carry the risk.
+- **Track record:** Five months with no incidents means you haven't yet seen how they handle one. You also haven't seen a major-version upgrade, a restore under pressure, or a price change. The contract would run seven times as long as your whole history with them.
+- **Arithmetic:** This assumes flat usage and the discount applying to your whole bill.
+  - Three years at 62% of today's price adds up to about 22 months of today's bill, so the deal only wins if you would have stayed past month 22 anyway.
+  - If you have to leave at month 12, you still owe roughly 15 months' worth for a database you no longer use.
+  - If you let the quote lapse and the same offer comes back next quarter, the delay costs about one month's bill.
+- **Deadline:** The Friday date is most likely set by their sales calendar, not by anything about the price. I'd expect this offer, or one close to it, to be available again. That is my read of how these deals usually go, not something I can promise.
 
-1. **先确定你自己的最晚成交日。** 从月底倒推内部审批、法务、签约等必要时间，留出余量。期限不能设在预算到期当天。
-2. **要求一次性列清剩余条件和决策流程。** 明确还差什么、谁能拍板、何时完成。继续新增实质条件，就需要重新评估价格、交期和可行性。
-3. **说明到期后的实际处理。** 未能按期完成，就结束本轮预算安排；以后再谈，按届时预算和条件重新评估。只给你确实会执行的后果。
+What I'd ask for before Friday:
 
-可以这样说：
+1. A one-year commitment, and the discount that comes with it.
+2. Failing that, the three-year at 38% with a way out. That means a right to terminate at month 12, even if you repay part of the discount, or a right to step the commitment down each year.
 
-> 我们希望促成合作，也需要配合月底的预算截止时间。按内部流程倒推，需要在×月×日前确认全部商务条件，并在×月×日前完成必要审批和签约。请贵方在第一个日期前汇总所有剩余条件，并确认最终决策人和审批时间表。若无法按期完成，本轮预算将无法继续为该项目保留，后续合作需要按届时情况重新评估。
+Whichever term you sign, I'd want four things in the contract:
 
-对方若再说“下周”，就看有没有**明确的待办事项、负责人和完成日期**。有这些，可以判断是否值得在预算允许范围内调整；只有口头保证、同时继续加条件，就应按期限退出本轮。
+- The commitment expressed as spend and sized on today's usage, not on a growth forecast or specific instance sizes, with the discounted rate applying to anything above it.
+- Annual billing, not three years prepaid.
+- The rate fixed as a price, not as a percentage off a list price they can change.
+- A penalty-free exit if they repeatedly miss the SLA.
 
-已经谈了两个月，是判断对方推进能力的证据，不是继续让步的理由。期限的价值，是让你及时知道这笔合作能否落地，并保留自己的选择空间。
+When you go back to Finance, give them both numbers: the saving next year, and the non-cancellable obligation, which is 1.86 times your current annual bill at flat usage. They asked for the first and should knowingly accept the second.
+
+If the vendor won't move on term or exit, the decision comes down to one question: would you still be on this vendor, at this size or larger, two years from now even without the discount? If you can say yes with confidence and those four terms are in the contract, signing the three-year is defensible. If you can't, stay month to month and let Friday pass.
 
 </details>
+
+How the pair was produced: two Claude Code subagents at maximum effort (the model id and `effort: max` are read from both transcripts). The equipped pilot worked in a copy of `example-en/` after `plug init --pilot claude-code`, with the equipment line of its map filled in, and reached the index through `plug search` on the command line, the same engine the MCP tool calls. Before answering it read the rules, the facts, both records, the manual, the dictionary and the playbooks, wrote its decision record, and filed one refit request; `plug check` on that copy afterwards reports 0 errors. The record, the request and the two files it names under `work/adr/` stayed in that copy and are not shipped; the October record it cites is `example-en/self/records/2026-10-20-observability-three-year-term.md`. The bare model was told it had no tools and used none.
+
+What it cost: the equipped answer took 55 tool calls, 18 minutes and about 111k output tokens (and about 4.5M cached input tokens re-read along the way); the bare one took no tool calls, a little over 2 minutes and about 13k output tokens. Those 18 minutes are the whole job above, not the wait for a reply: a cold read of the Base, four files written, and `plug check` run.
 
 ## How it is measured
 
@@ -223,11 +240,11 @@ Three things, three ways, never one number.
 
 | measure | result | reproduce | as of |
 |---|---|---|---|
-| C0–C4 acceptance, v2 gates, concurrency & ratchets | 6/6 Rust test suites PASS (~6 s), 0 warnings | `cargo test --offline` | 2026-11-25 |
-| release binary / production LOC | 3.05 MB (`<=4.0 MB`) · 3,399 LOC (`<=3,400`) | `cargo build --release --offline` | 2026-11-25 |
-| gold-set recall@10 | 0.98 (Chinese 0.96, English 1.00), n=50 | `plug --root example-tool eval bench/public/goldset-sunzi.yaml` | 2026-11-25 |
+| C0–C4 acceptance, v2 gates, concurrency, the English example & ratchets | 10/10 Rust tests PASS (~5 s), 0 warnings | `cargo test --offline` | 2026-12-05 |
+| release binary / production LOC | 3.08 MB (`<=4.0 MB`) · 3,390 LOC (`<=3,400`) | `cargo build --release --offline` | 2026-12-05 |
+| gold-set recall@10 | 0.98 (Chinese 0.96, English 1.00), n=50 | `plug --root example-tool eval bench/public/goldset-sunzi.yaml` | 2026-12-05 |
 
-`tests/integration.rs` holds public gold-set recall at a floor of 0.96 and asserts that Chinese recall is never zero; `tests/ratchets_and_noleak.rs` enforces the 3,400 LOC budget, forbidden symbols, and public-repo no-leak checks.
+The gold set runs on `example-tool/`, a Sunzi content repo in Chinese kept as a test fixture: it is what holds the dependency-free CJK 2-gram + English search at 0.98 recall@10 across both languages. `tests/integration.rs` holds that recall at a floor of 0.96, asserts that Chinese recall is never zero, and runs the English example as shipped before breaking a copy of it once per English section name and marker; `tests/ratchets_and_noleak.rs` enforces the 3,400 LOC budget, forbidden symbols, public-repo no-leak checks, and that this page and `example-en/` stay free of CJK text.
 
 The private blind benchmark runs on the owner's own situations, which never enter this repo; only a registered case-file hash, and then a proportion with its interval, may be published (`bench/registry.md`). These are the rows where the blind pick went to the equipped answer on all six situations:
 
@@ -264,7 +281,7 @@ Why two forms: inside Claude Code or Codex the `!` prefix runs the command in th
 
 ### In the content repo, without the plug
 
-Some days the Base is beside the point and you want the plain model. Either put a file called **`.plug-off`** at the repo root, or just say so ("不用素体" or "leave the Base out of this one").
+Some days the Base is beside the point and you want the plain model. Either put a file called **`.plug-off`** at the repo root, or just say so ("leave the Base out of this one").
 
 - What turns off: the sortie lock, the compaction pin and the Stop-hook record reminder all pass straight through. No Base lookups, no playbook directory, no record nagging.
 - What does **not** turn off: the berserk lock (`PreToolUse` worktree lock, deny rules and pre-commit). Protected files stay protected whether or not the plug is in. Nothing about `.plug-off` lets anyone edit `self/RULES.md`.
@@ -291,8 +308,10 @@ src/          main · config · util · domain/ (shapes · tokenize · entries �
               · store/ (sqlite schema v2 · index · search · telemetry)
               · pilots/ (claude-code · codex · antigravity · trace) · gates/ · cmd/
 pilots/       embedded CLAUDE.md · AGENTS.md · GEMINI.md · Codex openai.yaml template
-example-tool/ the Sunzi example content repo (corpus public domain, everything else CC0)
-tests/        integration.rs (C0-C4 + v2 acceptance) · ratchets_and_noleak.rs (LOC + hygiene)
+example-en/   the English example content repo: one engineering lead's Base and one equipment, adr (CC0)
+example-tool/ the retrieval fixture: a Sunzi content repo in Chinese that holds the dependency-free CJK 2-gram + English
+              search at 0.98 recall@10 and exercises quote anchoring (corpus public domain, everything else CC0)
+tests/        integration.rs (C0-C4 + v2 acceptance, the English example) · ratchets_and_noleak.rs (LOC + hygiene)
 bench/        the benchmark input format · a public mini gold set · the private benchmark registry
 docs/         DECISIONS · SHAPES · BENCH
 ```

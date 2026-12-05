@@ -11,13 +11,13 @@ EntryPlug 是给 AI 编码 agent（Claude Code、Codex 与 Antigravity）加装�
 - **受保护文件。** 跨三驾驶员统一的 `PreToolUse` 工作区暴走锁、Claude Code 的 `permissions.deny` 与 Git `pre-commit` 钩子三层共同拦截对规则、事实、`plug.yaml` 及已登记装备的编辑与提交。agent 只能写一份 Unified Diff 改装申请，只有主人能批准落地。
 - **对外动作。** 同一个 `PreToolUse` 钩子（`plug gate pretool`）拦截常见对外写命令（`git push`、`gh`、HTTP POST、邮件、发布与发送类工具），已在 Claude Code、Codex 与 Antigravity 实机验证。它是绊线，不是沙箱：名单之外的代码仍可访问网络。
 
-实测数据（详见[怎么衡量](#怎么衡量)）：单文件 release 二进制 **3.05 MB**（生产 Rust 代码 **3,399 行**）；公开 50 题黄金集 recall@10 为 **0.98**（零外部中文分词器）；封锁、并发热索引与防泄露棘轮在 `cargo test --offline` 中约 6 秒全通。私有盲测中，带 EntryPlug 的回答在四个不同模型上各自 6/6 全胜（单一评委、作者自选题，局限见下文）。
+实测数据（详见[怎么衡量](#怎么衡量)）：单文件 release 二进制 **3.08 MB**（生产 Rust 代码 **3,390 行**）；公开 50 题黄金集 recall@10 为 **0.98**（零外部中文分词器）；封锁、并发热索引与防泄露棘轮在 `cargo test --offline` 中约 5 秒全通。私有盲测中，带 EntryPlug 的回答在四个不同模型上各自 6/6 全胜（单一评委、作者自选题，局限见下文）。
 
 本文其余部分沿用项目自己的词表：agent 叫**驾驶员**，个人规则与记录叫**素体**，专用工具叫**装备**，两条封锁叫**暴走封锁**和**出击封锁**。
 
 ---
 
-entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出发工作，却从不改写它。三种文件形状，一个只读的搜索接口，两道由机器强制执行的封锁，一个自检。它不做判断，不做编排，也不会自己学习。随附一件孙子示例装备，所以自动化验收测试和一个可复现的基准测试都能在五分钟内跑完。这是我自己在用的东西。它不是一个通用产品。
+entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出发工作，却从不改写它。三种文件形状，一个只读的搜索接口，两道由机器强制执行的封锁，一个自检。它不做判断，不做编排，也不会自己学习。随附一件孙子示例装备，所以自动化验收测试和一个可复现的基准测试都能在五分钟内跑完。另附一份纯英文示例内容仓 `example-en/`（一位工程负责人的素体，加一件评审技术与供应商决策的装备 `adr`）：机器认的每个章节名和标记都有中英两种写法，用哪种都行，也可以混用（D103，对照表在 `docs/SHAPES.md`）。这是我自己在用的东西。它不是一个通用产品。
 
 *entryplug 是任何驾驶员（Claude Code、Codex 或 Antigravity）插入某个人的**素体**（规则、记录、记忆、事实）、用那个人的**装备**（工具）作战时所插的那根插栓。主人从不驾驶；驾驶员从不改素体。这个模式叫**素体与装备**。*
 
@@ -29,7 +29,7 @@ entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出
 有三样东西被衡量，用三种不同的方法，从不并成一个数：
 
 - 检索跑在一个**公开黄金集**上，50 个用例，谁都能重跑：recall@10 是 0.98（中文 0.96，英文 1.00）。
-- 封锁、并发热索引与架构红线通过 **`cargo test --offline`**（6/6 套 Rust 集成与棘轮测试，并在 Claude Code / Codex / Antigravity 三实机上通过四步 `plug check --contact`）。
+- 封锁、并发热索引与架构红线通过 **`cargo test --offline`**（10/10 条 Rust 集成与棘轮测试，并在 Claude Code / Codex / Antigravity 三实机上通过四步 `plug check --contact`）。
 - 一个**私有盲测**跑在主人自己的处境上，以哈希登记：盲选在全部六个处境都选了带装备的那份，对四个不同的驾驶员各自如此（95% 区间 0.61 到 1.00）。
 
 ## 它做什么（全都在机器里；内容从不在这儿）
@@ -78,7 +78,7 @@ plug --root example-tool eval bench/public/goldset-sunzi.yaml
 cargo test --offline        # C0-C4 验收、v2 门禁/并发/Diff、LOC 与防泄露棘轮测试
 ```
 
-`plug search` 默认覆盖字典、打法和记录；语料要加 `--scope corpus`（MCP 上是 `scope=corpus`）。没有命中时，末行会说搜的是哪个范围、索引是什么时候建的；没有索引时它会明说，并以 1 退出。
+`plug search` 默认覆盖字典、打法和记录；语料要加 `--scope corpus`（MCP 上是 `scope=corpus`）。没有命中时，末行是 `showing 0/0`；没有索引时它会明说，并以 1 退出。
 
 上面跑的是示例上的机器。要让它从你自己的判断出发工作，就造你自己的素体（下一节）。集成模板在 `pilots/claude-code/`、`pilots/codex/` 和 `pilots/antigravity/`，原生闸门在 `src/gates/mod.rs`，形状在 `docs/SHAPES.md`，一路上做过的每个决定在 `docs/DECISIONS.md`。
 
@@ -103,7 +103,7 @@ claude                                      # 或 codex，或在这个文件夹�
 
 ### 里面放什么
 
-- **`self/RULES.md`**：五到十个你反复要做的决定。分两层比较好用，跟示例一样：底线（撞上就停，驾驶员指出冲突，不能不同意）和判断规则（驾驶员可以不同意，但要说出是哪条、为什么，最后你定）。一行一条：`- J1 · 陈述 [YYYY-MM · 来源]`。文件开头是 `model: … reviewed: YYYY-MM-DD`，结尾是一个 `## 已退役` 段，规则退役时挪到这里，不删。机器按原样读三个标记：`复核 YYYY-MM`（到期复核）、段标题里的 `到期 YYYY-MM-DD`（整段作废）、段标题里的 `退役`（已退役）。完整格式在 `docs/SHAPES.md`。
+- **`self/RULES.md`**：五到十个你反复要做的决定。分两层比较好用，跟示例一样：底线（撞上就停，驾驶员指出冲突，不能不同意）和判断规则（驾驶员可以不同意，但要说出是哪条、为什么，最后你定）。一行一条：`- J1 · 陈述 [YYYY-MM · 来源]`。文件开头是 `model: … reviewed: YYYY-MM-DD`，结尾是一个 `## 已退役` 段，规则退役时挪到这里，不删。机器按原样读三个标记：`复核 YYYY-MM`（到期复核）、段标题里的 `到期 YYYY-MM-DD`（整段作废）、段标题里的 `退役`（已退役）；英文素体对应写 `review by YYYY-MM`、`expires YYYY-MM-DD`、`## Retired`。完整格式在 `docs/SHAPES.md`。
 - **`self/facts/`**：关于你处境的、能核实的事（日期、数字、约束），每条带来源。不放看法。
 - **`self/style.md`**：回答该是什么样：语言、长短、哪些不要。
 - **`self/records/`**：先空着。飞行记录由驾驶员在你干活时写，新规则从这里长出来。
@@ -222,11 +222,11 @@ RULES.md。不要跑 plug init。
 
 | 指标 | 结果 | 复现 | 截至 |
 |---|---|---|---|
-| C0–C4 验收、v2 门禁/并发与架构棘轮 | 6/6 Rust 测试套全通过（约 6 秒），0 警告 | `cargo test --offline` | 2026-11-25 |
-| 单文件体积 / 生产代码行数 | 3.05 MB（`<=4.0 MB`）· 3,399 行（`<=3,400`） | `cargo build --release --offline` | 2026-11-25 |
-| 黄金集 recall@10 | 0.98（中文 0.96，英文 1.00），n=50 | `plug --root example-tool eval bench/public/goldset-sunzi.yaml` | 2026-11-25 |
+| C0–C4 验收、v2 门禁/并发、英文示例与架构棘轮 | 10/10 条 Rust 测试全通过（约 5 秒），0 警告 | `cargo test --offline` | 2026-12-05 |
+| 单文件体积 / 生产代码行数 | 3.08 MB（`<=4.0 MB`）· 3,390 行（`<=3,400`） | `cargo build --release --offline` | 2026-12-05 |
+| 黄金集 recall@10 | 0.98（中文 0.96，英文 1.00），n=50 | `plug --root example-tool eval bench/public/goldset-sunzi.yaml` | 2026-12-05 |
 
-`tests/integration.rs` 将公开黄金集召回率压在 0.96 下限并断言中文召回永不为零；`tests/ratchets_and_noleak.rs` 自动守护 3,400 行代码红线、禁用符号与公仓防泄露规则。
+`tests/integration.rs` 将公开黄金集召回率压在 0.96 下限并断言中文召回永不为零，另把英文示例 `example-en/` 原样跑一遍，再在副本里按英文章节名和标记逐个弄坏一次；`tests/ratchets_and_noleak.rs` 自动守护 3,400 行代码红线、禁用符号与公仓防泄露规则，并守住英文 README 与 `example-en/` 零汉字。
 
 私有盲测跑在主人自己的处境上，那些处境从不进这个仓；只有一个登记过的用例文件哈希、以及随后的一个比例连同它的区间可以公布（`bench/registry.md`）。下面这些行，是盲选在全部六个处境都选了带装备那份的行：
 
@@ -290,8 +290,9 @@ src/          main · config · util · domain/ (shapes · tokenize · entries �
               · store/ (sqlite schema v2 · index · search · telemetry)
               · pilots/ (claude-code · codex · antigravity · trace) · gates/ · cmd/
 pilots/       内嵌模板 CLAUDE.md · AGENTS.md · GEMINI.md · Codex openai.yaml
-example-tool/ 孙子示例内容仓（语料公版，其余 CC0）
-tests/        integration.rs（C0-C4 与 v2 验收）· ratchets_and_noleak.rs（代码红线与防泄露）
+example-tool/ 孙子示例内容仓（语料公版，其余 CC0）；也是零依赖 CJK 二元切分 + 英文检索召回 0.98 的测试夹具
+example-en/   纯英文示例内容仓：一位工程负责人的素体 + 装备 adr（CC0），英文版 README 的五分钟走的是它
+tests/        integration.rs（C0-C4 与 v2 验收、英文示例逐别名验证）· ratchets_and_noleak.rs（代码红线、防泄露、英文面零汉字）
 bench/        基准输入格式 · 公开迷你黄金集 · 私有盲测登记册
 docs/         DECISIONS · SHAPES · BENCH
 ```

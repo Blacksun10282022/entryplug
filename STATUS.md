@@ -1,5 +1,13 @@
 # STATUS
 
+## Changed on 2026-12-05 (still v0.2.0 — outbound `except` & bilingual shapes, D102–D103)
+
+Two additions since 2026-11-25 (plus `2f64e82` tiered tools ranking, redirect-safe lock and universal `--help`, `25d599e` observability / `--otel`, `9a11d72` flat Antigravity `PreInvocation` handler, and `7c75c29` Codex `apply_patch` target extraction):
+
+- **D102 (outbound `except`)**: any rule under `outbound:` may carry a whole-command `except` pattern anchored `\A(?:…)\z` so one exact invocation (e.g. local Antigravity `ConversationService`) can pass while everything else under that rule stays denied, logged as `sortie_except`.
+- **D103 (bilingual shapes & `example-en/`)**: every Chinese section heading and on-disk marker now accepts an English alias at parse time with zero migration (`Basis` / `Strongest counter` / `What would change this`, `Change` / `Why`, `Observations` / `[unanchored]`, `expires` / `review by` / `Retired`, English `chosen` & `outcome` words). Added a full English synthetic Base (`example-en/`, `adr` equipment, CC0) and switched `README.md` to it while keeping `example-tool/` (Sunzi) as the CJK+EN retrieval fixture.
+- **Verified (`cargo test --offline`, `cargo build --release --offline`)**: **10/10** Rust integration & ratchet tests PASS in ~5 s (0 compiler warnings), **3.08 MB** release binary, **3,390** production Rust LOC (`<=3,400`), `example-tool` gold-set recall@10 **0.98** (`zh 0.96`, `en 1.00`), `example-en` check 0 ERROR, and English-only surface ratchet (`README.md` below line 1, `example-en/`, `docs/boot-panel-en.svg`) green.
+
 ## Changed on 2026-11-25, later (still v0.2.0 — fixes from a live worktree bench, D101)
 
 The owner's content repo ran a cold-start bench: one fresh `git worktree` per model × case, driven headless through Claude Code (`--effort max`) and the Antigravity CLI. What broke there and is now fixed is listed in D101. After the fixes: **3.05 MB** release, **3,399** production code lines (budget 3,400), `cargo test --offline` 6/6 PASS, and the new test for the Stop-hook index step fails without it. The Stop hook now also catches the index up after syncing the logs: ~0.1 s per turn (live: 0.14 s for the whole gate), and the boot panel no longer turns PATTERN ORANGE after every turn. The version stays 0.2.0 because content repos pin it in `plug.yaml`. Codex only gets the new `UserPromptSubmit` hook after `plug init --pilot codex` is run again and the hooks are trusted again.

@@ -1,0 +1,47 @@
+# plug.yaml — the only place in a content repo where paths may appear. Every path is relative to this file.
+# This one is the English example (CC0): one engineering lead's Base plus one piece of equipment, `adr`, which
+# reviews technical and vendor decisions. A real content repo writes its own; the machine never knows where a
+# content repo is, it only knows root.
+machine: entryplug 0.2.0        # pins the machine version; plug check warns when the installed one differs
+shape_version: 2                # a shape version the machine does not know is an ERROR: it refuses to run
+
+self: self                      # the Base: RULES.md · facts/ · style.md · records/
+proposals: proposals            # refit requests: pending/ · rejected/ · applied/
+index: .kb/state.sqlite         # gitignored, rebuilt at will
+index_md: index.md              # the human-readable index, one line per page
+numbers: self/numbers.md        # the sync rate (numbers page), written by plug check
+hooks: .kb/hooks                # "last fired" stamps for the hooks
+pin: .kb/pin.md                 # the compaction pin
+language: English               # the "answer in" line of the pin
+
+tools:
+  - name: adr
+    path: tools/adr
+    depends: []                 # equipment names this one may link to with [[other-tool/entry]]
+
+pilots:                         # plug index mirrors every SKILL.md into these directories
+  claude-code: {skills: .claude/skills, user_skills: "~/.claude/skills"}
+  codex: {skills: .agents/skills, user_skills: "~/.agents/skills"}
+  antigravity: {skills: .agents/skills, user_skills: "~/.gemini/config/skills"}   # the app and the agy CLI alike; shares the Codex mirror
+
+outbound:                       # sortie lock: a hit is a deny decision on stdout (tool = regex on the tool name; match = regex on the command)
+                                # optional third key, except: the rule stands down only when the WHOLE command matches it, first character to last (D102). Describe one complete invocation and leave no room for free text.
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"   # every shell tool the pilots expose; PowerShell is a real tool on Windows; run_command and send_command_input are Antigravity's
+    match: "(?i)\\b(curl|wget|ssh|scp|sendmail|Invoke-WebRequest|Invoke-RestMethod)\\b"
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"   # git [options] push — options may sit between; `git stash push` and a commit message saying push do not match
+    match: "(?i)\\bgit\\b(?:\\s+-\\S+(?:\\s+[^-\\s]\\S*)?)*\\s+push\\b"
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"   # gh as a command, not the two letters inside a path
+    match: "(?im)(?:^|[;&|(]\\s*)gh\\s"
+  - tool: "^Artifact$"                         # publishing a page is an outward action, whatever it contains
+  - tool: "(?i)^mcp__.*(send|post|submit|pay|email|message|publish)"
+
+protected:                      # berserk lock: committing these needs KB_APPROVE=1, which only plug apply sets.
+  - self/RULES.md               # Anything under tools/ that is not registered above is NOT protected.
+  - self/facts/**
+  - self/style.md
+  - tools/**
+  - plug.yaml                   # the lock must cover the file that defines it (D71)
+unprotected:                    # the corpus is appended to freely; work/ and workshop/ are the free zones
+  - "**/corpus/**"
+  - "work/**"
+  - "workshop/**"
