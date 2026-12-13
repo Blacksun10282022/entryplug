@@ -186,15 +186,26 @@ pub fn is_protected(policy: &Policy, rel: &str) -> bool {
 }
 
 pub fn canonical_rel_inside(root: &Path, candidate: &str) -> Option<String> {
-    let raw = candidate.trim().trim_matches(&['"', '\''][..]);
-    if raw.is_empty() { return None; }
-    let norm = if raw.starts_with("//") && raw.len() >= 4 && raw.as_bytes()[2].is_ascii_alphabetic() && raw.as_bytes()[3] == b'/' { format!("{}:/{}", raw.as_bytes()[2] as char, &raw[4..]) } else { raw.into() };
-    let p = PathBuf::from(&norm);
-    let abs = util::resolve_existing_or_lexical(&if p.is_absolute() { p } else { root.join(&p) });
-    let (rs, a) = (util::posix_str(root), util::posix_str(&abs));
-    if if cfg!(windows) { a.eq_ignore_ascii_case(&rs) } else { a == rs } { return Some(String::new()); }
-    let sw = if cfg!(windows) { a.to_lowercase().starts_with(&(rs.to_lowercase() + "/")) } else { a.starts_with(&(rs.clone() + "/")) };
-    sw.then(|| a[rs.len() + 1..].to_string())
+    let raw = candidate.trim().trim_matches(&['"', '\''][..]); if raw.is_empty() { return None; }
+    let mut s = util::posix_str(Path::new(raw));
+    if let Some((sch, rest)) = s.split_once("://") {
+        if !sch.eq_ignore_ascii_case("file") { if !sch.is_empty() && sch.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) { return None; } }
+        else { let r = if rest.len() > 9 && rest[..9].eq_ignore_ascii_case("localhost") && rest.as_bytes()[9] == b'/' { &rest[9..] } else { rest };
+            s = if r.starts_with('/') || matches!(r.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic()) { r.into() } else { format!("//{}", r) }; }
+    }
+    let (rs, norm) = (util::posix_str(root), match s.as_bytes() {
+        [b'/', d, b':', b'/', ..] if d.is_ascii_alphabetic() => s[1..].into(),
+        [b'/', b'/', d, b'/', ..] if d.is_ascii_alphabetic() => format!("{}:/{}", *d as char, &s[4..]),
+        [b'/', d, b'/', ..] if cfg!(windows) && d.is_ascii_alphabetic() => format!("{}:/{}", *d as char, &s[3..]),
+        _ => s,
+    });
+    let joined = match norm.as_bytes() {
+        [d, b':', r @ ..] if cfg!(windows) && d.is_ascii_alphabetic() && r.first() != Some(&b'/') => if rs.as_bytes().get(1) == Some(&b':') && rs.as_bytes()[0].eq_ignore_ascii_case(d) { root.join(&norm[2..]) } else { return None; },
+        _ => { let p = PathBuf::from(&norm); if p.is_absolute() { p } else { root.join(&p) } }
+    };
+    let a = util::posix_str(&util::resolve_existing_or_lexical(&joined));
+    let (al, rl) = if cfg!(windows) { (a.to_lowercase(), rs.to_lowercase()) } else { (a.clone(), rs.clone()) };
+    if al == rl { Some(String::new()) } else if al.starts_with(&(rl + "/")) { Some(a[rs.len() + 1..].into()) } else { None }
 }
 
 pub fn meta_stat(m: &std::fs::Metadata) -> (i64, i64) {

@@ -276,6 +276,48 @@ fn v2_unified_diff_apply_exact_matcher_drift_and_worktree_locks() {
         let w = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Bash","tool_input":{"command":cmd},"cwd":&rs}).to_string()), &[], &[]);
         assert!(String::from_utf8_lossy(&w.stdout).contains("deny"), "a protected write slipped through: {}", cmd);
     }
+    // 2f. (2026-12-13) Antigravity runs plugin hooks with OS cwd inside `.agents/plugins/entryplug/` (often protected via `protect:`).
+    // A `file:///` URL, non-file URL, MSYS `/d/...`, or drive-relative token must resolve against repo `root`, never leak into the hook's OS cwd.
+    let py_0 = fs::read_to_string(root.join("plug.yaml")).unwrap();
+    fs::write(root.join("plug.yaml"), format!("{}\nprotect:\n  - \".agents/plugins/entryplug/**\"\n", py_0)).unwrap();
+    let _ = git(&root, &["add", "plug.yaml"]);
+    let mut gc = Command::new("git"); gc.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "protect plugin"]).current_dir(&root).env("KB_APPROVE", "1"); assert!(gc.output().unwrap().status.success());
+    let plug_cwd = root.join(".agents/plugins/entryplug");
+    let file_uri = |rel: &str| if rs.as_bytes().get(1) == Some(&b':') { format!("file:///{}/{}", rs, rel) } else { format!("file://{}/{}", rs, rel) };
+    let file_lh = |rel: &str| if rs.as_bytes().get(1) == Some(&b':') { format!("file://localhost/{}/{}", rs, rel) } else { format!("file://localhost{}/{}", rs, rel) };
+    let agy_cmd = |cmd: &str| json!({"hookEventName":"PreToolUse","workspacePaths":[&rs],"toolCall":{"id":"f1","name":"run_command","args":{"CommandLine":cmd}}}).to_string();
+    let mut ok_cmds = vec![
+        format!("$html = \"{}\"\nRemove-Item -Path $ud -Recurse -Force", file_uri("work/research/board.html")),
+        format!("rm work/tmp.txt; echo \"{}\"", file_lh("work/research/board.html")),
+        format!("rm work/tmp.txt; echo \"https://example.invalid/d:/foo/bar.html\" \"href={}\"", file_uri("work/research/board.html")),
+    ];
+    let mut bad_cmds = vec![
+        format!("rm \"{}\"", file_uri("self/RULES.md")),
+        format!("rm \"{}\"", file_lh("self/RULES.md")),
+        "echo x > .agents/plugins/entryplug/hooks.json".to_string(),
+    ];
+    if cfg!(windows) && rs.as_bytes().get(1) == Some(&b':') {
+        let drv = (rs.as_bytes()[0] as char).to_ascii_lowercase();
+        let rest = &rs[2..];
+        ok_cmds.push(format!("rm /{}{} work/tmp.txt", drv, format!("{}/work/board.html", rest)));
+        ok_cmds.push(format!("rm work/tmp.txt; echo {}:hooks.json {}:", drv, drv));
+        bad_cmds.push(format!("sed -i s/a/b/ /{}{}/self/RULES.md", drv, rest));
+        bad_cmds.push(format!("rm //{}{}/self/RULES.md", drv, rest));
+        bad_cmds.push(format!("rm {}:self/RULES.md", drv));
+    }
+    for cmd in &ok_cmds {
+        let r = run_plug(&plug_cwd, &["gate", "pretool"], Some(&agy_cmd(cmd)), &[], &[]);
+        let out = String::from_utf8_lossy(&r.stdout);
+        assert!(!out.contains("deny"), "false-positive berserk lock from plugin cwd: {} -> {}", cmd, out);
+    }
+    for cmd in &bad_cmds {
+        let r = run_plug(&plug_cwd, &["gate", "pretool"], Some(&agy_cmd(cmd)), &[], &[]);
+        let out = String::from_utf8_lossy(&r.stdout);
+        assert!(out.contains("berserk lock"), "protected path slipped past from plugin cwd: {} -> {}", cmd, out);
+    }
+    fs::write(root.join("plug.yaml"), &py_0).unwrap();
+    let _ = git(&root, &["add", "plug.yaml"]);
+    let mut gc2 = Command::new("git"); gc2.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "restore plug.yaml"]).current_dir(&root).env("KB_APPROVE", "1"); assert!(gc2.output().unwrap().status.success());
     // 2d. Mirroring syncs disable-model-invocation -> Codex agents/openai.yaml dynamically.
     let sk = root.join("tools/sunzi/SKILL.md");
     let sk_orig = fs::read_to_string(&sk).unwrap();

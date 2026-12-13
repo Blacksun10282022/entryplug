@@ -32,31 +32,31 @@ pub fn clean_path(p: &Path) -> PathBuf {
 
 pub fn posix_str(p: &Path) -> String { clean_path(p).to_string_lossy().replace('\\', "/") }
 
+// Pushing a Windows drive-shaped Normal segment (e.g. `c:` inside a non-path token) via PathBuf::push resets `out` to drive-relative `c:` and leaks the hook's OS cwd.
+fn push_seg(out: &mut PathBuf, seg: &std::ffi::OsStr) {
+    if !cfg!(windows) || out.as_os_str().is_empty() || !matches!(Path::new(seg).components().next(), Some(Component::Prefix(_))) { out.push(seg); return; }
+    if !out.to_string_lossy().ends_with(['\\', '/']) { out.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR); }
+    out.as_mut_os_string().push(seg);
+}
+
 pub fn normalize_lexical(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in clean_path(p).components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => { out.pop(); }
-            other => out.push(other),
-        }
-    }
+    for c in clean_path(p).components() { match c {
+        Component::CurDir => {}
+        Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => { out.pop(); }
+        Component::Normal(s) => push_seg(&mut out, s),
+        other => out.push(other),
+    }}
     out
 }
 
 pub fn resolve_existing_or_lexical(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) { return clean_path(&c); }
-    let norm = normalize_lexical(p);
-    let mut tail = Vec::new();
+    let (norm, mut tail) = (normalize_lexical(p), Vec::new());
     let mut cur = norm.as_path();
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else { break };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else { break };
-        cur = parent;
-    }
+    while !cur.exists() { let (Some(n), Some(par)) = (cur.file_name(), cur.parent()) else { break }; tail.push(n.to_os_string()); cur = par; }
     let mut base = std::fs::canonicalize(cur).map(|c| clean_path(&c)).unwrap_or_else(|_| cur.to_path_buf());
-    for seg in tail.into_iter().rev() { base.push(seg); }
+    for seg in tail.into_iter().rev() { push_seg(&mut base, &seg); }
     normalize_lexical(&base)
 }
 
