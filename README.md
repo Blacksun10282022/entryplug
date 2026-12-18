@@ -11,7 +11,7 @@ Both limits are enforced in code, not in the prompt:
 - **Protected files.** A unified `PreToolUse` worktree lock (across Claude Code, Codex and Antigravity), Claude Code `permissions.deny`, and a Git `pre-commit` hook refuse edits and commits to the person's rules, facts, `plug.yaml` and approved tools. The agent writes a Unified Diff refit request instead; only the owner can apply it.
 - **Outbound actions.** The same `PreToolUse` hook (`plug gate pretool`) refuses common outbound write commands (`git push`, `gh`, HTTP POST, mail, publish and send tools), verified in Claude Code, Codex and Antigravity. It is a tripwire, not a sandbox: code outside its list can still reach the network.
 
-Measured (details in [How it is measured](#how-it-is-measured)): release binary is **3.08 MB** (3,390 production Rust LOC); retrieval recall@10 is **0.98** on the public 50-case gold set with zero external segmenter; the locks, gates, concurrency, and no-leak ratchets pass `cargo test --offline` in ~5 s. In a private blind benchmark, answers with EntryPlug were preferred on all six situations for each of four agent models (one judge, situations chosen by the author; caveats below).
+Measured (details in [How it is measured](#how-it-is-measured)): release binary is **3.15 MiB** (3,700 production Rust LOC); retrieval recall@10 is **0.98** on the public 50-case gold set with zero external segmenter; the locks, gates, concurrency, and no-leak ratchets pass `cargo test --offline`. In a private blind benchmark, answers with EntryPlug were preferred on all six situations for each of four agent models (one judge, situations chosen by the author; caveats below).
 
 The rest of this README uses the project's own vocabulary: the agent is the **pilot**, the person's notes are the **Base**, their tools are **Equipment**, and the two limits are the **berserk lock** and the **sortie lock**.
 
@@ -29,7 +29,7 @@ entryplug is the plug that lets a coding agent work from one person's written ju
 Three things are measured, three separate ways, and never mixed into one number:
 
 - Retrieval runs against a **public gold set** of 50 cases anyone can rerun: recall@10 is 0.98 (Chinese 0.96, English 1.00).
-- The locks, gates, concurrency, and no-leak ratchets run in `cargo test --offline` (10/10 Rust integration & ratchet tests, plus live 4-step `plug check --contact` across Claude Code, Codex, and Antigravity).
+- The locks, gates, concurrency, and no-leak ratchets run in `cargo test --offline` (25/25 Rust integration & ratchet tests, plus live 4-step `plug check --contact` across Claude Code, Codex, and Antigravity).
 - A **private blind benchmark** runs on the owner's own situations, registered as hashes: the equipped answer was the blind pick on all six situations for each of four different pilots (95% interval 0.61 to 1.00).
 
 ## What it does (all of it is in the machine; the content is never here)
@@ -131,6 +131,16 @@ A Base the model wrote on its own holds the model's judgment, not yours; the loc
 ### Updating an install after the machine changes
 
 `plug init` is idempotent, but it writes the maps (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`) **only when they are absent**, because they are meant to be edited after install. The consequence worth knowing: when a template is corrected here, repos installed earlier keep the old text. Generated files (hooks, deny rules, `.mcp.json`, the manual mirror) are refreshed by re-running `plug init`; the maps are not. So after upgrading the machine, re-run `plug init` for the pilots you use (`--pilot all` for all three), then diff your maps against `pilots/claude-code/CLAUDE.md`, `pilots/codex/AGENTS.md` and `pilots/antigravity/GEMINI.md` and copy over anything that changed. `plug check` mechanically catches the one stale claim that misleads a pilot about its own limits (code `map_claim`); everything else is on the diff.
+
+## Conversation recovery and review coverage
+
+A confirmed record creation links that revision to the current conversation. A change to an unrelated existing record leaves the link alone. Codex and Claude Code verify the link again after compaction. Antigravity uses its own conversation ID before each invocation, including when several conversations share a parent. An old shared pin, a turn ID alone, a missing record or a changed file cannot supply the next task. Keep using the client's summary in those cases. No approval transfers with a record.
+
+In the receiving window, say `take over Orchid Trail` or `resume Orchid Trail`. A single active record with a matching topic or a full phrase in its filename binds immediately. The Chinese form also accepts a source pilot. The incoming pilot checks colloquial references against records and logs, asking one short question if several branches fit. The local helper rechecks the chosen path, author and any candidate revisions before it saves the link. A prior approval never carries over. Say `cancel handoff` to release the link.
+
+You can still send `@pin self/records/<filename>.md` or `@pin clear` as a standalone message. Handed-off records take priority over automatic links from paired pre- and post-write events. Inactive pins expire after 30 days.
+
+`plug review --since 7d` starts at local midnight seven dates ago. The text and JSON reports show the retained interval, known gaps, unreadable rows, and last completed review. Counts in an incomplete report describe observed events only. The live journal still uses `telemetry.jsonl`. The reader also accepts its legacy `.1` file and dated archives. Writers close a segment at a day change or 5 MiB and keep the current day and 30 prior dates subject to a 100 MiB cap. `last-review.json` survives journal expiry. Only `--mark-reviewed` records a new completion.
 
 ## Boot panel
 
@@ -240,11 +250,11 @@ Three things, three ways, never one number.
 
 | measure | result | reproduce | as of |
 |---|---|---|---|
-| C0–C4 acceptance, v2 gates, concurrency, the English example & ratchets | 10/10 Rust tests PASS (~5 s), 0 warnings | `cargo test --offline` | 2026-12-05 |
-| release binary / production LOC | 3.08 MB (`<=4.0 MB`) · 3,390 LOC (`<=3,400`) | `cargo build --release --offline` | 2026-12-05 |
+| C0–C4 acceptance, v2 gates, concurrency, the English example & ratchets | 25/25 Rust tests PASS, 0 warnings | `cargo test --offline` | 2026-12-18 |
+| release binary / production LOC | 3.15 MiB (`<=4.0 MB`) · 3,700 LOC (`<=3,700`) | `cargo build --release --offline` | 2026-12-18 |
 | gold-set recall@10 | 0.98 (Chinese 0.96, English 1.00), n=50 | `plug --root example-tool eval bench/public/goldset-sunzi.yaml` | 2026-12-05 |
 
-The gold set runs on `example-tool/`, a Sunzi content repo in Chinese kept as a test fixture: it is what holds the dependency-free CJK 2-gram + English search at 0.98 recall@10 across both languages. `tests/integration.rs` holds that recall at a floor of 0.96, asserts that Chinese recall is never zero, and runs the English example as shipped before breaking a copy of it once per English section name and marker; `tests/ratchets_and_noleak.rs` enforces the 3,400 LOC budget, forbidden symbols, public-repo no-leak checks, and that this page and `example-en/` stay free of CJK text.
+The gold set runs on `example-tool/`, a Sunzi content repo in Chinese kept as a test fixture: it is what holds the dependency-free CJK 2-gram + English search at 0.98 recall@10 across both languages. `tests/integration.rs` holds that recall at a floor of 0.96, asserts that Chinese recall is never zero, and runs the English example as shipped before breaking a copy of it once per English section name and marker; `tests/ratchets_and_noleak.rs` enforces the 3,400 LOC core limit and a 3,700 LOC total including conversation recovery, the journal, and their shared atomic IO, forbidden symbols, public-repo no-leak checks, and that this page and `example-en/` stay free of CJK text.
 
 The private blind benchmark runs on the owner's own situations, which never enter this repo; only a registered case-file hash, and then a proportion with its interval, may be published (`bench/registry.md`). These are the rows where the blind pick went to the equipped answer on all six situations:
 

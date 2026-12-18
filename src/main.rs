@@ -70,6 +70,7 @@ fn main() {
         _ => {
             let cfg = match load_cfg(root_arg.as_deref()) { Ok(c) => c, Err(e) => { eprintln!("plug: {}", e); process::exit(1); } };
             match verb {
+                "handoff" => gates::pin::resolve(&cfg,rest),
                 "index" => match store::index::build(&cfg, rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--books")) {
                     Ok(st) => { println!("indexed {} file(s) (skipped {}, removed {}) · total {} docs / {} chunks{}", st.indexed_files, st.skipped_files, st.removed_files, st.total_docs, st.total_chunks, if st.books_chunks > 0 { format!(" · books {} ({} chunks)", st.books_indexed, st.books_chunks) } else { String::new() }); 0 }
                     Err(e) => { eprintln!("index: {}", e); 1 }

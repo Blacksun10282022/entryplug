@@ -123,7 +123,10 @@ pub fn build_report(cfg: &Config) -> StatusReport {
         let hot: Vec<String> = telemetry::list_topic_pulse(cfg).into_iter().filter(|tp| tp.sessions_since >= cfg.topic_pulse_sessions || tp.fragments_since >= cfg.topic_pulse_fragments).map(|tp| format!("{} ({}s/{}f)", tp.topic, tp.sessions_since, tp.fragments_since)).collect();
         if !hot.is_empty() { notes.push(format!("hot topics: {}", hot.join(", "))); }
         // Never reviewed but records exist counts as due too, or a new repo never gets its first nudge.
-        match telemetry::last_review_ts(cfg).and_then(|s| s.get(..10).and_then(shapes::parse_day)) { Some(d) => { let days = (util::today() - d).num_days(); if days >= cfg.review_interval_days { notes.push(format!("{}d since last review", days)); } } None => if store::open_ro(&cfg.index_path()).ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM records", [], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) > 0 { notes.push("never reviewed".into()); } }
+        match store::journal::last_review_ts(cfg).map(|ts|ts.and_then(|s|s.get(..10).and_then(shapes::parse_day))) {
+            Err(_) => notes.push("last review time unavailable".into()),
+            Ok(Some(d)) => { let days = (util::today() - d).num_days(); if days >= cfg.review_interval_days { notes.push(format!("{}d since last review", days)); } }
+            Ok(None) => if store::open_ro(&cfg.index_path()).ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM records", [], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) > 0 { notes.push("never reviewed".into()); } }
         (!notes.is_empty()).then(|| format!("[--] {}{} — run `plug review`", dots("Review due", 20), notes.join(" · ")))
     }).flatten();
     let mut ls = vec![

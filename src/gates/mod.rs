@@ -3,6 +3,7 @@ use regex::Regex;
 use serde_json::json;
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::OnceLock, time::{Instant, SystemTime, UNIX_EPOCH}};
 
+pub(crate) mod pin;
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "apply_patch"];
 
 fn load_cfg_from_hint(cwd: Option<&str>) -> Result<Config, String> {
@@ -69,6 +70,7 @@ pub fn run_pretool() -> i32 {
             println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
         }
     }
+    if EDIT_TOOLS.contains(&call.tool_name.as_str()) { pin::edit(&cfg, &call, false); }
     let (rule, detail) = if excepted { ("sortie_except", format!("{}: {}", call.tool_name, target_text.chars().take(100).collect::<String>())) } else { ("allow", call.tool_name.clone()) };
     telemetry::log_span(&cfg, "gate_allow", &detail, call.pilot.name(), "", sid, Some(rule), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
     0
@@ -95,6 +97,7 @@ pub fn run_posttool() -> i32 {
     let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
+    if !cfg.plug_off() { pin::edit(&cfg, &call, true); }
     let mut advs = Vec::new();
     for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_inside(&cfg.root, p)) {
         let _ = index::index_one_file(&cfg, &rel);
@@ -136,6 +139,7 @@ pub fn run_prompt() -> i32 {
     let prompt = call.prompt.as_deref().unwrap_or("");
     let mut notes: Vec<String> = cfg.prompt_hints.iter().filter(|h| Regex::new(&h.pattern).map(|r| r.is_match(prompt)).unwrap_or(false) && cooldown_ready(&cfg.hooks_dir().join(format!("hint_{}", h.id)), h.cooldown_hours))
         .map(|h| { util::stamp_hook(&cfg.hooks_dir(), &format!("hint_{}", h.id)); h.hint.clone() }).collect();
+    if let Some(msg) = pin::prompt(&cfg, &call, prompt) { notes.push(msg); }
     if !prompt.is_empty() {
         let low = prompt.to_lowercase();
         for tp in telemetry::list_topic_pulse(&cfg).into_iter().filter(|tp| tp.topic.len() >= 2 && low.contains(&tp.topic.to_lowercase())) {
@@ -182,37 +186,14 @@ pub fn run_precommit() -> i32 {
     0
 }
 
-fn build_pin(cfg: &Config) -> String {
-    let mut recs: Vec<(u128, PathBuf)> = fs::read_dir(cfg.records_dir()).ok().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
-        .map(|p| (fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0), p)).collect();
-    recs.sort_by(|a, b| b.0.cmp(&a.0));
-    let (mut sit, mut tool, mut path) = ("(no records yet)".into(), "(no records yet)".into(), "(none)".into());
-    if let Some((_, newest)) = recs.first() {
-        if let Ok(txt) = fs::read_to_string(newest) {
-            let fm = shapes::split_frontmatter(&txt).0.unwrap_or_default();
-            let (s, t) = (shapes::fm_str(&fm, "situation"), shapes::fm_str(&fm, "tool"));
-            sit = if s.is_empty() { "?".into() } else { s }; tool = if t.is_empty() { "?".into() } else { t }; path = cfg.rel(newest);
-        }
-    }
-    let pend = fs::read_dir(cfg.proposals_dir().join("pending")).ok().into_iter().flatten().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md")).count();
-    format!("[entry plug · compaction pin · {}]\nwhere we are: {}\nrecord: {} (Read it before continuing; do not carry on from memory. A fresh judgment means a new record.)\nequipment: {}\npending proposals: {} ({}/pending/)\nanswer in: {}",
-        util::now_hm(), sit, path, tool, pend, cfg.proposals_rel, cfg.language)
-}
-
-pub fn run_precompact(emit_flag: bool) -> i32 {
-    let call = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped());
-    let Ok(cfg) = load_cfg_from_hint(call.as_ref().and_then(|c| c.cwd.as_deref())) else { return 0 };
+pub fn run_precompact(emit: bool) -> i32 {
+    let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
+    let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return 0 };
     if cfg.plug_off() { return 0; }
-    let ev = call.as_ref().map(|c| c.event_name.as_str()).filter(|s| !s.is_empty()).unwrap_or(if emit_flag { "SessionStart" } else { "PreCompact" });
-    if ev == "PreCompact" && !emit_flag {
-        let text = build_pin(&cfg);
-        let _ = util::write_lf(&cfg.pin_path(), &(text.clone() + "\n"));
-        util::stamp_hook(&cfg.hooks_dir(), "precompact");
-        println!("{}", text);
-        return 0;
-    }
-    let text = fs::read_to_string(cfg.pin_path()).unwrap_or_else(|_| build_pin(&cfg));
-    println!("{}", json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text.trim()}}));
+    let restore = emit || call.event_name == "SessionStart";
+    let text = pin::context(&cfg, &call, restore);
+    if restore { println!("{}", pilots::format_context(call.pilot, "SessionStart", Some(&text))); }
+    else { util::stamp_hook(&cfg.hooks_dir(), "precompact"); println!("{}", text); }
     0
 }
 

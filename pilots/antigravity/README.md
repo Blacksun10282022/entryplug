@@ -84,7 +84,7 @@ The desktop app (engine 2.33.0) reads the same files but is checked by hand: acc
 - **No deny layer.** Antigravity's permission grants live in the user's own config, per app project, not in a
   file the content repo carries. Pre-commit is the only berserk lock on this side, as on Codex, and the pilot has
   to say so when the owner switches pilots.
-- **No compaction pin.** There is no compaction event to hook; the overlay tells the pilot what to read instead.
+- **Checkpoint recovery.** PreInvocation rechecks the current conversation's record by path and revision. It uses conversationId, never rootConversationId. There is no dedicated compaction event in this integration. A standalone `@pin <record path>` or `@pin clear` changes the binding. Without a match, use the client summary and current request.
 - **No record reminder.** Antigravity's `Stop` hook either lets the agent stop or makes it continue; a reminder
   that keeps the loop running is exactly the blocking Stop hook the machine forbids.
 - **No panel on the owner's screen.** The pilot gets the boot line; the owner runs `plug status` (or asks the pilot

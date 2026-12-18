@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, fs::OpenOptions, io::Write, path::PathBuf};
 
-const MAX_TELEMETRY_BYTES: u64 = 5 * 1024 * 1024;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlindEntry { pub ts: String, pub file: String, pub sha1: String, pub verdict_hash: String, pub has_chosen: bool }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,7 +19,6 @@ pub struct TelemetryEvent {
 pub struct TopicPulseRow { pub topic: String, pub sessions_since: i64, pub fragments_since: i64, pub last_seen: String, pub last_reviewed: String }
 
 pub fn blind_path(cfg: &Config) -> PathBuf { cfg.kb_dir().join("blind.jsonl") }
-pub fn telemetry_path(cfg: &Config) -> PathBuf { cfg.kb_dir().join("telemetry.jsonl") }
 
 pub fn read_blind_map(cfg: &Config) -> HashMap<String, BlindEntry> {
     let mut map = HashMap::new();
@@ -37,20 +34,12 @@ pub fn record_blind_commitment(cfg: &Config, rel: &str, text: &str, verdict: &st
     if let (Ok(line), Ok(mut fh)) = (serde_json::to_string(&entry), OpenOptions::new().create(true).append(true).open(&p)) { let _ = writeln!(fh, "{}", line); }
 }
 
-pub fn log_event(cfg: &Config, event: &str, detail: &str, pilot: &str, topic: &str) { log_span(cfg, event, detail, pilot, topic, None, None, None, None); }
-
 pub fn log_span(cfg: &Config, event: &str, detail: &str, pilot: &str, topic: &str, session_id: Option<&str>, rule: Option<&str>, latency_ms: Option<f64>, hits: Option<usize>) {
     // `plug check --contact` probes the gates on purpose; counting them as denials buried the real ones (44 of 48 on 2026-11-25).
     if std::env::var("PLUG_PROBE").ok().as_deref() == Some("1") { return; }
-    let p = telemetry_path(cfg);
-    if let Some(par) = p.parent() { let _ = std::fs::create_dir_all(par); }
-    if std::fs::metadata(&p).map(|m| m.len() >= MAX_TELEMETRY_BYTES).unwrap_or(false) { let _ = std::fs::rename(&p, cfg.kb_dir().join("telemetry.jsonl.1")); }
-    let ev = TelemetryEvent { ts: util::now_iso(), event: event.into(), detail: detail.chars().take(240).collect(), pilot: pilot.into(), topic: topic.into(), session_id: session_id.filter(|s| !s.is_empty()).map(String::from), rule: rule.filter(|s| !s.is_empty()).map(String::from), latency_ms: latency_ms.map(|v| (v * 100.0).round() / 100.0), hits };
-    if let (Ok(line), Ok(mut fh)) = (serde_json::to_string(&ev), OpenOptions::new().create(true).append(true).open(&p)) { let _ = writeln!(fh, "{}", line); }
-}
 
-pub fn read_events(cfg: &Config, since_iso: &str) -> Vec<TelemetryEvent> {
-    std::fs::read_to_string(telemetry_path(cfg)).ok().into_iter().flat_map(|r| r.lines().filter_map(|l| serde_json::from_str::<TelemetryEvent>(l).ok()).collect::<Vec<_>>()).filter(|e| e.ts.as_str() >= since_iso).collect()
+    let ev = TelemetryEvent { ts: util::now_iso(), event: event.into(), detail: detail.chars().take(240).collect(), pilot: pilot.into(), topic: topic.into(), session_id: session_id.filter(|s| !s.is_empty()).map(String::from), rule: rule.filter(|s| !s.is_empty()).map(String::from), latency_ms: latency_ms.map(|v| (v * 100.0).round() / 100.0), hits };
+    if let Err(e) = store::journal::append(cfg,&ev) { eprintln!("telemetry: {e}"); }
 }
 
 pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
@@ -73,8 +62,6 @@ pub fn export_otel_json(events: &[TelemetryEvent]) -> Value {
     }).collect();
     json!({"resourceSpans": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "entryplug"}}, {"key": "service.version", "value": {"stringValue": util::VERSION}}]}, "scopeSpans": [{"scope": {"name": "entryplug.telemetry", "version": util::VERSION}, "spans": spans}]}]})
 }
-
-pub fn last_review_ts(cfg: &Config) -> Option<String> { std::fs::read_to_string(telemetry_path(cfg)).ok()?.lines().filter_map(|l| serde_json::from_str::<TelemetryEvent>(l).ok()).filter(|e| e.event == "review_done").map(|e| e.ts).last() }
 
 pub fn bump_topic_pulse(cfg: &Config, topic: &str, add_session: i64, add_fragment: i64) {
     let t = topic.trim(); if t.is_empty() { return; }

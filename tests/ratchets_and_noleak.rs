@@ -48,15 +48,20 @@ fn ratchet_forbidden_symbols_absent_in_src() {
 }
 
 #[test]
-fn ratchet_production_src_loc_under_3400() {
+fn ratchet_production_src_loc_with_recovery_budget() {
     let mut files = Vec::new();
     collect_rs(&repo_root().join("src"), &mut files);
-    let mut code_lines = 0usize;
+    // D104/D105: only the session pins, journal and their atomic IO share the extra 300 lines.
+    let (mut code_lines, mut original) = (0usize, 0usize);
     for p in files {
         let txt = fs::read_to_string(&p).unwrap_or_default();
-        code_lines += txt.lines().filter(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with("//") }).count();
+        let lines = txt.lines().filter(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with("//") }).count();
+        code_lines += lines;
+        let rel = p.strip_prefix(repo_root().join("src")).unwrap().to_string_lossy().replace('\\', "/");
+        if !matches!(rel.as_str(), "gates/pin.rs" | "store/journal.rs" | "store/runtime.rs") { original += lines; }
     }
-    assert!(code_lines <= 3400, "production src code LOC {} exceeded 3,400 ratchet", code_lines);
+    assert!(original <= 3400, "existing modules exceeded 3,400 LOC: {original}");
+    assert!(code_lines <= 3700, "production Rust exceeded 3,700 LOC: {code_lines}");
 }
 
 #[test]

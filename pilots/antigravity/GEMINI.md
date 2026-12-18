@@ -17,7 +17,7 @@ You are the Antigravity pilot. AGENTS.md is your map: where it says Codex it mea
 
 ## What it does not do here — say so out loud when the owner switches pilots
 
-- No compaction pin: Antigravity condenses conversations into checkpoints with no hook event to mark it. If your context was summarized, read the newest record under `self/records/` before you carry on, and keep answering in the owner's language.
+- Checkpoints have no dedicated compaction event here. Use only the current conversation's verified record from PreInvocation. If none is available, continue from the native summary and the owner's latest request. Never infer a task or permission from the newest record in the repository. Keep answering in the owner's language.
 - No record reminder at the end of a turn: Antigravity's Stop hook can only keep the loop running, and a reminder must never do that. The record obligation in AGENTS.md is yours to keep unprompted.
 
 ## Everything else

@@ -10,6 +10,9 @@ use std::thread;
 
 static CTR: AtomicUsize = AtomicUsize::new(0);
 
+#[path = "integration/recovery.rs"]
+mod recovery;
+
 fn plug_bin() -> PathBuf { PathBuf::from(env!("CARGO_BIN_EXE_plug")) }
 fn repo_root() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")) }
 

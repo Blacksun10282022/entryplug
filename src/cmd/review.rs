@@ -1,4 +1,4 @@
-use crate::{config::Config, domain::shapes, store::{self, telemetry}, util};
+use crate::{config::Config, domain::shapes, store::{self, telemetry, journal}, util};
 use chrono::Duration;
 use serde::Serialize;
 use std::{collections::{HashMap, HashSet}, fs};
@@ -8,7 +8,7 @@ struct RecordDigest { file: String, date: String, tool: String, kind: String, si
 #[derive(Debug, Serialize)]
 struct ObsSummary { gate_calls: usize, gate_denies: usize, gate_block_pct: f64, gate_p95_ms: Option<f64>, search_calls: usize, zero_hits: usize, zero_hit_pct: f64, search_p50_ms: Option<f64>, search_p95_ms: Option<f64>, quote_checks: usize, quote_pass: usize, quote_reject: usize, quote_pass_pct: Option<f64>, by_rule: HashMap<String, usize>, by_pilot: HashMap<String, usize>, sessions: usize }
 #[derive(Debug, Serialize)]
-struct ReviewDigest { generated_at: String, since: String, topic: Option<String>, records_total: i64, recent_records: Vec<RecordDigest>, overdue_decisions: Vec<String>, topic_pulses: Vec<telemetry::TopicPulseRow>, memory_counts: HashMap<String, usize>, memory_matches: Vec<String>, log_days_matching: Vec<String>, telemetry_counts: HashMap<String, usize>, observability: ObsSummary, top_zero_hits: Vec<(String, usize)>, top_gate_denies: Vec<(String, usize)>, quote_rejections: Vec<String> }
+struct ReviewDigest { coverage: journal::Coverage, last_review: Option<String>, generated_at: String, since: String, topic: Option<String>, records_total: i64, recent_records: Vec<RecordDigest>, overdue_decisions: Vec<String>, topic_pulses: Vec<telemetry::TopicPulseRow>, memory_counts: HashMap<String, usize>, memory_matches: Vec<String>, log_days_matching: Vec<String>, telemetry_counts: HashMap<String, usize>, observability: ObsSummary, top_zero_hits: Vec<(String, usize)>, top_gate_denies: Vec<(String, usize)>, quote_rejections: Vec<String> }
 
 fn clip(s: &str, n: usize) -> String { let cs: Vec<char> = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect(); if cs.len() <= n { cs.into_iter().collect() } else { format!("{}…", cs[..n].iter().collect::<String>()) } }
 fn pct(num: usize, den: usize) -> f64 { if den == 0 { 0.0 } else { ((num as f64 / den as f64) * 1000.0).round() / 10.0 } }
@@ -17,8 +17,11 @@ fn fmt_ms(v: Option<f64>) -> String { v.map(|x| format!("{:.2}ms", x)).unwrap_or
 pub fn run(cfg: &Config, since: &str, topic: Option<&str>, as_json: bool, as_otel: bool, full: bool, mark_reviewed: bool) -> i32 {
     let s = since.trim().to_lowercase();
     let days = s.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()).or_else(|| s.strip_suffix('w').and_then(|n| n.parse::<i64>().ok()).map(|w| w * 7)).unwrap_or(7).max(1);
-    let cutoff_day = (util::today() - Duration::days(days)).format("%Y-%m-%d").to_string();
-    let events = telemetry::read_events(cfg, &format!("{}T00:00:00", cutoff_day));
+    let Some(cutoff_day) = Duration::try_days(days).and_then(|d|util::today().checked_sub_signed(d)).map(|d|d.to_string()) else { eprintln!("review: invalid date range"); return 1 };
+    let journal::Snapshot { events, coverage, mut last_review } = match journal::snapshot(cfg,&format!("{cutoff_day}T00:00:00")) {
+        Ok(report) => report, Err(e) => { eprintln!("review: unable to verify telemetry coverage: {e}"); return 1; }
+    };
+    if as_otel && !coverage.complete { eprintln!("Only observed spans exported. {}", coverage.summary()); }
     if as_otel { println!("{}", serde_json::to_string_pretty(&telemetry::export_otel_json(&events)).unwrap_or_else(|_| "{}".into())); return 0; }
 
     let topic_low = topic.map(|t| t.to_lowercase());
@@ -80,8 +83,13 @@ pub fn run(cfg: &Config, since: &str, topic: Option<&str>, as_json: bool, as_ote
     let top_n = |m: HashMap<String, usize>, n: usize| { let mut v: Vec<_> = m.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); v.truncate(n); v };
     let (top_zero_hits, top_gate_denies) = (top_n(zero_map, 15), top_n(deny_map, 6));
 
-    if mark_reviewed { telemetry::log_event(cfg, "review_done", &format!("since={} topic={}", since, topic.unwrap_or("all")), "", topic.unwrap_or("")); telemetry::reset_topic_pulse(cfg, topic); }
-    let digest = ReviewDigest { generated_at: util::now_iso(), since: cutoff_day, topic: topic.map(String::from), records_total, recent_records, overdue_decisions, topic_pulses, memory_counts, memory_matches, log_days_matching, telemetry_counts, observability, top_zero_hits, top_gate_denies, quote_rejections };
+    if mark_reviewed {
+        match journal::mark_reviewed(cfg,since,topic) {
+            Ok(ts) => { last_review=Some(ts); telemetry::reset_topic_pulse(cfg, topic); }
+            Err(e) => { eprintln!("review completion could not be confirmed: {e}"); return 1; }
+        }
+    }
+    let digest = ReviewDigest { coverage, last_review, generated_at: util::now_iso(), since: cutoff_day, topic: topic.map(String::from), records_total, recent_records, overdue_decisions, topic_pulses, memory_counts, memory_matches, log_days_matching, telemetry_counts, observability, top_zero_hits, top_gate_denies, quote_rejections };
     if as_json { println!("{}", serde_json::to_string_pretty(&digest).unwrap_or_else(|_| "{}".into())); return 0; }
 
     let o = &digest.observability;
@@ -92,7 +100,10 @@ pub fn run(cfg: &Config, since: &str, topic: Option<&str>, as_json: bool, as_ote
     println!("- Shared memory: verified={}, unverified={}, caution={}", digest.memory_counts.get("verified").copied().unwrap_or(0), digest.memory_counts.get("unverified").copied().unwrap_or(0), digest.memory_counts.get("caution").copied().unwrap_or(0));
     for m in digest.memory_matches.iter().take(12) { println!("  - {}", m); }
     if !digest.log_days_matching.is_empty() { println!("- Matching trace logs: {}", digest.log_days_matching.iter().take(10).cloned().collect::<Vec<_>>().join(", ")); }
-    println!("\n## Loop B — About EntryPlug\n- Telemetry: zero_hit={}, gate_deny={}, quote_reject={}", o.zero_hits, o.gate_denies, o.quote_reject);
+    println!("\n## Loop B — About EntryPlug");
+    println!("- {}\n- Last completed review: {}", digest.coverage.summary(), digest.last_review.as_deref().unwrap_or("unknown"));
+    if events.is_empty() { println!("- No event data in this window. Rates are unavailable."); return 0; }
+    println!("- Telemetry: zero_hit={}, gate_deny={}, quote_reject={}", o.zero_hits, o.gate_denies, o.quote_reject);
     println!("- Observability: gates {}/{} denied ({:.1}%, P95 {}) · search {} calls ({} zero-hit {:.1}%, P50 {} / P95 {}) · quotes {}/{} passed ({}) · sessions {}", o.gate_denies, o.gate_calls, o.gate_block_pct, fmt_ms(o.gate_p95_ms), o.search_calls, o.zero_hits, o.zero_hit_pct, fmt_ms(o.search_p50_ms), fmt_ms(o.search_p95_ms), o.quote_pass, o.quote_checks, o.quote_pass_pct.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "-".into()), o.sessions);
     for (q, n) in digest.top_zero_hits.iter().take(8) { println!("  - ({}x) {}", n, q); }
     for (d, n) in digest.top_gate_denies.iter().take(6) { println!("  - [deny {}x] {}", n, d); }

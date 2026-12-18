@@ -1,6 +1,8 @@
 pub mod index;
 pub mod search;
 pub mod telemetry;
+pub mod journal;
+pub mod runtime;
 
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
