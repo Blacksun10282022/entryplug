@@ -1,5 +1,13 @@
 # STATUS
 
+## Changed on 2026-12-18 (still v0.2.0 — path normalization, conversation recovery, journal rotation & natural handoff, D104–D106)
+
+Two additions since 2026-12-05 (`3786174` and `630a4cf`):
+
+- **Gate path normalization (`3786174`)**: `plug gate pretool` now normalizes `file://`, MSYS (`/c/...`), and drive-relative paths against the content-repo root instead of the hook's working directory, closing cwd-dependent path misses.
+- **D104–D106 (conversation recovery, journal rotation & natural handoff, `630a4cf`)**: confirmed record creation binds to the active conversation (re-checked after compaction on Claude Code / Codex and per invocation on Antigravity without transferring prior approvals); natural-language handoff (`take over <topic>` / `cancel handoff`) resolves matching active records with re-verification; `telemetry.jsonl` rotates at day boundaries or 5 MiB with 30-day / 100 MiB retention while `plug review --since` reports retained coverage, known gaps, and unreadable rows (`last-review.json` survives rotation).
+- **Verified (`cargo test --offline`, `cargo build --release --offline`)**: **25/25** Rust integration & ratchet tests PASS (0 compiler warnings), **3.15 MiB** release binary (`<=4.0 MB`), **3,700** production Rust LOC (`<=3,700`, core modules `<=3,400`), `example-tool` gold-set recall@10 **0.98** (`zh 0.96`, `en 1.00`), `example-en` check 0 ERROR, and English-only + no-leak ratchets green.
+
 ## Changed on 2026-12-05 (still v0.2.0 — outbound `except` & bilingual shapes, D102–D103)
 
 Two additions since 2026-11-25 (plus `2f64e82` tiered tools ranking, redirect-safe lock and universal `--help`, `25d599e` observability / `--otel`, `9a11d72` flat Antigravity `PreInvocation` handler, and `7c75c29` Codex `apply_patch` target extraction):

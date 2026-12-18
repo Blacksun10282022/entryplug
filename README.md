@@ -10,6 +10,7 @@ Both limits are enforced in code, not in the prompt:
 
 - **Protected files.** A unified `PreToolUse` worktree lock (across Claude Code, Codex and Antigravity), Claude Code `permissions.deny`, and a Git `pre-commit` hook refuse edits and commits to the person's rules, facts, `plug.yaml` and approved tools. The agent writes a Unified Diff refit request instead; only the owner can apply it.
 - **Outbound actions.** The same `PreToolUse` hook (`plug gate pretool`) refuses common outbound write commands (`git push`, `gh`, HTTP POST, mail, publish and send tools), verified in Claude Code, Codex and Antigravity. It is a tripwire, not a sandbox: code outside its list can still reach the network.
+- **Observability.** Gate blocks, searches, and quote checks write to a rotating local journal; `plug review --otel` exports OpenTelemetry-compatible OTLP/JSON session traces alongside policy block rates, search latency, and citation grounding metrics.
 
 Measured (details in [How it is measured](#how-it-is-measured)): release binary is **3.15 MiB** (3,700 production Rust LOC); retrieval recall@10 is **0.98** on the public 50-case gold set with zero external segmenter; the locks, gates, concurrency, and no-leak ratchets pass `cargo test --offline`. In a private blind benchmark, answers with EntryPlug were preferred on all six situations for each of four agent models (one judge, situations chosen by the author; caveats below).
 
@@ -68,7 +69,7 @@ A blind judge once wrote a complete, confident verdict from the file names alone
 ## Five minutes
 
 ```
-git clone <this repo> entryplug && cd entryplug
+git clone https://github.com/Blacksun10282022/entryplug.git && cd entryplug
 cargo build --release       # produces target/release/plug(.exe), ~3 MB, zero runtime deps
 plug --root example-en index --full
 plug --root example-en status

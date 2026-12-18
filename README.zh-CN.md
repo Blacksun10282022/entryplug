@@ -10,6 +10,7 @@ EntryPlug 是给 AI 编码 agent（Claude Code、Codex 与 Antigravity）加装�
 
 - **受保护文件。** 跨三驾驶员统一的 `PreToolUse` 工作区暴走锁、Claude Code 的 `permissions.deny` 与 Git `pre-commit` 钩子三层共同拦截对规则、事实、`plug.yaml` 及已登记装备的编辑与提交。agent 只能写一份 Unified Diff 改装申请，只有主人能批准落地。
 - **对外动作。** 同一个 `PreToolUse` 钩子（`plug gate pretool`）拦截常见对外写命令（`git push`、`gh`、HTTP POST、邮件、发布与发送类工具），已在 Claude Code、Codex 与 Antigravity 实机验证。它是绊线，不是沙箱：名单之外的代码仍可访问网络。
+- **可观测性。** 每次门禁拦截、检索与引文核验都写入按日轮转的本地日志；`plug review --otel` 可导出兼容 OpenTelemetry 的 OTLP/JSON 会话追踪，并汇总拦截率、检索延迟与引用核验率。
 
 实测数据（详见[怎么衡量](#怎么衡量)）：单文件 release 二进制 **3.15 MiB**（生产 Rust 代码 **3,700 行**）；公开 50 题黄金集 recall@10 为 **0.98**（零外部中文分词器）；封锁、并发热索引与防泄露棘轮在 `cargo test --offline` 中全部通过。私有盲测中，带 EntryPlug 的回答在四个不同模型上各自 6/6 全胜（单一评委、作者自选题，局限见下文）。
 
@@ -68,7 +69,7 @@ entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出
 ## 五分钟
 
 ```
-git clone <this repo> entryplug && cd entryplug
+git clone https://github.com/Blacksun10282022/entryplug.git && cd entryplug
 cargo build --release       # 产出单文件 target/release/plug(.exe)，约 3 MB，零运行时依赖
 plug --root example-tool index --full
 plug --root example-tool status
