@@ -210,7 +210,7 @@ struct LoadedRecord {
     tags: Vec<String>,
     status: String,
     supersedes: Vec<String>,
-    extends: Vec<String>,
+    amends: Vec<String>,
     sqlite_superseded: bool,
 }
 
@@ -279,6 +279,7 @@ impl EffectiveRecord {
 #[derive(Debug, Default)]
 pub(in crate::cmd) struct RecordStats {
     pub active_records: usize,
+    pub first_due: Option<String>,
     pub superseded_records: usize,
     pub active_amendments: usize,
     pub unresolved_active_choices: usize,
@@ -360,12 +361,6 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
             date.clone()
         };
         let due_raw = shapes::fm_str(&fm, "due");
-        let mut extends = fm_refs(&fm, "extends");
-        for a in fm_refs(&fm, "amends") {
-            if !extends.iter().any(|x| x == &a) {
-                extends.push(a);
-            }
-        }
         out.push(LoadedRecord {
             file: rel,
             doc,
@@ -384,7 +379,8 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
             tags: fm_refs(&fm, "tags"),
             status: shapes::fm_str(&fm, "status"),
             supersedes: fm_refs(&fm, "supersedes"),
-            extends,
+            // An extension has its own decision, due date and outcome.
+            amends: fm_refs(&fm, "amends"),
             sqlite_superseded: false,
         });
     }
@@ -447,7 +443,7 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
                 tags: Vec::new(),
                 status: String::new(),
                 supersedes,
-                extends: Vec::new(),
+                amends: Vec::new(),
                 sqlite_superseded: !sup_by.trim().is_empty(),
             })
         })
@@ -459,7 +455,7 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
         .collect();
 
     if let Ok(mut est) = con.prepare(
-        "SELECT src, dst, kind FROM edges WHERE kind IN ('supersedes', 'extends', 'amends')",
+        "SELECT src, dst, kind FROM edges WHERE kind IN ('supersedes', 'amends')",
     ) {
         let edges: Vec<(String, String, String)> = est
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -481,8 +477,8 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
                 if !rows[idx].supersedes.iter().any(|x| x == &dst) {
                     rows[idx].supersedes.push(dst);
                 }
-            } else if !rows[idx].extends.iter().any(|x| x == &dst) {
-                rows[idx].extends.push(dst);
+            } else if !rows[idx].amends.iter().any(|x| x == &dst) {
+                rows[idx].amends.push(dst);
             }
         }
     }
@@ -497,45 +493,9 @@ fn load_records(cfg: &Config) -> Vec<LoadedRecord> {
     }
 }
 
-fn norm_ref(raw: &str) -> String {
-    let mut s = raw.trim();
-    if let Some(inner) = s.strip_prefix("[[").and_then(|x| x.strip_suffix("]]")) {
-        s = inner.split('|').next().unwrap_or(inner).trim();
-    }
-    s.replace('\\', "/").trim_start_matches("./").to_string()
-}
-
 fn resolve_ref(raw: &str, self_idx: usize, recs: &[LoadedRecord]) -> Option<usize> {
-    let norm = norm_ref(raw);
-    if norm.is_empty() {
-        return None;
-    }
-    let norm_low = norm.to_ascii_lowercase();
-    if let Some((i, _)) = recs
-        .iter()
-        .enumerate()
-        .find(|(i, r)| *i != self_idx && r.file.to_ascii_lowercase() == norm_low)
-    {
-        return Some(i);
-    }
-    let suffix = format!("/{norm_low}");
-    if let Some((i, _)) = recs
-        .iter()
-        .enumerate()
-        .find(|(i, r)| *i != self_idx && r.file.to_ascii_lowercase().ends_with(&suffix))
-    {
-        return Some(i);
-    }
-    let file_part = norm.rsplit('/').next().unwrap_or(&norm);
-    let stem_low = file_part
-        .strip_suffix(".md")
-        .or_else(|| file_part.strip_suffix(".MD"))
-        .unwrap_or(file_part)
-        .to_ascii_lowercase();
-    recs.iter()
-        .enumerate()
-        .find(|(i, r)| *i != self_idx && r.doc.to_ascii_lowercase() == stem_low)
-        .map(|(i, _)| i)
+    store::index::record_target(raw, recs.iter().map(|r| (r.file.as_str(), r.doc.as_str())))
+        .filter(|&i| i != self_idx)
 }
 
 fn collect_reachable(start: usize, adj: &[Vec<usize>]) -> Vec<usize> {
@@ -575,7 +535,7 @@ fn resolve_effective(recs: &[LoadedRecord]) -> Vec<EffectiveRecord> {
                 sup_targets.insert(ti);
             }
         }
-        for target in &r.extends {
+        for target in &r.amends {
             if let Some(ti) = resolve_ref(target, i, recs) {
                 if !sup_targets.contains(&ti) && !ext_parents[i].contains(&ti) {
                     ext_parents[i].push(ti);
@@ -841,6 +801,8 @@ pub(super) fn select_records(
 
     explicit_due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     implicit_due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    stats.first_due = explicit_due.first().map(|(day, file, _)| format!("{file} (due {day})"))
+        .or_else(|| implicit_due.first().map(|(day, file, _)| format!("{file} (no outcome since {day})")));
     let mut overdue_decisions: Vec<String> = explicit_due.into_iter().map(|x| x.2).collect();
     overdue_decisions.extend(implicit_due.into_iter().map(|x| x.2));
 

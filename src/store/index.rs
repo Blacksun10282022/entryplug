@@ -110,9 +110,15 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
     let topic = shapes::fm_str(&p.fm, "topic");
     if wf.area == "dict" || wf.area == "playbook" { edges.extend(p.links.iter().map(|l| (wf.rel.clone(), l.clone(), "link".into()))); }
     else if wf.area == "record" {
-        let (sup, ext) = (shapes::fm_str(&p.fm, "supersedes"), shapes::fm_str(&p.fm, "extends"));
-        if !sup.is_empty() { edges.push((wf.rel.clone(), sup.clone(), "supersedes".into())); }
-        if !ext.is_empty() { edges.push((wf.rel.clone(), ext, "extends".into())); }
+        let refs=|k:&str| {
+            let mut ids=shapes::fm_list(&p.fm,k);
+            ids.extend(shapes::fm_str(&p.fm,k).split([',',';']).map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned));
+            ids
+        };
+        let sup=refs("supersedes").join(", ");
+        for k in ["supersedes","extends","amends"] {
+            edges.extend(refs(k).into_iter().map(|id|(wf.rel.clone(),id,k.into())));
+        }
         let basis = p.sections.get("依据").map(String::as_str).unwrap_or("");
         record = Some(RecordRow {
             file: wf.rel.clone(), doc: doc.clone(), kind: if shapes::record_kind(&p.fm) == shapes::RecordKind::Note { "note".into() } else { "decision".into() },
@@ -204,14 +210,38 @@ fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<
     Ok(())
 }
 
-fn resolve_supersedes(con: &Connection) -> Result<(), String> {
-    con.execute("UPDATE records SET superseded_by = ''", []).map_err(|e| e.to_string())?;
-    let mut st = con.prepare("SELECT file, supersedes FROM records WHERE supersedes != ''").map_err(|e| e.to_string())?;
-    let pairs: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
-    drop(st);
-    for (newer, target) in pairs {
-        let stem = Path::new(&target).file_stem().and_then(|s| s.to_str()).unwrap_or(&target);
-        let _ = con.execute("UPDATE records SET superseded_by = ?1 WHERE file = ?2 OR doc = ?3", params![newer, target, stem]);
+// The index, review, status and doctor must agree. A qualified but missing
+// reference never falls back to a same-named file elsewhere.
+pub(crate) fn record_target<'a>(raw:&str, records:impl Iterator<Item=(&'a str,&'a str)>) -> Option<usize> {
+    let raw=raw.trim();
+    let label=raw.strip_prefix("[[").and_then(|x|x.strip_suffix("]]")).unwrap_or(raw);
+    let normalized=label.split('|').next()?.trim().replace('\\',"/");
+    let name=normalized.trim_start_matches("./");
+    if name.is_empty() || name.contains(':') || name.split('/').any(|p|matches!(p,""|"."|"..")) {return None;}
+    let stem=name.strip_suffix(".md").or_else(||name.strip_suffix(".MD")).unwrap_or(name);
+    let path=format!("{stem}.md");
+    let suffix=format!("/{path}");
+    let mut hits=records.enumerate().filter(|(_, (file, doc))| {
+        if name.contains('/') { *file==path || file.ends_with(&suffix) }
+        else { *doc==stem || file.ends_with(&suffix) }
+    });
+    let (i,_)=hits.next()?;
+    hits.next().is_none().then_some(i)
+}
+
+fn resolve_supersedes(con:&Connection) -> rusqlite::Result<()> {
+    let mut st=con.prepare("SELECT file,doc,supersedes FROM records ORDER BY date,file")?;
+    let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    con.execute("UPDATE records SET superseded_by='' WHERE superseded_by<>''",[])?;
+    let mut update=con.prepare_cached("UPDATE records SET superseded_by=? WHERE file=?")?;
+    for (i,(newer,_,targets)) in rows.iter().enumerate() {
+        for target in targets.split([',',';']).filter(|s|!s.is_empty()) {
+            let names=rows.iter().map(|(f,d,_)|(f.as_str(),d.as_str()));
+            if let Some(j)=record_target(target,names).filter(|&j|j!=i) {
+                update.execute(params![newer,rows[j].0])?;
+            }
+        }
     }
     Ok(())
 }
@@ -261,13 +291,23 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     };
     let live: HashSet<String> = files.iter().map(|f| f.rel.clone()).collect();
     let removed: Vec<String> = existing.keys().filter(|k| !live.contains(*k)).cloned().collect();
+    // Some inputs depend on other files. A policy change can revoke a quoted
+    // proposal target or a long-message attachment without touching its parent.
+    let policies=cfg.exclude_res.iter().map(|r|r.as_str()).collect::<Vec<_>>().join("\0");
+    let stamp=util::sha256_hex(policies.as_bytes());
+    let prior=tx.query_row("SELECT COALESCE((SELECT value FROM meta WHERE key='projection_policy'),'')",[],|r|r.get::<_,String>(0))
+        .map_err(|e|e.to_string())?;
     let (mut to_parse, mut skipped) = (Vec::new(), 0);
-    for wf in files { if existing.get(&wf.rel) == Some(&(wf.mtime_ns, wf.size)) { skipped += 1; } else { to_parse.push(wf); } }
+    for wf in files {
+        let recheck=(prior!=stamp && matches!(wf.area.as_str(),"proposal"|"log")) || (prior.is_empty() && wf.area=="record");
+        if !recheck && existing.get(&wf.rel)==Some(&(wf.mtime_ns,wf.size)) {skipped+=1;} else {to_parse.push(wf);}
+    }
+    tx.execute("INSERT OR REPLACE INTO meta VALUES('projection_policy',?)",[stamp]).map_err(|e|e.to_string())?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)).build().map_err(|e| e.to_string())?;
     let prepared=pool.install(|| to_parse.par_iter().map(|wf|prepare_file(cfg,wf,rule_ids).ok_or_else(||format!("unreadable input: {}",wf.rel))).collect::<Result<Vec<_>,_>>())?;
     for rel in &removed { delete_file_rows(&tx, rel, st_tbl)?; }
     for pf in &prepared { if !need_full { delete_file_rows(&tx, &pf.file, st_tbl)?; } insert_prepared(&tx, pf, st_tbl)?; }
-    let (added,expired)=if st_tbl { resolve_supersedes(&tx)?; history::project(cfg,&tx)? }else{(0,0)};
+    let (added,expired)=if st_tbl { resolve_supersedes(&tx).map_err(|e|e.to_string())?; history::project(cfg,&tx)? }else{(0,0)};
     if need_full { store::create_chunk_indexes(&tx)?; }
     if st_tbl && (need_full || added+expired+removed.len()>0 || prepared.iter().any(|f|f.area=="log")){
         history::mark_duplicates(&tx)?;
@@ -277,19 +317,37 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     Ok((con,prepared.len()+added,skipped,removed.len()+expired,docs,chunks))
 }
 
+fn proposal_visible(cfg:&Config,path:&Path) -> bool {
+    if cfg.is_excluded(&cfg.rel(path)) {return false;}
+    let Ok(text)=fs::read_to_string(path) else {return true}; // Let the transactional reader report the error.
+    let Some(fm)=shapes::split_frontmatter(&text).0 else {return true};
+    let target=shapes::fm_str(&fm,"target");
+    !cfg.is_excluded(&target) && !config::canonical_rel_inside(&cfg.root,&target).is_some_and(|p|cfg.is_excluded(&p))
+}
+
 pub(crate) fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
-    dedup_corpus(config::walk(cfg).into_iter().filter(|f| f.area != "checks" && (f.area != "proposal" || f.sub == "pending")).collect())
+    let off=cfg.plug_off();
+    dedup_corpus(config::walk(cfg).into_iter().filter(|f|match f.area.as_str(){
+        "checks"=>false,
+        "proposal"=>f.sub=="pending" && proposal_visible(cfg,&f.path),
+        "log"=>!off && (cfg.exclude_res.is_empty() || !cfg.is_excluded(&cfg.rel(&f.path))),
+        _=>true,
+    }).collect())
 }
 
 pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<BuildStats, String> {
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} (supported: {:?})", cfg.shape_version, config::SUPPORTED_SHAPES)); }
+    if cfg.tools.iter().any(|t|!plain_path(cfg,&cfg.rel(&t.dir))) {return Err("unsafe tool root".into());}
     let rule_ids = fs::read_to_string(cfg.self_dir().join("RULES.md")).map(|t| shapes::parse_rules(&t).ids).unwrap_or_default();
     let (con, indexed, skipped, removed, total_docs, total_chunks) = sync_db(cfg, &cfg.index_path(), walk_indexable(cfg), &rule_ids, true, full)?;
 
-    let mut amap = tokenize::load_standalone_aliases(cfg);
+    let visible=|p:&Path| !cfg.is_excluded(&cfg.rel(p)) && p.symlink_metadata().is_ok_and(|m|m.is_file());
+    let mut alias_config=cfg.clone();
+    alias_config.aliases_paths.retain(|rel|visible(&cfg.root.join(rel)));
+    let mut amap = tokenize::load_standalone_aliases(&alias_config);
     for t in &cfg.tools {
         for ent in fs::read_dir(t.dir.join("dict")).ok().into_iter().flatten().flatten() {
-            if ent.path().extension().and_then(|s| s.to_str()) == Some("md") {
+            if visible(&ent.path()) && ent.path().extension().and_then(|s| s.to_str()) == Some("md") {
                 if let Some(fm) = fs::read_to_string(ent.path()).ok().and_then(|s| shapes::split_frontmatter(&s).0) {
                     let mut g = vec![shapes::fm_str(&fm, "title")]; g.extend(shapes::fm_list(&fm, "aliases"));
                     tokenize::merge_alias_group(&mut amap, &g);
@@ -308,26 +366,32 @@ pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<Build
 }
 
 pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
-    let Some((area, sub, tool)) = config::classify_rel(cfg, rel) else { return Ok(false) };
-    if !cfg.index_path().is_file() { return Ok(false); }
-    let mut con = store::open_rw(&cfg.index_path())?;
-    if !store::is_v2_schema(&con) { return Ok(false); }
-    let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    delete_file_rows(&tx, rel, true)?;
-    let path = cfg.root.join(rel);
-    if let Ok(m) = fs::metadata(&path) {
-        if m.is_file() {
-            let (mtime_ns, size) = config::meta_stat(&m);
-            let rids = fs::read_to_string(cfg.self_dir().join("RULES.md")).map(|t| shapes::parse_rules(&t).ids).unwrap_or_default();
-            if let Some(pf) = prepare_file(cfg, &WalkFile { path, rel: rel.into(), area, sub, tool, mtime_ns, size }, &rids) {
-                insert_prepared(&tx, &pf, true)?;
-            } else { return Err("record unreadable; previous generation preserved".into());
-            }
+    if !cfg.shape_ok() {return Err("unknown shape_version; previous index preserved".into());}
+    if cfg.plug_off() || !cfg.index_path().is_file() {return Ok(false);}
+    let Some(rel)=config::canonical_rel_inside(&cfg.root,rel) else {return Ok(false)};
+    let Some((area,sub,tool))=config::classify_rel(cfg,&rel) else {return Ok(false)};
+    if area=="proposal" && sub!="pending" {return Ok(false);}
+    let (record,memory)=(area=="record",area=="memory");
+    let mut con=store::open_rw(&cfg.index_path())?;
+    if !store::is_v2_schema(&con) {return Ok(false);}
+    let tx=con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    let path=cfg.root.join(&rel);
+    let prepared=match path.symlink_metadata() {
+        Ok(meta) if meta.is_file()=>{
+            let (mtime_ns,size)=config::meta_stat(&meta);
+            let wf=WalkFile{path,rel:rel.clone(),area,sub,tool,mtime_ns,size};
+            let ids=fs::read_to_string(cfg.self_dir().join("RULES.md")).map(|t|shapes::parse_rules(&t).ids).unwrap_or_default();
+            Some(prepare_file(cfg,&wf,&ids).ok_or("unreadable file; previous index preserved")?)
         }
-    }
-    if rel.starts_with(&format!("{}/records/",cfg.self_rel)){resolve_supersedes(&tx)?;}
-    let _ = update_meta_counts(&tx)?; tx.commit().map_err(|e| e.to_string())?;
-    if rel.starts_with(&format!("{}/",cfg.memory_rel)){crate::cmd::memory::refresh(cfg)?;}
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+        _=>return Err("invalid file or metadata unavailable; previous index preserved".into()),
+    };
+    delete_file_rows(&tx,&rel,true)?;
+    if let Some(pf)=prepared {insert_prepared(&tx,&pf,true)?;}
+    if record {resolve_supersedes(&tx).map_err(|e|e.to_string())?;}
+    update_meta_counts(&tx)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    if memory {crate::cmd::memory::refresh(cfg)?;}
     Ok(true)
 }
 
@@ -370,48 +434,129 @@ fn write_index_md(cfg: &Config, con: &Connection) -> Result<(), String> {
 
 fn write_playbooks_indices(cfg: &Config) -> Result<(), String> {
     let pending: Vec<String> = fs::read_dir(cfg.proposals_dir().join("pending")).ok().into_iter().flatten().flatten()
-        .map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md")).map(|p| cfg.rel(&p)).collect();
+        .map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md") && !p.is_symlink() && proposal_visible(cfg,p)).map(|p| cfg.rel(&p)).collect();
     for t in &cfg.tools {
         let pdir = t.dir.join("playbooks");
-        if !pdir.is_dir() { continue; }
+        let dest=pdir.join("INDEX.md");
+        if !pdir.is_dir() || pdir.is_symlink() || dest.is_symlink() || cfg.is_excluded(&cfg.rel(&dest)) { continue; }
         let mut ps: Vec<_> = fs::read_dir(&pdir).ok().into_iter().flatten().flatten().map(|e| e.path()).collect();
         ps.sort();
         let rows: Vec<_> = ps.into_iter().filter_map(|p| {
             let n = p.file_name()?.to_str()?.to_string();
-            if !n.ends_with(".md") || n == "INDEX.md" { return None; }
+            if !n.ends_with(".md") || n.eq_ignore_ascii_case("INDEX.md") || p.is_symlink() || cfg.is_excluded(&cfg.rel(&p)) { return None; }
             let fm = shapes::split_frontmatter(&fs::read_to_string(&p).ok()?).0.unwrap_or_default();
             let title = shapes::fm_str(&fm, "title");
             Some((n.clone(), if title.is_empty() { n } else { title }, shapes::fm_str(&fm, "stance"), shapes::fm_str(&fm, "situation")))
         }).collect();
-        util::write_lf(&pdir.join("INDEX.md"), &entries::render_playbooks_index(&t.name, &rows, &pending)).map_err(|e| e.to_string())?;
+        util::write_lf(&dest, &entries::render_playbooks_index(&t.name, &rows, &pending)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-pub fn mirror_skills(cfg: &Config) -> Result<Vec<String>, String> {
-    let dirs: BTreeSet<String> = cfg.pilots.values().filter(|p| !p.skills.is_empty()).map(|p| p.skills.trim_end_matches('/').to_string()).collect();
-    let sp = cfg.kb_dir().join("mirrored.json");
-    let prev: BTreeSet<String> = fs::read_to_string(&sp).ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).map(|v| v.into_iter().collect()).unwrap_or_default();
-    let mut cur = BTreeSet::new();
-    for dir in &dirs {
-        for t in &cfg.tools {
-            let src = t.dir.join("SKILL.md");
-            if !src.is_file() { continue; }
-            let dst_dir = cfg.root.join(dir).join(&t.name);
-            let dst = dst_dir.join("SKILL.md");
-            let bytes = fs::read(&src).map_err(|e| e.to_string())?;
-            fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
-            if fs::read(&dst).ok().as_deref() != Some(bytes.as_slice()) { fs::write(&dst, &bytes).map_err(|e| e.to_string())?; }
-            if dir.contains(".agents/skills") {
-                let oa = dst_dir.join("agents").join("openai.yaml");
-                let allow = shapes::split_frontmatter(&String::from_utf8_lossy(&bytes)).0.map(|f| !shapes::fm_str(&f, "disable-model-invocation").eq_ignore_ascii_case("true")).unwrap_or(true);
-                if !fs::read_to_string(&oa).ok().map(|s| s.contains(&format!("allow_implicit_invocation: {}", allow))).unwrap_or(false) { let _ = util::write_lf(&oa, &format!("policy:\n  allow_implicit_invocation: {}\n", allow)); }
-            }
-            cur.insert(format!("{}/{}", dir, t.name));
+// Reject links in every component, including a dangling destination, before
+// resolving the path. A repository mirror must never reach a user's home skills.
+fn plain_path(cfg:&Config, rel:&str) -> bool {
+    let mut path=cfg.root.clone();
+    for part in rel.split('/') {
+        if part.is_empty() || part.ends_with(['.',' ']) || part.contains([':', '\\']) || part.eq_ignore_ascii_case(".git") {return false;}
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(m) if m.is_file() || m.is_dir()=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            _=>return false,
         }
     }
-    for old in prev.difference(&cur) { let p = cfg.root.join(old); if p.is_dir() { let _ = fs::remove_dir_all(p); } }
-    let _ = util::write_lf(&sp, &serde_json::to_string_pretty(&cur.iter().collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into()));
+    config::canonical_rel_inside(&cfg.root,rel).as_deref()==Some(rel)
+}
+
+pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
+    use std::io::Write;
+    let err=|e:std::io::Error|e.to_string();
+    let policy=cfg.policy();
+    let (head,_)=cfg.head_policy();
+    let writable=|rel:&str|plain_path(cfg,rel) && !cfg.is_excluded(rel)
+        && !config::is_protected(&policy,rel) && !config::is_protected(&head,rel);
+    let dirs:BTreeSet<_>=cfg.pilots.values().filter(|p|!p.skills.is_empty())
+        .map(|p|p.skills.replace('\\',"/").trim_end_matches('/').to_string()).collect();
+    let manifest=cfg.kb_dir().join("mirrored.json");
+    if !writable(&cfg.rel(&manifest)) || dirs.iter().any(|d|!writable(d)) {
+        return Err("unsafe skill mirror location".into());
+    }
+    let mut desired=BTreeMap::new();
+    for t in &cfg.tools {
+        if t.name.contains(['/', '\\']) || !plain_path(cfg,&t.name) {return Err("invalid skill name".into());}
+        let src=t.dir.join("SKILL.md");
+        let source=cfg.rel(&src);
+        if cfg.is_excluded(&source) {continue;}
+        if !plain_path(cfg,&source) {return Err("unsafe skill source".into());}
+        if !src.is_file() {continue;}
+        let bytes=fs::read(&src).map_err(err)?;
+        for dir in &dirs {
+            let base=format!("{dir}/{}",t.name);
+            if !writable(&base) {return Err("unsafe or protected skill directory".into());}
+            desired.insert(format!("{base}/SKILL.md"),bytes.clone());
+            if dir.ends_with(".agents/skills") {
+                let allow=shapes::split_frontmatter(&String::from_utf8_lossy(&bytes)).0
+                    .is_none_or(|f|!shapes::fm_str(&f,"disable-model-invocation").eq_ignore_ascii_case("true"));
+                desired.insert(format!("{base}/agents/openai.yaml"),format!("policy:\n  allow_implicit_invocation: {allow}\n").into_bytes());
+            }
+        }
+    }
+    if desired.keys().any(|p|!writable(p)) {return Err("unsafe or protected skill destination".into());}
+    if !writable(&cfg.rel(&cfg.kb_dir().join("mirrors.lock"))) {return Err("unsafe mirror lock".into());}
+    let _lock=store::runtime::state_lock(&cfg.kb_dir(),"mirrors.lock").map_err(err)?;
+    let state=match fs::read(&manifest) {
+        Ok(bytes)=>serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_|"invalid mirror inventory")?,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>serde_json::json!({}),
+        Err(e)=>return Err(e.to_string()),
+    };
+    // The old list names directories. It grants no authority to replace or
+    // remove anything. Identical installed copies can still be adopted below.
+    let mut prior:BTreeMap<String,String>=if let Some(old)=state.as_array() {
+        if old.iter().any(|entry|!entry.as_str().is_some_and(|s|desired.contains_key(&format!("{s}/SKILL.md")))) {
+            eprintln!("mirror: retained unverified legacy copies for manual review");
+        }
+        BTreeMap::new()
+    } else {serde_json::from_value(state).map_err(|_|"invalid mirror inventory")?};
+    let mut next=BTreeMap::new();
+    for (rel,bytes) in desired {
+        let dest=cfg.root.join(&rel);
+        let known=prior.remove(&rel);
+        let digest=util::sha256_hex(&bytes);
+        let changed=match fs::read(&dest) {
+            Ok(old) if old==bytes=>false,
+            Ok(old) if known.as_deref()==Some(&util::sha256_hex(&old))=>true,
+            Ok(_)=>{eprintln!("mirror: preserved a locally edited skill file");continue;}
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>true,
+            Err(e)=>return Err(e.to_string()),
+        };
+        if changed {
+            fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
+            // Publish by replacement, never truncate a file with other hard links.
+            let tmp=dest.with_extension(format!("{}.{}.tmp",std::process::id(),chrono::Utc::now().timestamp_micros()));
+            let mut f=fs::File::create_new(&tmp).map_err(err)?;
+            let res=f.write_all(&bytes).and_then(|_|f.sync_all());
+            drop(f);
+            res.and_then(|_|fs::rename(&tmp,&dest)).inspect_err(|_|{let _=fs::remove_file(&tmp);}).map_err(err)?;
+        }
+        next.insert(rel,digest);
+    }
+    for (rel,digest) in prior {
+        let Some(base)=rel.strip_suffix("/SKILL.md").or_else(||rel.strip_suffix("/agents/openai.yaml")) else {continue};
+        let Some((dir,_))=base.rsplit_once('/') else {continue};
+        if !dirs.contains(dir) || !writable(base) || !writable(&rel) {continue;}
+        let path=cfg.root.join(&rel);
+        match fs::read(&path) {
+            Ok(old) if util::sha256_hex(&old)==digest=>{
+                fs::remove_file(&path).map_err(err)?;
+                if rel.ends_with("/agents/openai.yaml") {let _=fs::remove_dir(path.parent().unwrap());}
+                let _=fs::remove_dir(cfg.root.join(base)); // empty directories only
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            _=>eprintln!("mirror: preserved a locally edited or unreadable retired skill file"),
+        }
+    }
+    store::runtime::publish(&manifest,&next).map_err(err)?;
     Ok(dirs.into_iter().collect())
 }
 

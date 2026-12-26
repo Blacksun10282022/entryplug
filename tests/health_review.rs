@@ -92,7 +92,7 @@ fn doctor_tracks_effective_due_records_and_requires_a_current_index() {
         ("2001-01-01-a", format!("{decision}\ndue: 2001-01-02")),
         (
             "2001-01-02-b",
-            "kind: note\nextends: 2001-01-01-a\noutcome: finished".into(),
+            "kind: note\namends: 2001-01-01-a\noutcome: finished".into(),
         ),
         ("2001-01-03-c", format!("{decision}\ndue: 2001-01-04")),
         (

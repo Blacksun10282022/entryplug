@@ -5,6 +5,7 @@ use serde_json::json;
 
 struct Entry {raw:String,body:String,status:String}
 fn inventory(dir:&Path,prefix:&str,cfg:&Config)->Result<BTreeMap<String,Entry>,String>{
+    let prefix=prefix.trim_end_matches(['/', '\\']);
     let mut out=BTreeMap::new();
     let mut stack=vec![dir.to_path_buf()];
     while let Some(d)=stack.pop(){
@@ -55,7 +56,7 @@ fn audit(cfg:&Config,args:&[String])->Result<serde_json::Value,String>{
         if details{rows.push(json!({"name":key,"state":status}));}
         if let Some(e)=primary.get(key){
             if !matches!(e.status.as_str(),"retired"|"archived"|"candidate"|"pending"){
-                refs.push(json!({"file":format!("{}/{key}",cfg.memory_rel.trim_end_matches('/')),"sha256_lf":e.raw}));
+                refs.push(json!({"file":format!("{}/{key}",cfg.memory_rel.trim_end_matches(['/', '\\'])),"sha256_lf":e.raw}));
             }
         }
     }

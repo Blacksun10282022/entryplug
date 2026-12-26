@@ -245,14 +245,14 @@ fn superseded_records_and_amendments_resolve_cleanly() {
         "---\ntool: adr\nby: codex · test · 2026-12-20\nsituation: Pick storage v3\nverdict: Option C\nchosen: agree\noutcome: it was right\nsupersedes:\n  - records/2026-10-10-chain-a2.md\ntopic: storage\n---\n",
     );
 
-    // D1 amended with chosen + outcome via `extends:` -> settled, not overdue, not unresolved.
+    // D1 amended with chosen + outcome via `amends:` -> settled, not overdue, not unresolved.
     repo.write(
         "self/records/2026-12-01-d1.md",
         "---\ntool: adr\nby: codex · test · 2026-12-01\nsituation: Queue policy\nverdict: Keep Postgres\ndue: 2026-12-10\ntopic: queue\n---\n",
     );
     repo.write(
         "self/records/2026-12-22-d1-amend.md",
-        "---\nkind: note\nextends: 2026-12-01-d1\nsituation: Queue policy settled\nchosen: agree\noutcome: it was right\n---\n",
+        "---\nkind: note\namends: 2026-12-01-d1\nsituation: Queue policy settled\nchosen: agree\noutcome: it was right\n---\n",
     );
 
     // D2 rescheduled to future via `amends:` -> neither D2 nor amendment overdue.
@@ -272,7 +272,7 @@ fn superseded_records_and_amendments_resolve_cleanly() {
     );
     repo.write(
         "self/records/2026-11-20-d3-resched.md",
-        "---\nkind: note\nextends: 2026-10-15-d3\nsituation: Move alert check\ndue: 2026-12-12\n---\n",
+        "---\nkind: note\namends: 2026-10-15-d3\nsituation: Move alert check\ndue: 2026-12-12\n---\n",
     );
 
     // D4 already settled, followed by an explicit-due follow-up note -> only follow-up note is due.
@@ -292,7 +292,7 @@ fn superseded_records_and_amendments_resolve_cleanly() {
     );
     repo.write(
         "self/records/2026-12-06-d5-bad-amend.md",
-        "---\nkind: note\nextends: 2026-11-10-d5\nsituation: Premature signoff\noutcome: done\n---\n",
+        "---\nkind: note\namends: 2026-11-10-d5\nsituation: Premature signoff\noutcome: done\n---\n",
     );
     repo.write(
         "self/records/2026-12-08-d5-retract.md",
@@ -306,7 +306,7 @@ fn superseded_records_and_amendments_resolve_cleanly() {
     );
     repo.write(
         "self/records/2026-10-12-d6-amend.md",
-        "---\nkind: note\nextends: 2026-10-02-d6\nsituation: Still pending\ndue: 2026-12-02\n---\n",
+        "---\nkind: note\namends: 2026-10-02-d6\nsituation: Still pending\ndue: 2026-12-02\n---\n",
     );
     repo.write(
         "self/records/2026-12-23-d6-replace.md",
@@ -341,8 +341,8 @@ fn superseded_records_and_amendments_resolve_cleanly() {
     assert_eq!(digest.evidence.unresolved_active_choices, 0);
     // Superseded: chain-a1, chain-a2, d5-bad-amend, d6, d6-amend => 5.
     assert_eq!(digest.evidence.superseded_records, 5);
-    // Active amendments: d1-amend, d2-defer, d3-resched, d4-followup => 4.
-    assert_eq!(digest.evidence.active_amendments, 4);
+    // D4 is an independent extension. Only D1, D2 and D3 have active amendments.
+    assert_eq!(digest.evidence.active_amendments, 3);
 
     // Amendment inherits parent topic `queue` when querying `--topic queue`.
     let q_digest = build_digest(

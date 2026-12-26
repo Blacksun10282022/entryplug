@@ -38,12 +38,14 @@ fn message_chunks(file:&str, doc:&str, title:&str, date:&str, series:&str, kind:
     out
 }
 
-fn unwrap_spill(cfg:&Config,text:&str, log:&Path)->Option<(String,String)>{
+fn spill_hash(text:&str)->Option<&str>{
     static SPILL:OnceLock<Regex>=OnceLock::new();
     let re=SPILL.get_or_init(||Regex::new(r"(?m)^_\(长文本全文见 .粘贴/([a-f0-9]{12})\.txt.\)_\s*$").unwrap());
-    let hash=re.captures(text)?.get(1)?.as_str();
+    Some(re.captures(text)?.get(1)?.as_str())
+}
+
+fn unwrap_spill(hash:&str, log:&Path)->Option<(String,String)>{
     let locator=format!("logs/粘贴/{hash}.txt");
-    if cfg.is_excluded(&locator){return None;}
     let dir=log.parent()?.join("粘贴");
     let file=dir.join(format!("{hash}.txt"));
     if dir.is_symlink() || file.is_symlink(){return None;}
@@ -66,7 +68,14 @@ pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow
         cursor=start;
         let raw=text[start..end].trim();
         if raw.is_empty(){continue;}
-        let spill=unwrap_spill(cfg,raw,&wf.path);
+        let spill=if let Some(hash)=spill_hash(raw) {
+            let rel=format!("粘贴/{hash}.txt");
+            // An excluded attachment must not reappear via its copied preview or locator.
+            if cfg.is_excluded(&format!("logs/{rel}")) || wf.path.parent().is_some_and(|p|cfg.is_excluded(&cfg.rel(&p.join(&rel)))) {
+                continue;
+            }
+            unwrap_spill(hash,&wf.path)
+        }else{None};
         let raw=spill.as_ref().map_or(raw,|(text,_)|text.as_str());
         let raw=raw.strip_prefix("<USER_REQUEST>").and_then(|x|x.split_once("</USER_REQUEST>")).map(|(v,_)|v.trim()).unwrap_or(raw);
         let automated=raw.starts_with("Another Claude session sent a message:") ||
@@ -97,7 +106,7 @@ pub(super) fn project(cfg:&Config, db:&Connection)->Result<(usize,usize),String>
     };
     let path=cfg.kb_dir().join("archive-v3.sqlite");
     let mut n=0;
-    if path.is_file() && !cfg.plug_off() && !cfg.is_excluded("archive-v3/messages.md") {
+    if path.is_file() && !path.is_symlink() && !cfg.plug_off() && !cfg.is_excluded("archive-v3/messages.md") && !cfg.is_excluded(&cfg.rel(&path)) {
         let a=store::open_ro(&path)?;
         let mut stmt=a.prepare("SELECT id,pilot,at,role,kind,body,status FROM messages WHERE role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation') AND body<>'' ORDER BY rowid").map_err(err)?;
         let mut rows=stmt.query([]).map_err(err)?;

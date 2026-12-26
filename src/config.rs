@@ -161,7 +161,7 @@ impl Config {
         if cfg!(windows) && ps.to_lowercase().starts_with(&(rs.to_lowercase() + "/")) { ps[rs.len() + 1..].into() } else { ps }
     }
     // Compile once per policy read. Only the exact tools/** entry under protected expands to registered roots.
-    fn policy(&self) -> Policy {
+    pub(crate) fn policy(&self) -> Policy {
         let mut rules = self.protect.clone();
         for p in &self.protected {
             if p != "tools/**" { rules.push(p.clone()); continue; }
