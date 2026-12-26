@@ -92,7 +92,7 @@ fn build(cfg: &Config, opts: &SearchOpts, encoder: &mut Encoder) -> Result<Stats
     if dimension.is_none() { tx.execute("DELETE FROM vectors", []).map_err(|_| CACHE)?; }
     let mut stats = Stats { dimension: dimension.unwrap_or(0), ..Stats::default() };
     let mut sql = String::from("SELECT c.rowid,c.file,f.sha1,c.id,c.lstart,substr(c.title,1,256),substr(p.body,1,8192),
-        CASE WHEN c.kind='memory' OR c.kind LIKE 'memory:%' THEN 'memory' ELSE c.scope END
+        CASE WHEN c.kind='memory' OR c.kind LIKE 'memory:%' THEN 'memory' ELSE c.scope END,c.pos
         FROM chunks c JOIN passage_text p ON p.rowid=c.rowid");
     let values = eligible(&mut sql, opts);
     sql.push_str(" ORDER BY c.rowid");
@@ -107,7 +107,7 @@ fn build(cfg: &Config, opts: &SearchOpts, encoder: &mut Encoder) -> Result<Stats
             if !access.allows(&file) { continue; }
             let mut p = Passage { rowid:r.get(0).map_err(|_| INDEX)?, file, sha1:r.get(2).map_err(|_| INDEX)?,
                 chunk:r.get(3).map_err(|_| INDEX)?, start:r.get(4).map_err(|_| INDEX)?, scope:r.get(7).map_err(|_| INDEX)?, text:String::new() };
-            if !access.current(&p.file,&p.sha1) { continue; }
+            if !access.current(&p.file,&p.sha1,r.get_ref(8).map_err(|_| INDEX)?.as_str().map_err(|_| INDEX)?) { continue; }
             seen.execute([p.rowid]).map_err(|_| CACHE)?;
             if reusable.exists(params![p.rowid,p.file,p.sha1,p.chunk,p.start,p.scope,stats.dimension.saturating_mul(4)]).map_err(|_| CACHE)? {
                 stats.reused += 1;
@@ -171,7 +171,7 @@ fn scores(bytes: &[u8], queries: &[Vec<f32>], scratch: &mut Vec<f32>) -> Result<
 }
 
 fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, queries: &[Vec<f32>]) -> Result<Vec<Vec<SearchRow>>> {
-    let mut sql = String::from("SELECT c.rowid,c.file,v.data,f.sha1 FROM chunks c JOIN dense.vectors v
+    let mut sql = String::from("SELECT c.rowid,c.file,v.data,f.sha1,c.pos FROM chunks c JOIN dense.vectors v
         ON v.rowid=c.rowid AND v.file=c.file AND v.chunk=c.id AND v.start=c.lstart");
     let values = eligible(&mut sql, opts);
     sql.push_str(" AND v.sha1=f.sha1");
@@ -191,7 +191,8 @@ fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, 
             let rank = Reverse(((dot.clamp(-1.,1.) + 1.).to_bits(), Reverse(rowid)));
             if heap.len() == limit && rank >= *heap.peek().unwrap() { continue; }
             if !checked {
-                if !access.current(file,row.get_ref(3).map_err(|_| CACHE)?.as_str().map_err(|_| CACHE)?) { break; }
+                let at=|i:usize| row.get_ref(i).map_err(|_| CACHE)?.as_str().map_err(|_| CACHE);
+                if !access.current(file,at(3)?,at(4)?) { break; }
                 checked = true;
             }
             if heap.len() < limit { heap.push(rank); } else { *heap.peek_mut().unwrap() = rank; }
