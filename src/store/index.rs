@@ -337,7 +337,7 @@ pub(crate) fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
 
 pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<BuildStats, String> {
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} (supported: {:?})", cfg.shape_version, config::SUPPORTED_SHAPES)); }
-    if cfg.tools.iter().any(|t|!plain_path(cfg,&cfg.rel(&t.dir))) {return Err("unsafe tool root".into());}
+    if cfg.tools.iter().any(|t|!plain_path(&cfg.root,&cfg.rel(&t.dir))) {return Err("unsafe tool root".into());}
     let rule_ids = fs::read_to_string(cfg.self_dir().join("RULES.md")).map(|t| shapes::parse_rules(&t).ids).unwrap_or_default();
     let (con, indexed, skipped, removed, total_docs, total_chunks) = sync_db(cfg, &cfg.index_path(), walk_indexable(cfg), &rule_ids, true, full)?;
 
@@ -455,18 +455,24 @@ fn write_playbooks_indices(cfg: &Config) -> Result<(), String> {
 
 // Reject links in every component, including a dangling destination, before
 // resolving the path. A repository mirror must never reach a user's home skills.
-fn plain_path(cfg:&Config, rel:&str) -> bool {
-    let mut path=cfg.root.clone();
+pub(crate) fn plain_path(root:&Path, rel:&str) -> bool {
+    let regular=|m:&fs::Metadata|{
+        #[cfg(windows)]
+        {use std::os::windows::fs::MetadataExt; if m.file_attributes()&0x400!=0 {return false;}}
+        m.is_file() || m.is_dir()
+    };
+    if !root.is_absolute() || !root.symlink_metadata().is_ok_and(|m|regular(&m) && m.is_dir()) {return false;}
+    let mut path=root.to_path_buf();
     for part in rel.split('/') {
         if part.is_empty() || part.ends_with(['.',' ']) || part.contains([':', '\\']) || part.eq_ignore_ascii_case(".git") {return false;}
         path.push(part);
         match path.symlink_metadata() {
-            Ok(m) if m.is_file() || m.is_dir()=>{},
+            Ok(m) if regular(&m)=>{},
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             _=>return false,
         }
     }
-    config::canonical_rel_inside(&cfg.root,rel).as_deref()==Some(rel)
+    config::canonical_rel_inside(root,rel).as_deref()==Some(rel)
 }
 
 pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
@@ -474,7 +480,7 @@ pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
     let err=|e:std::io::Error|e.to_string();
     let policy=cfg.policy();
     let (head,_)=cfg.head_policy();
-    let writable=|rel:&str|plain_path(cfg,rel) && !cfg.is_excluded(rel)
+    let writable=|rel:&str|plain_path(&cfg.root,rel) && !cfg.is_excluded(rel)
         && !config::is_protected(&policy,rel) && !config::is_protected(&head,rel);
     let dirs:BTreeSet<_>=cfg.pilots.values().filter(|p|!p.skills.is_empty())
         .map(|p|p.skills.replace('\\',"/").trim_end_matches('/').to_string()).collect();
@@ -484,11 +490,11 @@ pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
     }
     let mut desired=BTreeMap::new();
     for t in &cfg.tools {
-        if t.name.contains(['/', '\\']) || !plain_path(cfg,&t.name) {return Err("invalid skill name".into());}
+        if t.name.contains(['/', '\\']) || !plain_path(&cfg.root,&t.name) {return Err("invalid skill name".into());}
         let src=t.dir.join("SKILL.md");
         let source=cfg.rel(&src);
         if cfg.is_excluded(&source) {continue;}
-        if !plain_path(cfg,&source) {return Err("unsafe skill source".into());}
+        if !plain_path(&cfg.root,&source) {return Err("unsafe skill source".into());}
         if !src.is_file() {continue;}
         let bytes=fs::read(&src).map_err(err)?;
         for dir in &dirs {

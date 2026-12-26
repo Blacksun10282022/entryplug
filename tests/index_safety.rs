@@ -363,3 +363,51 @@ fn revoking_the_physical_archive_drops_its_virtual_rows_without_editing_messages
     l.index();
     assert_eq!(l.scalar(n), "1");
 }
+
+#[test]
+fn explicit_user_skills_remain_under_isolated_home_and_keep_user_edits() {
+    let l = Lab::new();
+    let home = l.0.parent().unwrap().join("isolated-home");
+    fs::create_dir(&home).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_plug"))
+            .current_dir(&l.0)
+            .env_remove("PLUG_ROOT")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["init", "--pilot", "codex", "--link-skills"])
+            .output()
+            .unwrap()
+    };
+    let target = home.join(".agents/skills/demo/SKILL.md");
+    l.write("tools/demo/SKILL.md", "base");
+    l.cfg("exclude: ['tools/demo/SKILL.md']");
+    assert!(run().status.success());
+    assert!(!target.exists());
+    l.cfg("");
+    assert!(run().status.success());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "base");
+    fs::write(&target, "local edit").unwrap();
+    let result = run();
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("preserved")
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "local edit");
+    l.cfg("pilots:\n  codex:\n    skills: .agents/skills\n    user_skills: '~/../escape'");
+    assert!(!run().status.success());
+    assert!(!home.parent().unwrap().join("escape").exists());
+    l.cfg("pilots:\n  codex:\n    skills: .agents/skills\n    user_skills: '~/other/skills'");
+    let outside = home.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, home.join("other")).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(&outside, home.join("other")) {
+        if e.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{e}");
+    }
+    assert!(!run().status.success());
+    assert!(!outside.join("skills/demo/SKILL.md").exists());
+}
