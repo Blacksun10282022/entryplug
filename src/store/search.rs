@@ -9,6 +9,9 @@ use std::time::Instant;
 mod encoder;
 pub mod vectors;
 
+pub const SCOPES: [&str; 8] = ["tools","corpus","books","logs","tools,logs","memory","proposals","all"];
+pub const BAD_SCOPE: &str = "unknown scope, expected tools, corpus, books, logs, tools,logs, memory, proposals or all";
+
 #[derive(Debug, Clone)]
 pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool, pub mode: String }
 impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
@@ -18,13 +21,18 @@ pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub f
 pub struct SearchResult {
     pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")] pub fallback: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub semantic_limits: Option<&'static str>,
 }
 
 fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_row("SELECT value FROM meta WHERE key='aliases'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
 
 // Check freshness and revocations in one walk. The index is never mutated during search.
 pub(crate) fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
-    let mut live: HashMap<_,_> = store::index::walk_indexable(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
+    projection_state(cfg, con, store::index::walk_indexable(cfg))
+}
+
+fn projection_state(cfg: &Config, con: &Connection, files: Vec<crate::config::WalkFile>) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+    let mut live: HashMap<_,_> = files.into_iter().map(|f| (f.rel.clone(), f)).collect();
     let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
     let mut rows = stmt.query([])?;
     let mut hidden = HashSet::new();
@@ -32,6 +40,13 @@ pub(crate) fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
         if let Some(source) = live.remove(&file) {
+            // A proposal's target can be excluded independently of the proposal path.
+            if source.area=="proposal" && !cfg.exclude_res.is_empty() {
+                use crate::domain::shapes::{fm_str,split_frontmatter};
+                let target=std::fs::read_to_string(&source.path).ok()
+                    .and_then(|s|split_frontmatter(&s).0).map(|fm|fm_str(&fm,"target"));
+                if target.is_none_or(|p|cfg.is_excluded(&p)) {hidden.insert(file);continue;}
+            }
             if (source.mtime_ns,source.size)==info { continue; }
             let digest: String = row.get(3)?;
             if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) { continue; }
@@ -101,6 +116,7 @@ impl<'a> Visibility<'a> {
 fn filters(sql: &mut String, vals: &mut Vec<SqlVal>, opts: &SearchOpts, is_books: bool) {
     if !is_books {
         if opts.scope == "memory" { sql.push_str(" AND (c.kind = 'memory' OR c.kind LIKE 'memory:%')"); }
+        else if opts.scope == "tools,logs" { sql.push_str(" AND c.scope IN ('tools','logs')"); }
         else if opts.scope != "all" { sql.push_str(" AND c.scope = ?"); vals.push(SqlVal::Text(opts.scope.clone())); }
         if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '') AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy','log:duplicate')"); }
     }
@@ -134,35 +150,65 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
     filters(&mut sql, &mut vals, opts, is_books);
     if is_books || opts.scope == "corpus" { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) LIMIT ?"); }
     else { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) * (CASE WHEN c.scope='tools' AND c.kind IN ('memory:verified','memory:caution','rules','manual') THEN 1.35 WHEN c.scope='tools' AND (c.kind='memory' OR c.kind LIKE 'memory:%') THEN 1.20 ELSE 1.0 END) * (CASE WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-30 days') THEN 1.10 WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-90 days') THEN 1.04 ELSE 1.0 END) LIMIT ?"); }
-    vals.push(SqlVal::Integer(if access.hidden.is_empty() { limit as i64 } else { -1 }));
+    // A revoked native row, detached book or missing legacy spill must not spend
+    // one of the available slots. Stream as far as the first N permitted matches.
+    let post_filter = is_books || matches!(opts.scope.as_str(),"all"|"logs"|"tools,logs")
+        || !access.hidden.is_empty() || !access.cfg.exclude_res.is_empty();
+    vals.push(SqlVal::Integer(if post_filter { -1 } else { limit as i64 }));
 
     let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
-    let rows = st.query_map(params_from_iter(vals), |r| Ok((read_row(r)?, r.get::<_,String>(17)?))).map_err(|e| format!("search query: {}", e))?
-        .filter_map(Result::ok).filter_map(|(r,digest)| (access.allows(&r.file) && access.current(&r.file,&digest,&r.pos)).then_some(r)).take(limit).collect();
-    Ok(rows)
+    let mut hits=Vec::new();
+    let rows=st.query_map(params_from_iter(vals), |r| Ok((read_row(r)?, r.get::<_,String>(17)?))).map_err(|e|format!("search query: {e}"))?;
+    for item in rows {
+        let (r,digest)=item.map_err(|e|format!("search row: {e}"))?;
+        if access.allows(&r.file) && (is_books || access.current(&r.file,&digest,&r.pos)) {hits.push(r);}
+        if hits.len()>=limit {break;}
+    }
+    Ok(hits)
 }
 
 pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     if cfg.plug_off(){return Err("plug is out; local retrieval is disabled".into());}
     let t0 = Instant::now();
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} — refusing to run", cfg.shape_version)); }
+    if !SCOPES.contains(&opts.scope.as_str()) { return Err(BAD_SCOPE.into()); }
+    if opts.queries.is_empty() {return Err("query must not be empty".into());}
     if !matches!(opts.mode.as_str(), "lexical" | "vector" | "hybrid") { return Err("mode must be lexical, vector or hybrid".into()); }
     if opts.queries.len() > 32 || opts.queries.iter().any(|q| q.len() > 8192) { return Err("search supports up to 32 queries, each up to 8192 bytes".into()); }
     let (k, per_doc) = (opts.k.clamp(1, 60), opts.per_doc.clamp(1, 5));
     let lim = (k * 25).max(200);
     let state_con = (opts.scope != "books").then(|| store::open_ro(&cfg.index_path())).transpose()?;
-    let (hidden, mut stale) = if let Some(con) = state_con.as_ref().filter(|_|opts.check_stale) {
-        source_state(cfg, con).map_err(|_| "cannot check current source permissions")?
-    } else { (HashSet::new(),None) };
-    let access = Visibility::new(cfg, hidden, &opts.scope);
+    let books_con = if opts.scope=="books" || (opts.scope=="all" && cfg.books_index_path().is_file()) {
+        Some(store::open_ro(&cfg.books_index_path())?)
+    } else {None};
+    // --no-stale suppresses diagnostics only. Take one stable projection snapshot per DB.
+    for con in state_con.iter().chain(&books_con) {
+        con.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|_|"cannot open search snapshot")?;
+    }
+    let (hidden,mut stale)=match &state_con {
+        Some(con)=>source_state(cfg,con).map_err(|_|"cannot check current source permissions")?,
+        None=>Default::default(),
+    };
+    let (book_hidden,book_warning)=match &books_con {
+        Some(con)=>projection_state(cfg,con,crate::config::walk_books(cfg)).map_err(|_|"cannot check current book permissions")?,
+        None if opts.scope=="all" && !cfg.books.is_empty()=>(HashSet::new(),Some("index missing".into())),
+        None=>Default::default(),
+    };
+    if let Some(reason)=book_warning {
+        stale=Some(format!("{}books: {reason}",stale.map(|s|format!("{s}, ")).unwrap_or_default()));
+    }
+    let access=Visibility::new(cfg,hidden,&opts.scope);
+    let books_access=Visibility::new(cfg,book_hidden,"books");
     let aliases = state_con.as_ref().map(load_aliases).unwrap_or_else(|| store::open_ro(&cfg.index_path()).ok().map(|c| load_aliases(&c)).unwrap_or_default());
-    let books_con = if opts.scope == "books" { Some(store::open_ro(&cfg.books_index_path())?) }
-        else if opts.scope == "all" && cfg.books_index_path().is_file() { store::open_ro(&cfg.books_index_path()).ok() } else { None };
 
     let mut fallback = None;
     let mut dense = Vec::new();
     if opts.mode != "lexical" {
-        match state_con.as_ref().ok_or("books are lexical only").and_then(|c| vectors::retrieve(&access, c, opts, lim)) {
+        let result=match opts.scope.as_str() {
+            "proposals"=>Err("proposals are lexical only"),
+            _=>state_con.as_ref().ok_or("books are lexical only").and_then(|c|vectors::retrieve(&access,c,opts,lim)),
+        };
+        match result {
             Ok(rows) => dense = rows,
             Err(reason) => fallback = Some(reason.to_owned()),
         }
@@ -173,10 +219,13 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         if mode == "vector" { lists.push(std::mem::take(&mut dense[i])); continue; }
         let mut hits = Vec::new();
         if let (Some(p_expr), fb) = tokenize::build_fts_queries(raw_q, &aliases) {
+            // FTS5 requires explicit AND next to parenthesized alias groups.
+            let p_expr = p_expr.replace("\" (", "\" AND (").replace(") \"", ") AND \"").replace(") (", ") AND (");
             for (con_opt, is_b) in [(&state_con, false), (&books_con, true)] {
                 if let Some(con) = con_opt {
-                    let mut r = run_single_db(&access, con, &p_expr, opts, is_b, lim)?;
-                    if r.len() < k { if let Some(f) = &fb { r.extend(run_single_db(&access, con, f, opts, is_b, lim)?); } }
+                    let visibility=if is_b {&books_access} else {&access};
+                    let mut r = run_single_db(visibility, con, &p_expr, opts, is_b, lim)?;
+                    if r.len() < k { if let Some(f) = &fb { r.extend(run_single_db(visibility, con, f, opts, is_b, lim)?); } }
                     hits.extend(r);
                 }
             }
@@ -202,13 +251,15 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         if !moved { break; }
     }
     if opts.record_telemetry && cfg.kb_dir().is_dir() {
-        let scope = match opts.scope.as_str() { s @ ("tools" | "corpus" | "logs" | "books" | "memory" | "all") => s, _ => "other" };
+        let scope = opts.scope.as_str();
         let (ms, qd) = (t0.elapsed().as_secs_f64() * 1000.0, format!("scope={scope} mode={mode}"));
         telemetry::log_span(cfg, "search_call", &qd, "", "", None, Some(scope), Some(ms), Some(total));
         if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", "", None, Some(scope), Some(ms), Some(0)); }
     }
     if access.archive_stale.get() && stale.is_none() { stale = Some("archive changed or unavailable".into()); }
-    Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone(), mode: mode.into(), fallback })
+    if !opts.check_stale {stale=None;}
+    let semantic_limits=(mode!="lexical" && opts.scope=="all").then_some("books, proposals and facts are lexical only");
+    Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone(), mode: mode.into(), fallback, semantic_limits })
 }
 
 fn append_pointers(line: &mut String, r: &SearchRow) {
@@ -220,6 +271,7 @@ fn append_pointers(line: &mut String, r: &SearchRow) {
 pub fn format_rows(res: &SearchResult) -> String {
     let mut lines = Vec::new();
     if let Some(reason) = &res.fallback { lines.push(format!("WARNING using lexical search ({reason})")); }
+    if let Some(s) = res.semantic_limits {lines.push(format!("Semantic coverage limited ({s})"));}
     if let Some(s) = &res.stale { lines.push(format!("WARNING index stale ({}) — run plug index then search again", s)); }
     if res.view == "spine" {
         let mut sorted = res.rows.clone();

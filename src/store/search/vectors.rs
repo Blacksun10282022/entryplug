@@ -31,12 +31,7 @@ fn eligible(sql: &mut String, opts: &SearchOpts) -> Vec<rusqlite::types::Value> 
     sql.push_str(" JOIN files f ON f.file=c.file LEFT JOIN records r ON r.file=c.file
         WHERE f.area!='facts' AND c.kind!='facts' AND c.scope IN ('tools','logs','corpus')");
     let mut values = Vec::new();
-    if opts.scope == "tools,logs" {
-        sql.push_str(" AND c.scope IN ('tools','logs')");
-        filters(sql, &mut values, &SearchOpts { scope:"all".into(), ..opts.clone() }, false);
-    } else {
-        filters(sql, &mut values, opts, false);
-    }
+    filters(sql, &mut values, opts, false);
     values
 }
 
@@ -171,10 +166,12 @@ fn scores(bytes: &[u8], queries: &[Vec<f32>], scratch: &mut Vec<f32>) -> Result<
 }
 
 fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, queries: &[Vec<f32>]) -> Result<Vec<Vec<SearchRow>>> {
-    let mut sql = String::from("SELECT c.rowid,c.file,v.data,f.sha1,c.pos FROM chunks c JOIN dense.vectors v
-        ON v.rowid=c.rowid AND v.file=c.file AND v.chunk=c.id AND v.start=c.lstart");
+    // The index can advance while the vector sidecar remains unchanged. A missing
+    // or stale eligible row is an explicit fallback, never a silent partial ranking.
+    let mut sql = String::from("SELECT c.rowid,c.file,CASE WHEN v.sha1=f.sha1 THEN v.data END,f.sha1,c.pos
+        FROM chunks c LEFT JOIN dense.vectors v ON v.rowid=c.rowid AND v.file=c.file
+        AND v.chunk=c.id AND v.start=c.lstart AND v.scope=CASE WHEN c.kind='memory' OR c.kind LIKE 'memory:%' THEN 'memory' ELSE c.scope END");
     let values = eligible(&mut sql, opts);
-    sql.push_str(" AND v.sha1=f.sha1");
     let mut reader = con.prepare(&sql).map_err(|_| CACHE)?;
     let mut rows = reader.query(params_from_iter(values)).map_err(|_| CACHE)?;
     let mut heaps = vec![BinaryHeap::<Reverse<Rank>>::new(); queries.len()];
@@ -183,7 +180,13 @@ fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, 
         let file = row.get_ref(1).map_err(|_| CACHE)?.as_str().map_err(|_| CACHE)?;
         if !access.allows(file) { continue; }
         let rowid: i64 = row.get(0).map_err(|_| CACHE)?;
-        let bytes = row.get_ref(2).map_err(|_| CACHE)?.as_blob().map_err(|_| CACHE)?;
+        let at=|i:usize| row.get_ref(i).map_err(|_| CACHE)?.as_str().map_err(|_| CACHE);
+        let data=row.get_ref(2).map_err(|_| CACHE)?;
+        if data==rusqlite::types::ValueRef::Null {
+            if !access.current(file,at(3)?,at(4)?) {continue;}
+            return Err("incomplete vector coverage for these filters, run plug vectors build");
+        }
+        let bytes = data.as_blob().map_err(|_| CACHE)?;
         scores(bytes, queries, &mut scratch)?;
         let mut checked = false;
         for (q, heap) in queries.iter().zip(&mut heaps) {
@@ -191,7 +194,6 @@ fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, 
             let rank = Reverse(((dot.clamp(-1.,1.) + 1.).to_bits(), Reverse(rowid)));
             if heap.len() == limit && rank >= *heap.peek().unwrap() { continue; }
             if !checked {
-                let at=|i:usize| row.get_ref(i).map_err(|_| CACHE)?.as_str().map_err(|_| CACHE);
                 if !access.current(file,at(3)?,at(4)?) { break; }
                 checked = true;
             }
@@ -212,7 +214,6 @@ pub(super) fn retrieve(access: &Visibility, con: &Connection, opts: &SearchOpts,
     if !path.is_file() { return Err(CACHE); }
     // ATTACH inherits the state connection's read-only open flags and query_only pragma.
     con.execute("ATTACH DATABASE ? AS dense", [path.to_str().ok_or(CACHE)?]).map_err(|_| CACHE)?;
-    con.execute_batch("BEGIN").map_err(|_| CACHE)?;
     encoder::using(cfg, &HashMap::new(), |enc| {
         let dimension: usize = con.query_row("SELECT dim FROM dense.info WHERE id=1 AND model=?",
             [&enc.fingerprint], |r| r.get(0)).map_err(|_| INCOMPATIBLE)?;
