@@ -223,6 +223,8 @@ fn long_record_exposes_a_bounded_line_and_keeps_legacy_section_ids() {
     assert_eq!(row["preview"]["line"],9);
     assert_eq!(row["preview"]["text"],"The sample COLDHARBOR limit is 17 kg.");
     assert_eq!(row["preview"]["previous"],"Do not apply this example.");
+    assert_eq!(row["document_end"]["line"],11);
+    assert_eq!(row["document_end"]["text"],"loopbackanchor");
     assert_eq!(hit("bluebucket")["preview"]["kind"],"section end");
     assert_eq!(hit("loopbackanchor")["id"],"anchor#2");
     assert!(b.json(&["search","loopbackanchor","--json"]).get("next_view").is_none());
@@ -239,10 +241,51 @@ fn long_record_exposes_a_bounded_line_and_keeps_legacy_section_ids() {
     let ts=fs::metadata(&file).unwrap().modified().unwrap();
     fs::write(&file,&hidden).unwrap();
     fs::File::options().write(true).open(&file).unwrap().set_modified(ts).unwrap();
-    assert!(hit("coldharbor")["preview"].is_null(),"must not expand modified source bytes");
+    let changed=hit("coldharbor");
+    assert!(changed["preview"].is_null() && changed["document_end"].is_null(),"must not expand modified source bytes");
     hidden.push_str("\r\n");
     fs::write(file,hidden).unwrap();
     assert!(hit("coldharbor").is_null());
+}
+
+#[test]
+fn later_amendments_need_no_repeated_keyword_and_are_not_automatically_choices() {
+    let b=Base::new("endings");
+    let dir=b.0.join("self/records");
+    fs::write(dir.join("revoked.md"),"---\nkind: decision\nchosen: original\n---\n## Initial\ncedarproject active\n## Status\ncedarproject still active\n## Amendment\nAll approvals withdrawn.\n\n  \n").unwrap();
+    fs::write(dir.join("inline.md"),format!("---\nkind: note\n---\n## Initial\nlongentry OLD {}最后改为星期五。\n","说明🌿".repeat(700))).unwrap();
+    fs::write(dir.join("unrelated.md"),"---\nkind: note\n---\n## First\ndraftlimit is 17\nA neutral observation about the surroundings that fills the remainder of this truncated excerpt without any changes.\n## Calibration\nSample only, 91\n").unwrap();
+    fs::write(dir.join("empty.md"),"---\nkind: note\ntitle: emptybody\n---\n").unwrap();
+    b.ok(&["index"]);
+    let hits=|q:&str| b.json(&["search",q,"--json"])["rows"].as_array().unwrap().clone();
+    let rows=hits("cedarproject");
+    assert_eq!(rows.len(),2);
+    assert_eq!(rows.iter().filter(|r|r.get("document_end").is_some()).count(),1);
+    assert_eq!(rows[0]["document_end"]["text"],"All approvals withdrawn.");
+    assert_eq!(rows[0]["document_end"]["line"],10);
+    assert!(rows[0]["lend"].as_i64().unwrap()<10);
+    assert_eq!(rows[0]["chosen"],"original");
+    let output=b.ok(&["search","cedarproject"]);
+    assert_eq!(output.matches("file end #L10 · All approvals withdrawn.").count(),1);
+    let inline=hits("longentry");
+    let end=&inline[0]["document_end"];
+    assert_eq!(end["line"],5);
+    let text=end["text"].as_str().unwrap();
+    assert!(text.ends_with("最后改为星期五。") && text.chars().count()<=160);
+    let other=hits("draftlimit");
+    assert_eq!(other[0]["document_end"]["kind"],"file end");
+    assert_eq!(other[0]["preview"]["line"],5);
+    assert_eq!(other[0]["preview"]["text"],"draftlimit is 17");
+    assert!(b.ok(&["search","draftlimit"]).contains("match #L5 · draftlimit is 17 | file end #L8 · Sample only, 91"));
+    assert_eq!(other[0]["chosen"],"");
+    let choices=hits("original");
+    let choice=choices.iter().find(|r|r["id"].as_str().unwrap().ends_with("#choice")).unwrap();
+    assert!(choice["document_end"].is_null());
+    for q in ["emptybody","calibration"] {
+        let rows=hits(q);
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r|r["document_end"].is_null()));
+    }
 }
 
 #[test]

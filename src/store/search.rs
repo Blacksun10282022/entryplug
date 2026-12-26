@@ -15,7 +15,7 @@ pub const BAD_SCOPE: &str = "unknown scope, expected tools, corpus, books, logs,
 pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool, pub mode: String }
 impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
 #[derive(Debug, Clone, Serialize)]
-pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str>, #[serde(skip_serializing_if="Option::is_none")] pub preview: Option<evidence::Preview> }
+pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str>, #[serde(skip_serializing_if="Option::is_none")] pub preview: Option<evidence::Preview>, #[serde(skip_serializing_if="Option::is_none")] pub document_end: Option<evidence::Preview> }
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
@@ -121,7 +121,7 @@ const DECISION: &str = ", COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALES
 const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension, COALESCE(r.superseded_by,'') AS replaced_by, r.retired AS retired";
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
     Ok(SearchRow {
-        preview:None, id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
+        preview:None, document_end:None, id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
         pos: r.get(6)?, scope: r.get(7)?, tool: r.get(8)?, kind: r.get(9)?, date: r.get(10)?, series: r.get(11)?,
         excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?, chosen: r.get(16)?,
         extends: r.get("direct_extension")?, superseded_by: r.get("replaced_by")?, record_status: r.get::<_,Option<bool>>("retired")?.map(|retired| if retired {"superseded"} else {"visible"}),
@@ -254,10 +254,11 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         let anchor=opts.date_to.as_deref().and_then(crate::domain::shapes::parse_day).unwrap_or_else(||chrono::Local::now().date_naive());
         merged=evidence::additional(additional,anchor,k);
     }
+    let mut endings=HashSet::new();
     let mut merged: Vec<_>=merged.into_iter().map(|(qi,hit)| {
         let mut row=hit.clone();
         if opts.view!="spine" {
-            row.preview=state_con.as_ref().and_then(|db|evidence::preview(cfg,db,&row,&opts.queries[qi]));
+            row.preview=state_con.as_ref().and_then(|db|evidence::preview(cfg,db,&mut row,&opts.queries[qi],&mut endings));
         }
         row
     }).collect();
@@ -323,6 +324,7 @@ pub fn format_rows(res: &SearchResult) -> String {
             if let Some(context)=&p.previous { line.push_str(&format!(" | … #L{} · {}",p.line-1,context)); }
             line.push_str(&format!(" | {} #L{} · {}",p.kind,p.line,p.text));
         }
+        if let Some(p)=&r.document_end { line.push_str(&format!(" | file end #L{} · {}",p.line,p.text)); }
         if !r.chosen.is_empty() { line.push_str(&format!(" | chosen: {}", r.chosen.chars().take(96).collect::<String>())); }
         append_pointers(&mut line, r);
         lines.push(line);

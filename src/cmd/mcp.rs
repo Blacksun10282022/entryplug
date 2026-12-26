@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 fn tool_schema() -> Value {
     json!({
         "name": "search",
-        "description": "Search active sources. When offered and needed, repeat once with view=more and the same arguments. Keep both sets. Repeating unchanged calls adds no evidence. Check original lines and choices. Set history=true for historical evidence only.",
+        "description": "Search active sources. When offered and needed, repeat once with view=more and the same arguments. Keep both sets. Repeating unchanged calls adds no evidence. Check original lines and choices. A file end can amend a decision or be unrelated. Verify the subject. Set history=true for historical evidence only.",
         "inputSchema": {
             "type": "object",
             "properties": {

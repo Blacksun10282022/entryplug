@@ -77,11 +77,12 @@ fn focus<'a>(lines: impl Iterator<Item=&'a str>, first:usize, q:&str) -> Option<
     Some(Preview {line,kind,text:window(raw,pos),previous})
 }
 
-pub(super) fn preview(cfg:&Config, db:&Connection, row:&SearchRow, query:&str) -> Option<Preview> {
+pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&str, endings:&mut super::HashSet<String>) -> Option<Preview> {
+    let truncated=row.excerpt.ends_with('…');
     // Some databases contain excerpts only, redactions, partial proposals, or generated
     // headers. Never expand these, or a semantic subwindow that starts within a line.
     if row.scope!="tools" || !(matches!(row.kind.as_str(),"record"|"note"|"memory") || row.kind.starts_with("memory:"))
-        || !row.excerpt.ends_with('…') || row.id.ends_with("#choice") || row.id.contains('~')
+        || (!truncated && (row.record_status.is_none() || endings.contains(&row.file))) || row.id.ends_with("#choice") || row.id.contains('~')
         || row.lstart<1 || row.lend<row.lstart { return None; }
     let hash:String=db.query_row("SELECT sha1 FROM files WHERE file=? AND area IN ('record','memory') AND size<=2097152",
         [&row.file],|r|r.get(0)).ok()?;
@@ -91,10 +92,24 @@ pub(super) fn preview(cfg:&Config, db:&Connection, row:&SearchRow, query:&str) -
     let mut text=String::new();
     std::fs::File::open(cfg.root.join(&row.file)).ok()?.take(2_097_153).read_to_string(&mut text).ok()?;
     if text.len()>2_097_152 { return None; }
+    if row.lstart==1 && text.trim_start_matches('\u{feff}').starts_with("---") { return None; }
     if crate::util::sha1_hex(text.as_bytes())!=hash { return None; }
     let first=row.lstart as usize;
-    let lines=text.lines().take(row.lend as usize).skip(first-1);
-    let mut p=focus(lines,first,query)?;
+    let preview=truncated.then(||focus(text.lines().take(row.lend as usize).skip(first-1),first,query)).flatten();
+    // A later amendment may omit the query entirely. Keep it outside the matched
+    // range, once per record, and never infer that the final line is authoritative.
+    if row.record_status.is_some() && endings.insert(row.file.clone()) {
+        let body=text.trim_end();
+        let tail=body.rsplit('\n').next()?.trim();
+        let end=window(tail,tail.len());
+        let suffix=end.trim_start_matches('…');
+        if !suffix.is_empty() && !row.excerpt.ends_with(suffix) && !preview.as_ref().is_some_and(|p|p.text.ends_with(suffix)) {
+            row.document_end=Some(Preview{line:body.lines().count(),kind:"file end",text:end,previous:None});
+        }
+    }
+    let mut p=preview?;
     if p.previous.as_ref().is_some_and(|s|row.excerpt.contains(s)) { p.previous=None; }
-    (!row.excerpt.contains(&p.text) || p.previous.is_some()).then_some(p)
+    // When the file end concerns something else, the excerpt's broad range
+    // alone is insufficient to cite the actual match.
+    (p.kind=="match" || !row.excerpt.contains(&p.text) || p.previous.is_some()).then_some(p)
 }
