@@ -32,7 +32,7 @@ fn message_chunks(file:&str, doc:&str, title:&str, date:&str, series:&str, kind:
             t.replace('T'," ")
         }else{String::new()};
         if !stamp.is_empty() {
-            first.original=Some(util::sha256_hex(format!("{series}\\0{stamp}\\0{role}\\0{}",text.replace("\r\n","\n").trim()).as_bytes()));
+            first.original=Some(util::sha256_hex(format!("{series}\0{stamp}\0{role}\0{}",text.replace("\r\n","\n").trim()).as_bytes()));
         }
     }
     out
