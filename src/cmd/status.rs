@@ -109,15 +109,13 @@ pub fn build_report(cfg: &Config) -> StatusReport {
     let verdict = if bad.is_empty() { format!("SYNC RATE {:.1}% — ALL SYSTEMS NOMINAL. {}, LIFT OFF.", sync_rate, repo) }
         else { format!("SYNC RATE {:.1}% — PATTERN ORANGE: {} degraded", sync_rate, bad.iter().map(|l| l.label.as_str()).collect::<Vec<_>>().join(" · ")) };
     let plug_off = cfg.plug_off();
-    let due = (!plug_off).then(|| {
-        let con = store::open_ro(&cfg.index_path()).ok()?;
-        let mut st = con.prepare("SELECT due, doc FROM records WHERE kind='decision' AND due != '' AND due <= ?1 AND outcome = '' AND superseded_by = '' ORDER BY due ASC").ok()?;
-        let rows: Vec<(String, String)> = st.query_map([util::today_iso()], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.filter_map(Result::ok).collect();
-        let (day, stem) = rows.first()?; let more = rows.len() - 1;
-        Some(format!("[--] {}{} due, no outcome yet: {}{} (due {}){} — {} the owner's to give: check later records and logs, then ask him for what they do not show",
-            dots("Records due", 20), rows.len(), if more > 0 { "oldest " } else { "" }, stem, day,
-            if more > 0 { format!(", and {} more", more) } else { String::new() }, if more > 0 { "their outcomes are" } else { "its outcome is" }))
-    }).flatten();
+    let stats = (!plug_off).then(|| super::review::reminder_stats(cfg));
+    let due = stats.as_ref().and_then(|s| {
+        let first = s.first_due.as_deref()?;
+        let count = s.explicit_due_active + s.implicit_overdue_decisions;
+        Some(format!("[--] {}{count} due, no outcome yet: {first} — check later records and logs before asking the owner",
+            dots("Records due", 20)))
+    });
     let rev = (!plug_off).then(|| {
         let mut notes: Vec<String> = Vec::new();
         let hot: Vec<String> = telemetry::list_topic_pulse(cfg).into_iter().filter(|tp| tp.sessions_since >= cfg.topic_pulse_sessions || tp.fragments_since >= cfg.topic_pulse_fragments).map(|tp| format!("{} ({}s/{}f)", tp.topic, tp.sessions_since, tp.fragments_since)).collect();
@@ -126,7 +124,7 @@ pub fn build_report(cfg: &Config) -> StatusReport {
         match store::journal::last_review_ts(cfg).map(|ts|ts.and_then(|s|s.get(..10).and_then(shapes::parse_day))) {
             Err(_) => notes.push("last review time unavailable".into()),
             Ok(Some(d)) => { let days = (util::today() - d).num_days(); if days >= cfg.review_interval_days { notes.push(format!("{}d since last review", days)); } }
-            Ok(None) => if store::open_ro(&cfg.index_path()).ok().and_then(|c| c.query_row("SELECT COUNT(*) FROM records", [], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) > 0 { notes.push("never reviewed".into()); } }
+            Ok(None) => if stats.as_ref().is_some_and(|s| s.active_records > 0) { notes.push("never reviewed".into()); } }
         (!notes.is_empty()).then(|| format!("[--] {}{} — run `plug review`", dots("Review due", 20), notes.join(" · ")))
     }).flatten();
     let mut ls = vec![

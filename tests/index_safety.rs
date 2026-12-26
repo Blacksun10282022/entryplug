@@ -1,0 +1,365 @@
+//! Synthetic index and mirror regression fixtures. Everything lives under a fresh temporary root.
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+
+struct Lab(PathBuf);
+impl Lab {
+    fn new() -> Self {
+        let tmp = std::env::temp_dir().join(format!(
+            "ep3-data-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&tmp).unwrap();
+        let lab = Self(tmp.join("base"));
+        for d in [
+            ".kb",
+            "self/records",
+            "self/memory",
+            "tools/demo",
+            "proposals/pending",
+        ] {
+            fs::create_dir_all(lab.0.join(d)).unwrap();
+        }
+        lab.cfg("");
+        lab
+    }
+    fn write(&self, path: &str, body: &str) {
+        let p = self.0.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+    fn cfg(&self, extra: &str) {
+        self.write(
+            "plug.yaml",
+            &format!("shape_version: 2\ntools:\n  - name: demo\n{extra}\n"),
+        );
+    }
+    fn call(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_plug"))
+            .current_dir(&self.0)
+            .env_remove("PLUG_ROOT")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        let r = self.call(args);
+        assert!(
+            r.status.success() || (args[0] == "doctor" && r.status.code() == Some(1)),
+            "{args:?} {} {}",
+            String::from_utf8_lossy(&r.stderr),
+            String::from_utf8_lossy(&r.stdout)
+        );
+        serde_json::from_slice(&r.stdout).unwrap()
+    }
+    fn index(&self) -> String {
+        let r = self.call(&["index"]);
+        let msg = String::from_utf8(r.stderr).unwrap();
+        assert!(r.status.success(), "{msg}");
+        msg
+    }
+    fn scalar(&self, sql: &str) -> String {
+        Connection::open(self.0.join(".kb/state.sqlite"))
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+    fn post(&self, rel: &str) {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_plug"))
+            .current_dir(&self.0)
+            .env_remove("PLUG_ROOT")
+            .args(["gate", "posttool"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let data = json!({"session_id":"fixture","tool_name":"Write","tool_input":{"file_path":rel},"cwd":self.0});
+        writeln!(p.stdin.take().unwrap(), "{data}").unwrap();
+        assert!(p.wait().unwrap().success());
+    }
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+#[test]
+fn mirrors_adopt_equal_legacy_files_and_preserve_local_edits_and_neighbors() {
+    let l = Lab::new();
+    let skill = ".agents/skills/demo/SKILL.md";
+    l.write("tools/demo/SKILL.md", "one");
+    l.write(skill, "one");
+    l.write(
+        ".kb/mirrored.json",
+        r#"[".agents/skills/demo",".","..","self/records","../outside"]"#,
+    );
+    l.write("self/records/anchor.md", "safe");
+    l.write("../outside/SKILL.md", "safe");
+    l.write(".agents/skills/demo/notes.md", "safe");
+    l.index();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(l.0.join(".kb/mirrored.json")).unwrap()).unwrap();
+    assert_eq!(manifest[skill].as_str().unwrap().len(), 64);
+    l.write("tools/demo/SKILL.md", "two");
+    l.index();
+    assert_eq!(fs::read_to_string(l.0.join(skill)).unwrap(), "two");
+    l.write(skill, "my edits");
+    l.write("tools/demo/SKILL.md", "three");
+    assert!(l.index().contains("locally edited"));
+    l.cfg("exclude: ['tools/demo/SKILL.md']");
+    l.index();
+    assert_eq!(fs::read_to_string(l.0.join(skill)).unwrap(), "my edits");
+    for path in [
+        "self/records/anchor.md",
+        "../outside/SKILL.md",
+        ".agents/skills/demo/notes.md",
+    ] {
+        assert_eq!(fs::read_to_string(l.0.join(path)).unwrap(), "safe");
+    }
+    assert!(!l.0.join(".claude/skills/demo/SKILL.md").exists());
+    assert!(!l.0.join(".agents/skills/demo/agents/openai.yaml").exists());
+}
+
+#[test]
+fn unsafe_mirror_paths_and_protected_copies_are_never_written() {
+    let l = Lab::new();
+    l.write("tools/demo/SKILL.md", "source");
+    l.write("../outside/demo/SKILL.md", "safe");
+    let absolute =
+        l.0.parent()
+            .unwrap()
+            .join("outside")
+            .to_string_lossy()
+            .replace('\\', "/");
+    for d in [
+        ".",
+        "..",
+        "../outside",
+        "self/facts",
+        "tools/demo",
+        absolute.as_str(),
+    ] {
+        l.cfg(&format!("pilots:\n  codex:\n    skills: '{d}'"));
+        assert!(!l.call(&["index"]).status.success(), "{d}");
+    }
+    l.write(
+        "plug.yaml",
+        "shape_version: 2\ntools:\n  - name: ../outside\n    path: tools/demo\n",
+    );
+    assert!(!l.call(&["index"]).status.success());
+    assert_eq!(
+        fs::read_to_string(l.0.join("../outside/demo/SKILL.md")).unwrap(),
+        "safe"
+    );
+    assert!(!l.0.join("self/facts/demo/SKILL.md").exists());
+    l.cfg("protect: ['.agents/skills/demo/SKILL.md']");
+    assert!(!l.call(&["index"]).status.success());
+    assert!(!l.0.join(".agents/skills/demo/SKILL.md").exists());
+    l.cfg("");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(l.0.parent().unwrap().join("outside"), l.0.join(".agents")).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_dir(
+        l.0.parent().unwrap().join("outside"),
+        l.0.join(".agents"),
+    ) {
+        if e.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{e}");
+    }
+    assert!(!l.call(&["index"]).status.success());
+    assert!(!l.0.join("../outside/skills/demo/SKILL.md").exists());
+}
+
+#[test]
+fn refresh_revokes_unchanged_proposals_spills_aliases_and_memory() {
+    use sha2::{Digest, Sha256};
+    let l = Lab::new();
+    let config = "logs: logs\naliases: aliases.yaml\nmemory: self/memory/";
+    l.cfg(config);
+    l.write(
+        "tools/demo/dict/in.md",
+        "---\ntitle: hiddenlabel\naliases: [hiddenalias]\n---\n",
+    );
+    l.write("aliases.yaml", "manualalias: [otheralias]\n");
+    l.write(
+        "tools/demo/playbooks/example.md",
+        "---\ntitle: hiddenplay\n---\n",
+    );
+    l.write("self/memory/local.md", "memory");
+    l.write(
+        "proposals/pending/check.md",
+        "---\ntarget: self/facts/reserved.md\n---\n## Why\nprivatepending\n",
+    );
+    let hash = &hex::encode(Sha256::digest(b"privatespill"))[..12];
+    l.write(&format!("logs/粘贴/{hash}.txt"), "privatespill");
+    l.write(
+        "logs/2020-01-05.md",
+        &format!("## 10:00 · codex · 主人\n\npreview\n_(长文本全文见 \x60粘贴/{hash}.txt\x60)_\n"),
+    );
+    l.index();
+    let aliases = "SELECT value FROM meta WHERE key='aliases'";
+    let pages = "SELECT COALESCE(group_concat(body),'') FROM passage_text";
+    let playbooks = l.0.join("tools/demo/playbooks/INDEX.md");
+    assert!(l.scalar(aliases).contains("hiddenalias") && l.scalar(aliases).contains("manualalias"));
+    assert!(l.scalar(pages).contains("privatepending") && l.scalar(pages).contains("privatespill"));
+    assert!(fs::read_to_string(&playbooks).unwrap().contains("check.md"));
+    l.cfg(&format!("{config}\nexclude: ['self/facts/**','logs/粘贴/**','self/memory/local.md','tools/demo/dict/**','aliases.yaml','tools/demo/playbooks/example.md']"));
+    assert_eq!(
+        l.json(&["search", "privatepending", "--scope", "proposals", "--json"])["total"],
+        0
+    );
+    l.index();
+    assert_eq!(l.scalar(aliases), "{}");
+    assert!(!l.scalar(pages).contains("preview") && !l.scalar(pages).contains(hash));
+    assert!(
+        !l.scalar(pages).contains("privatepending") && !l.scalar(pages).contains("privatespill")
+    );
+    let idx = fs::read_to_string(&playbooks).unwrap();
+    assert!(!idx.contains("hiddenplay") && !idx.contains("check.md"));
+    let audit = l.json(&["memory", "--details", "--pointers"]);
+    assert_eq!(audit["shared"], 0);
+    assert!(!fs::read_to_string(l.0.join(".kb/memory-pointers.json"))
+        .unwrap()
+        .contains("local.md"));
+    l.cfg(config);
+    l.index();
+    assert!(l.scalar(pages).contains("privatepending") && l.scalar(pages).contains("privatespill"));
+}
+
+#[test]
+fn extensions_keep_independent_outcomes_and_only_unique_supersession_targets_are_hidden() {
+    let l = Lab::new();
+    let note = |id: &str, fields: &str| {
+        l.write(
+            &format!("self/records/{id}.md"),
+            &format!("---\nsituation: sample\n{fields}\n---\n{id}\n"),
+        )
+    };
+    note(
+        "2001-01-01-open",
+        "tool: demo\nverdict: verify\ndue: 2001-01-02",
+    );
+    note("2001-01-02-independent","kind: note\nextends: 2001-01-01-open\nchosen: own choice\noutcome: independent\ndue: 2999-01-01");
+    note(
+        "2001-01-03-untouched",
+        "kind: note\nsupersedes: wrong/2001-01-01-open.md",
+    );
+    note("2001-01-04-one", "kind: note");
+    note("2001-01-05-two", "kind: note");
+    note(
+        "2001-01-06-current",
+        "kind: note\nsupersedes:\n  - 2001-01-04-one\n  - records/2001-01-05-two.md",
+    );
+    l.index();
+    let hidden="SELECT group_concat(doc,',') FROM (SELECT doc FROM records WHERE superseded_by<>'' ORDER BY file)";
+    assert_eq!(l.scalar(hidden), "2001-01-04-one,2001-01-05-two");
+    let review = || l.json(&["review", "--since", "2001-01-01", "--json"]);
+    let r = review();
+    assert_eq!(r["evidence"]["superseded_records"], 2);
+    assert_eq!(r["evidence"]["active_amendments"], 0);
+    assert_eq!(r["evidence"]["unresolved_active_choices"], 1);
+    assert_eq!(r["overdue_decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        r["recent_records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["file"].as_str().unwrap().ends_with("open.md"))
+            .unwrap()["outcome"],
+        ""
+    );
+    assert!(l.json(&["status", "--json"])["due_line"]
+        .as_str()
+        .unwrap()
+        .contains("1 due"));
+    let due = || {
+        l.json(&["doctor", "--json"])["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "unchecked_outcomes")
+            .unwrap()["evidence"][0]["value"]
+            .clone()
+    };
+    assert_eq!(due(), 1);
+    note(
+        "2001-01-07-change",
+        "kind: note\namends: 2001-01-01-open\noutcome: settled",
+    );
+    l.index();
+    assert_eq!(review()["overdue_decisions"], json!([]));
+    assert!(l.json(&["status", "--json"])["due_line"].is_null());
+    assert_eq!(due(), 0);
+    Connection::open(l.0.join(".kb/state.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE records SET doc='2001-01-04-one' WHERE file LIKE '%untouched.md'",
+            [],
+        )
+        .unwrap();
+    l.index();
+    assert_eq!(l.scalar(hidden), "2001-01-05-two");
+}
+
+#[test]
+fn posttool_preserves_prior_rows_on_invalid_input_and_obeys_scope() {
+    let l = Lab::new();
+    let path = "self/records/2001-01-01-entry.md";
+    l.write(path, "---\nkind: note\nsituation: before\n---\n");
+    l.index();
+    let title = "SELECT situation FROM records";
+    l.write(path, "---\nkind: note\nsituation: after\n---\n");
+    l.post(".\\self\\records\\2001-01-01-entry.md");
+    assert_eq!(l.scalar(title), "after");
+    fs::remove_file(l.0.join(path)).unwrap();
+    fs::create_dir(l.0.join(path)).unwrap();
+    l.post(path);
+    assert_eq!(l.scalar(title), "after");
+    fs::remove_dir(l.0.join(path)).unwrap();
+    l.write(path, "---\nkind: note\nsituation: blocked\n---\n");
+    l.write("plug.yaml", "shape_version: 999\n");
+    l.post(path);
+    assert_eq!(l.scalar(title), "after");
+    l.cfg("");
+    let rejected = "proposals/rejected/example.md";
+    l.write(rejected, "---\ntarget: other.md\n---\n## Why\noutside\n");
+    l.post(rejected);
+    assert_eq!(
+        l.scalar("SELECT CAST(count(*) AS TEXT) FROM files WHERE area='proposal'"),
+        "0"
+    );
+    fs::remove_file(l.0.join(path)).unwrap();
+    l.post(path);
+    assert_eq!(l.scalar("SELECT CAST(count(*) AS TEXT) FROM records"), "0");
+}
+
+#[test]
+fn revoking_the_physical_archive_drops_its_virtual_rows_without_editing_messages() {
+    let l = Lab::new();
+    let db = Connection::open(l.0.join(".kb/archive-v3.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE messages(id TEXT,pilot TEXT,at TEXT,role TEXT,kind TEXT,body TEXT,status TEXT);
+        INSERT INTO messages VALUES('sample','codex','2020-01-02T10:00:00','user','prompt','uniquehiddenbody','complete');").unwrap();
+    let n = "SELECT CAST(count(*) AS TEXT) FROM files WHERE area='archive'";
+    l.index();
+    assert_eq!(l.scalar(n), "1");
+    l.cfg("exclude: ['.kb/archive-v3.sqlite']");
+    l.index();
+    assert_eq!(l.scalar(n), "0");
+    let intact: String = db
+        .query_row("SELECT body FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(intact, "uniquehiddenbody");
+    l.cfg("");
+    l.index();
+    assert_eq!(l.scalar(n), "1");
+}
