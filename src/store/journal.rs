@@ -341,6 +341,8 @@ impl Manifest {
         let before = self.sum();
         let mut lost = None;
         let mut old = std::mem::take(&mut self.files);
+        let mut possible_rotation=None;
+        let mut added=Vec::new();
         for item in fs::read_dir(dir)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
@@ -353,7 +355,8 @@ impl Manifest {
             let size = item.metadata()?.len();
             if let Some((old_bytes, old_last, old_sum)) = old.remove(&name) {
                 if old_bytes > size {
-                    record_loss(&mut lost, &old_last);
+                    if name==LIVE {possible_rotation=Some((old_bytes,old_sum,old_last.clone()));}
+                    else {record_loss(&mut lost, &old_last);}
                 }
                 if since.is_none() && size == old_bytes {
                     self.files.insert(name, (size, old_last, old_sum));
@@ -366,8 +369,12 @@ impl Manifest {
                 self.files.insert(name, (size, last, sum));
             } else {
                 let (last, sum) = self.read_segment(&item.path(), since, out)?;
+                if name!=LIVE {added.push((size,sum));}
                 self.files.insert(name, (size, last, sum));
             }
+        }
+        if let Some((size,sum,ts))=possible_rotation {
+            if !added.contains(&(size,sum)){record_loss(&mut lost,&ts);}
         }
         if self.sum() != before {
             for (old_bytes, old_last, _) in old.values() {
@@ -415,6 +422,7 @@ impl Manifest {
             let archive = next_archive_name(dir, day)?;
             fs::rename(&live, dir.join(&archive))?;
             self.files.insert(archive, (bytes, last, sum));
+            runtime::publish(&dir.join(STATE),self)?;
             bytes = 0;
             last = String::new();
             sum = 0;

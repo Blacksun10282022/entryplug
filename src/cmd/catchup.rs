@@ -20,7 +20,10 @@ fn read_row(row:&rusqlite::Row,full:bool)->rusqlite::Result<Value>{
 
 pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
     if cfg.plug_off() || cfg.is_excluded("archive-v3/messages.md"){return Err("archive not available under current policy".into());}
-    let db=store::open_ro(&cfg.kb_dir().join("archive-v3.sqlite")).map_err(|_|"archive unavailable; run plug trace sync")?;
+    let path=cfg.kb_dir().join("archive-v3.sqlite");
+    if path.is_symlink(){return Err("unsafe archive link".into());}
+    let db=store::open_ro(&path).map_err(|_|"archive unavailable; run plug trace sync")?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|e|e.to_string())?;
     let s=|k:&str|a[k].as_str().unwrap_or("");
     let (pilot,session,id,before)=(s("pilot"),s("session"),s("id"),s("before"));
     if !matches!(pilot,""|"codex"|"claude-code"|"antigravity"){return Err("unknown pilot".into());}
@@ -31,9 +34,9 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
     let mut out=vec![];
     let err=|e:rusqlite::Error|e.to_string();
     let stmt=format!("{columns} WHERE (?1='' OR pilot=?1) AND (?2='' OR session=?2) AND (?3='' OR at<?3)
-        AND ((?4='' AND role='user') OR (?4<>'' AND id=?4)) ORDER BY at DESC,ordinal DESC,id DESC LIMIT ?5");
+        AND ((?4='' AND role='user') OR (?4<>'' AND id=?4)) ORDER BY at DESC,ordinal DESC,id DESC");
     let mut q=db.prepare(&stmt).map_err(err)?;
-    let rows=q.query_map(params![pilot,session,before,id,k],|r|read_row(r,full)).map_err(err)?;
+    let rows=q.query_map(params![pilot,session,before,id],|r|read_row(r,full)).map_err(err)?;
     for row in rows{
         let turn=row.map_err(err)?;
         if !allowed(&turn){continue;}
@@ -55,6 +58,7 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
         }
         item["message"]=turn;
         out.push(item);
+        if out.len()>=k as usize {break;}
     }
     Ok(json!({"source":"archive-v3","order":"newest first","turns":out}))
 }

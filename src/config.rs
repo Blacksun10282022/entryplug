@@ -17,7 +17,7 @@ pub struct ToolDecl {
 #[derive(Debug, Clone, Deserialize, Default)] pub struct PilotSkills { #[serde(default)] pub skills: String, #[serde(default)] pub user_skills: String }
 #[derive(Debug, Clone, Deserialize)] pub struct OutboundRule { pub tool: String, #[serde(rename = "match", default)] pub match_re: String, #[serde(default)] pub except: String }
 #[derive(Debug, Clone, Deserialize)] pub struct PromptHint { pub id: String, pub pattern: String, pub hint: String, #[serde(default = "d_cool")] pub cooldown_hours: f64 }
-#[derive(Debug, Clone)] pub struct Policy { protected: Vec<Regex>, unprotected: Vec<Regex> }
+#[derive(Debug, Clone)] pub struct Policy { ancestors:Vec<String>, protected: Vec<Regex>, unprotected: Vec<Regex> }
 #[derive(Debug, Clone)] pub struct WalkFile { pub path: PathBuf, pub rel: String, pub area: String, pub sub: String, pub tool: String, pub mtime_ns: i64, pub size: i64 }
 
 fn d_cool() -> f64 { 3.0 }
@@ -171,7 +171,17 @@ impl Config {
             }
         }
         let compile = |patterns: &[String]| patterns.iter().filter_map(|p| compile_glob(p)).collect();
-        Policy { protected: compile(&rules), unprotected: compile(&self.unprotected) }
+        let mut ancestors=Vec::new();
+        for rule in &rules {
+            let mut base=String::new();
+            for part in rule.split('/') {
+                if part.contains(['*','?']) {break;}
+                if !base.is_empty() {base.push('/');}
+                base.push_str(part);
+                ancestors.push(base.clone());
+            }
+        }
+        Policy { ancestors, protected: compile(&rules), unprotected: compile(&self.unprotected) }
     }
     pub fn head_policy(&self) -> (Policy, bool) {
         let Some(mut hc) = util::git_ro(&self.root, &["show", "HEAD:plug.yaml"]).and_then(|r| serde_yaml::from_str::<Config>(&r).ok()) else { return (self.policy(), false) };
@@ -193,6 +203,9 @@ pub fn compile_glob(pattern: &str) -> Option<Regex> {
     re.push('$');
     Regex::new(&re).ok()
 }
+pub fn contains_protected(policy:&Policy,rel:&str)->bool{
+    policy.ancestors.iter().any(|a|a==rel || (cfg!(windows) && a.eq_ignore_ascii_case(rel)))
+}
 pub fn is_protected(policy: &Policy, rel: &str) -> bool {
     let path = rel.replace('\\', "/");
     let matches = |p: &Regex| p.is_match(path.trim_start_matches("./"));
@@ -204,7 +217,7 @@ pub fn canonical_rel_inside(root: &Path, candidate: &str) -> Option<String> {
     let mut s = util::posix_str(Path::new(raw));
     if let Some((sch, rest)) = s.split_once("://") {
         if !sch.eq_ignore_ascii_case("file") { if !sch.is_empty() && sch.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) { return None; } }
-        else { let r = if rest.len() > 9 && rest[..9].eq_ignore_ascii_case("localhost") && rest.as_bytes()[9] == b'/' { &rest[9..] } else { rest };
+        else { let r = if rest.len() > 9 && rest.get(..9).is_some_and(|h|h.eq_ignore_ascii_case("localhost")) && rest.as_bytes()[9] == b'/' { &rest[9..] } else { rest };
             s = if r.starts_with('/') || matches!(r.as_bytes(), [d, b':', b'/', ..] if d.is_ascii_alphabetic()) { r.into() } else { format!("//{}", r) }; }
     }
     let (rs, norm) = (util::posix_str(root), match s.as_bytes() {

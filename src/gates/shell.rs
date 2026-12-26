@@ -5,9 +5,12 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 pub(super) fn protected(cfg:&Config,policy:&Policy,rel:&str)->Option<&'static str>{
-    let hooks=cfg.hooks_rel.trim_matches('/');
-    if rel==hooks || rel.starts_with(&format!("{hooks}/")) {return Some("hooks");}
-    if !config::is_protected(policy,rel){return None;}
+    let rel=rel.trim_end_matches('/');
+    let folded=if cfg!(windows){rel.to_ascii_lowercase()}else{rel.into()};
+    let hooks=if cfg!(windows){cfg.hooks_rel.to_ascii_lowercase()}else{cfg.hooks_rel.clone()};
+    let hooks=hooks.trim_matches('/');
+    if !rel.is_empty() && (hooks.starts_with(&format!("{folded}/")) || folded==hooks || folded.starts_with(&format!("{hooks}/"))){return Some("hooks");}
+    if !config::is_protected(policy,rel) && !config::contains_protected(policy,rel){return None;}
     Some(if rel.eq_ignore_ascii_case("plug.yaml") {"config"}
         else if rel.starts_with(&format!("{}/facts/",cfg.self_rel)) {"facts"}
         else if rel.ends_with("RULES.md") {"rules"}
@@ -16,7 +19,15 @@ pub(super) fn protected(cfg:&Config,policy:&Policy,rel:&str)->Option<&'static st
         else {"custom"})
 }
 
-pub(super) fn detect(cfg:&Config,cmd:&str)->Option<String>{
+pub(super) fn target(cfg:&Config,policy:&Policy,cwd:Option<&str>,raw:&str)->Option<&'static str>{
+    let check=|s:&str|config::canonical_rel_inside(&cfg.root,s).and_then(|rel|protected(cfg,policy,&rel));
+    if let Some(class)=check(raw){return Some(class);}
+    let base=std::path::Path::new(cwd?);
+    if base==cfg.root || !base.is_absolute(){return None;}
+    check(&crate::util::posix_str(&base.join(raw)))
+}
+
+pub(super) fn detect(cfg:&Config,cwd:Option<&str>,cmd:&str)->Option<String>{
     static NO_OUTPUT:OnceLock<Regex>=OnceLock::new();
     static MUTATION:OnceLock<Regex>=OnceLock::new();
     static REDIRECT:OnceLock<Regex>=OnceLock::new();
@@ -54,9 +65,7 @@ pub(super) fn detect(cfg:&Config,cmd:&str)->Option<String>{
         for raw in words.chain(quoted).filter(|s|!s.is_empty()&&!s.starts_with('-')){
             let norm=raw.replace('\\',"/");
             if norm.contains(&format!("{}/",cfg.hooks_rel.trim_matches('/'))){return Some(format!("hooks/{verb}"));}
-            if let Some(rel)=config::canonical_rel_inside(&cfg.root,&norm).filter(|s|!s.is_empty()){
-                if let Some(class)=protected(cfg,&policy,&rel){return Some(format!("{class}/{verb}"));}
-            }
+            if let Some(class)=target(cfg,&policy,cwd,&norm){return Some(format!("{class}/{verb}"));}
         }
     }
     None

@@ -13,11 +13,11 @@ fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
     if std::env::var("KB_APPROVE").ok().as_deref() == Some("1") { return None; }
     if EDIT_TOOLS.contains(&call.tool_name.as_str()) || call.command.as_deref().map_or(false, pilots::is_shell_patch) {
         let (policy, _) = cfg.head_policy();
-        for rel in call.file_paths.iter().filter_map(|r| config::canonical_rel_inside(&cfg.root, r)) {
-            if let Some(class)=shell::protected(cfg,&policy,&rel){return Some(format!("{class}/patch"));}
+        for rel in &call.file_paths {
+            if let Some(class)=shell::target(cfg,&policy,call.cwd.as_deref(),rel){return Some(format!("{class}/patch"));}
         }
     }
-    call.command.as_ref().filter(|_|call.tool_name!="apply_patch").and_then(|cmd|shell::detect(cfg,cmd))
+    call.command.as_ref().filter(|_|call.tool_name!="apply_patch").and_then(|cmd|shell::detect(cfg,call.cwd.as_deref(),cmd))
 }
 
 pub fn run_pretool() -> i32 {
@@ -114,13 +114,13 @@ pub fn run_prompt() -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
     if cfg.plug_off() { return agy_empty(call.pilot); }
     let prompt = call.prompt.as_deref().unwrap_or("");
-    let mut notes: Vec<String> = cfg.prompt_hints.iter().filter(|h| Regex::new(&h.pattern).map(|r| r.is_match(prompt)).unwrap_or(false) && cooldown_ready(&cfg.hooks_dir().join(format!("hint_{}", h.id)), h.cooldown_hours))
-        .map(|h| { util::stamp_hook(&cfg.hooks_dir(), &format!("hint_{}", h.id)); h.hint.clone() }).collect();
+    let mut notes: Vec<String> = cfg.prompt_hints.iter().filter(|h| Regex::new(&h.pattern).map(|r| r.is_match(prompt)).unwrap_or(false) && cooldown_ready(&cfg.hooks_dir().join(format!("hint_{}", &util::sha256_hex(h.id.as_bytes())[..16])), h.cooldown_hours))
+        .map(|h| { util::stamp_hook(&cfg.hooks_dir(), &format!("hint_{}", &util::sha256_hex(h.id.as_bytes())[..16])); h.hint.clone() }).collect();
     if let Some(msg) = pin::prompt(&cfg, &call, prompt) { notes.push(msg); }
     if !prompt.is_empty() {
         let low = prompt.to_lowercase();
         for tp in telemetry::list_topic_pulse(&cfg).into_iter().filter(|tp| tp.topic.len() >= 2 && low.contains(&tp.topic.to_lowercase())) {
-            let st_name = format!("pulse_{}", tp.topic.to_lowercase());
+            let st_name = format!("pulse_{}", &util::sha256_hex(tp.topic.to_lowercase().as_bytes())[..16]);
             let mut cs = tp.sessions_since;
             if cooldown_ready(&cfg.hooks_dir().join(&st_name), 1.0) { util::stamp_hook(&cfg.hooks_dir(), &st_name); telemetry::bump_topic_pulse(&cfg, &tp.topic, 1, 0); cs += 1; }
             if cs >= cfg.topic_pulse_sessions || tp.fragments_since >= cfg.topic_pulse_fragments {
