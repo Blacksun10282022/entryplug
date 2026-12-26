@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
@@ -91,18 +92,20 @@ pub(super) struct Reply {
 }
 
 struct Process {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     requests: SyncSender<(Vec<u8>, SyncSender<Vec<u8>>)>,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        Self::stop(&self.child);
     }
 }
 
 impl Process {
+    fn stop(child: &Mutex<Child>) {
+        if let Ok(mut child) = child.lock() { let _ = child.kill(); let _ = child.wait(); }
+    }
     fn spawn(s: &Settings) -> Result<Self> {
         let [python, script, tokenizer, model] = &s.paths;
         let mut child = Command::new(python).args(["-I", "-B", "-X", "utf8"]).arg(script)
@@ -114,29 +117,41 @@ impl Process {
             .spawn().map_err(|_| OFFLINE)?;
         let mut input = child.stdin.take().ok_or(OFFLINE)?;
         let mut output = BufReader::new(child.stdout.take().ok_or(OFFLINE)?);
-        let (requests, rx) = mpsc::sync_channel::<(Vec<u8>, SyncSender<Vec<u8>>)>(1);
-        let process = Self { child, requests };
+        // Rendezvous: a request racing the idle deadline is either consumed
+        // by this worker or returned unsent for the new one. Never replay it.
+        let (requests, rx) = mpsc::sync_channel::<(Vec<u8>, SyncSender<Vec<u8>>)>(0);
+        let child = Arc::new(Mutex::new(child));
+        let mut process = Self { child: child.clone(), requests };
+        let idle = Duration::from_secs(60);
+        #[cfg(debug_assertions)]
+        let idle = std::env::var("PLUG_TEST_IDLE_MS").ok().and_then(|s|s.parse().ok()).map_or(idle,Duration::from_millis);
         // A stalled write as well as a stalled read is subject to the caller's timeout.
         std::thread::Builder::new().spawn(move || {
-            for (data, sender) in rx {
+            // The clock starts only after the previous response has been sent.
+            while let Ok((data, sender)) = rx.recv_timeout(idle) {
                 let mut buf = Vec::new();
                 if input.write_all(&data).and_then(|_| input.flush()).is_err()
                     || output.by_ref().take(MAX_REPLY).read_until(b'\n', &mut buf).is_err()
                     || !buf.ends_with(b"\n") || sender.send(buf).is_err() { break; }
             }
+            Self::stop(&child);
         }).map_err(|_| OFFLINE)?;
         // A bounded empty request completes only after the runtime has loaded the model.
         // No user text is sent until the worker and selected provider are ready.
-        let ready = process.request(&[], "passage")?;
+        let ready = process.request(s, &[], "passage")?;
         if s.device != "auto" && ready.device != s.device { return Err(BAD_RESPONSE); }
         Ok(process)
     }
 
-    fn request(&self, texts: &[String], kind: &str) -> Result<Reply> {
+    fn request(&mut self, s: &Settings, texts: &[String], kind: &str) -> Result<Reply> {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut bytes = serde_json::to_vec(&json!({"texts":texts, "kind":kind})).map_err(|_| BAD_RESPONSE)?;
         bytes.push(b'\n');
-        self.requests.send((bytes, tx)).map_err(|_| OFFLINE)?;
+        if let Err(unsent) = self.requests.send((bytes, tx)) {
+            if texts.is_empty() { return Err(OFFLINE); }
+            *self = Self::spawn(s)?;
+            self.requests.send(unsent.0).map_err(|_| OFFLINE)?;
+        }
         let seconds = if texts.is_empty() { 180 } else if kind == "query" { 30 } else { 120 };
         let line = rx.recv_timeout(Duration::from_secs(seconds)).map_err(|_| OFFLINE)?;
         let mut result: Reply = serde_json::from_slice(&line).map_err(|_| BAD_RESPONSE)?;
@@ -163,7 +178,7 @@ impl Encoder {
     pub fn encode(&mut self, texts: &[String], kind: &str) -> Result<Reply> {
         if texts.is_empty() { return Err(BAD_RESPONSE); }
         if self.process.is_none() { self.process = Some(Process::spawn(&self.settings)?); }
-        let result = self.process.as_ref().unwrap().request(texts, kind).and_then(|reply| {
+        let result = self.process.as_mut().unwrap().request(&self.settings, texts, kind).and_then(|reply| {
             if self.settings.device == "auto" || reply.device == self.settings.device { Ok(reply) } else { Err(BAD_RESPONSE) }
         });
         if result.is_err() { self.process = None; }

@@ -346,3 +346,38 @@ fn physical_archive_exclusion_revokes_a_custom_cache_root_before_reindexing() {
     assert_eq!(query()["total"],0, "the excluded projection must be gone");
     assert!(Fixture::ok(catchup()).contains("physicalarchiveentry"),"native history is preserved");
 }
+
+#[test]
+#[cfg(debug_assertions)]
+fn idle_worker_restarts_after_slow_response_even_with_lexical_activity() {
+    use std::time::Duration;
+    let f = Fixture::new();
+    if f.python.is_none() { return; }
+    let peer = PEER.replace("q = json.loads(line)", "q = json.loads(line)\n    if 'slow' in q['texts']: __import__('time').sleep(1.2)");
+    fs::write(f.dir.join("encoder.py"),peer).unwrap();
+    f.run(&["vectors","build"]);
+    let mut server = f.command().env("PLUG_TEST_IDLE_MS", "800").arg("mcp")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut ask = |mode:&str, query:&str| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"mode":mode,"query":query,"format":"json"}}});
+        writeln!(server.stdin.as_mut().unwrap(),"{req}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let res:Value = serde_json::from_str(&line).unwrap();
+        let result:Value = serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["mode"],mode,"{result}");
+    };
+    let starts = || fs::read_to_string(f.dir.join("starts")).unwrap().lines().count();
+    ask("vector","slow");
+    ask("vector","wave");
+    assert_eq!(starts(),2); // build and one MCP worker
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(300));
+        ask("lexical","wave");
+    }
+    ask("vector","wave");
+    assert_eq!(starts(),3);
+    drop(server.stdin.take());
+    assert!(server.wait().unwrap().success());
+}
