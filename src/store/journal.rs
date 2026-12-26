@@ -620,11 +620,7 @@ mod tests {
         }
 
         fn cfg(&self) -> Config {
-            Config {
-                root: self.0.clone(),
-                index_rel: ".kb/state.sqlite".into(),
-                ..Config::default()
-            }
+            {let mut cfg=Config::default();cfg.root=self.0.clone();cfg.index_rel=".kb/state.sqlite".into();cfg}
         }
 
         fn kb(&self) -> PathBuf {
@@ -991,11 +987,7 @@ mod tests {
                 let ts = today.as_str();
                 let worker_root = root.clone();
                 s.spawn(move || {
-                    let worker_cfg = Config {
-                        root: worker_root,
-                        index_rel: ".kb/state.sqlite".into(),
-                        ..Config::default()
-                    };
+                    let worker_cfg = {let mut cfg=Config::default();cfg.root=worker_root;cfg.index_rel=".kb/state.sqlite".into();cfg};
                     for n in 0..8 {
                         let ev = make_event(ts, "gate_allow", &format!("w{worker}-{n}"));
                         append(&worker_cfg, &ev).unwrap();
@@ -1006,11 +998,7 @@ mod tests {
                 let start = since.as_str();
                 let reader_root = root.clone();
                 s.spawn(move || {
-                    let reader_cfg = Config {
-                        root: reader_root,
-                        index_rel: ".kb/state.sqlite".into(),
-                        ..Config::default()
-                    };
+                    let reader_cfg = {let mut cfg=Config::default();cfg.root=reader_root;cfg.index_rel=".kb/state.sqlite".into();cfg};
                     for _ in 0..4 {
                         let snap = snapshot(&reader_cfg, start).unwrap();
                         assert_eq!(snap.coverage.malformed, 0);
