@@ -1,5 +1,5 @@
 //! Derived sidecar only. The live projection supplies all result text and permissions.
-use super::{encoder::{self, Encoder, Result, MAX_DIM}, filters, read_row, Config, SearchOpts, SearchRow, Visibility, COLUMNS, DECISION};
+use super::{encoder::{self, Encoder, Result, MAX_DIM}, filters, read_row, Config, SearchOpts, SearchRow, Visibility, COLUMNS, DECISION, EXTENSION};
 use crate::store;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::cmp::Reverse;
@@ -199,7 +199,7 @@ fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, 
         }
     }
     if heaps[0].is_empty() { return Err("no current vectors for these filters, run plug vectors build"); }
-    let mut read = con.prepare(&format!("{COLUMNS}{DECISION} FROM chunks c LEFT JOIN records r ON r.file=c.file WHERE c.rowid=?")).map_err(|_| INDEX)?;
+    let mut read = con.prepare(&format!("{COLUMNS}{DECISION}, {EXTENSION} FROM chunks c LEFT JOIN records r ON r.file=c.file WHERE c.rowid=?")).map_err(|_| INDEX)?;
     heaps.into_iter().map(|heap| {
         heap.into_sorted_vec().into_iter().map(|Reverse((_, Reverse(id)))|
             read.query_row([id], read_row).map_err(|_| INDEX)).collect()
