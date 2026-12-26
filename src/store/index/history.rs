@@ -44,17 +44,34 @@ fn spill_hash(text:&str)->Option<&str>{
     Some(re.captures(text)?.get(1)?.as_str())
 }
 
-fn unwrap_spill(hash:&str, log:&Path)->Option<(String,String)>{
-    let locator=format!("logs/粘贴/{hash}.txt");
-    let dir=log.parent()?.join("粘贴");
-    let file=dir.join(format!("{hash}.txt"));
-    if dir.is_symlink() || file.is_symlink(){return None;}
-    let body=fs::read_to_string(file).ok()?;
-    let lf=body.replace("\r\n","\n");
-    (util::sha256_hex(body.as_bytes()).starts_with(hash) || util::sha256_hex(lf.as_bytes()).starts_with(hash)).then_some((body,locator))
+// A copied preview is part of the attachment, even if the original disappeared.
+pub(crate) fn spill(cfg:&Config,pos:&str)->Option<String>{
+    use std::io::Read;
+    const MAX:u64=64*1024*1024;
+    let hash=pos.strip_prefix("logs/粘贴/")?.strip_suffix(".txt")?;
+    if hash.len()!=12 || !hash.bytes().all(|b|b.is_ascii_hexdigit()) || cfg.plug_off() || cfg.is_excluded(pos) {return None;}
+    let root=cfg.logs_dir()?;
+    let rel=format!("粘贴/{hash}.txt");
+    let path=root.join(&rel);
+    if cfg.is_excluded(&cfg.rel(&path)) || !plain_path(&root,&rel) || !path.is_file(){return None;}
+    let mut body=String::new();
+    fs::File::open(path).ok()?.take(MAX+1).read_to_string(&mut body).ok()?;
+    (body.len() as u64<=MAX && (util::sha256_hex(body.as_bytes()).starts_with(hash) ||
+        body.contains("\r\n") && util::sha256_hex(body.replace("\r\n","\n").as_bytes()).starts_with(hash))).then_some(body)
 }
 
-pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow>{
+pub(crate) fn stale_spills(cfg:&Config,db:&Connection)->rusqlite::Result<HashSet<String>> {
+    let mut st=db.prepare("SELECT DISTINCT file,pos FROM chunks WHERE file GLOB 'logs/*' AND pos GLOB 'logs/粘贴/*'")?;
+    let mut stale=HashSet::new();
+    let mut rows=st.query([])?;
+    while let Some(r)=rows.next()? {
+        if spill(cfg,&r.get::<_,String>(1)?).is_none() {stale.insert(r.get(0)?);}
+    }
+    Ok(stale)
+}
+
+pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->(Vec<ChunkRow>,bool){
+    let mut retry=false;
     static HEADER:OnceLock<Regex>=OnceLock::new();
     let re=HEADER.get_or_init(|| Regex::new(r"(?m)^## (\d\d:\d\d) · (claude-code|codex|antigravity) · ([^\r\n]+)").unwrap());
     let heads:Vec<_>=re.captures_iter(text).collect();
@@ -69,12 +86,9 @@ pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow
         let raw=text[start..end].trim();
         if raw.is_empty(){continue;}
         let spill=if let Some(hash)=spill_hash(raw) {
-            let rel=format!("粘贴/{hash}.txt");
-            // An excluded attachment must not reappear via its copied preview or locator.
-            if cfg.is_excluded(&format!("logs/{rel}")) || wf.path.parent().is_some_and(|p|cfg.is_excluded(&cfg.rel(&p.join(&rel)))) {
-                continue;
-            }
-            unwrap_spill(hash,&wf.path)
+            let pos=format!("logs/粘贴/{hash}.txt");
+            let Some(body)=spill(cfg,&pos) else {retry=true;continue;};
+            Some((body,pos))
         }else{None};
         let raw=spill.as_ref().map_or(raw,|(text,_)|text.as_str());
         let raw=raw.strip_prefix("<USER_REQUEST>").and_then(|x|x.split_once("</USER_REQUEST>")).map(|(v,_)|v.trim()).unwrap_or(raw);
@@ -92,10 +106,10 @@ pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow
         }
         result.extend(chunks);
     }
-    if heads.is_empty(){
+    if heads.is_empty() && spill_hash(text).is_none(){
         result.extend(message_chunks(&wf.rel,date,date,date,"legacy","log",&mask_sensitive(text).0,1));
     }
-    result
+    (result,retry)
 }
 
 pub(super) fn project(cfg:&Config, db:&Connection)->Result<(usize,usize),String>{

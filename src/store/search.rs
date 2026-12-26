@@ -33,13 +33,14 @@ pub(crate) fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(
 
 fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
     let mut live: HashMap<_,_> = files.into_iter().map(|f| (f.rel.clone(), f)).collect();
-    let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
+    let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1,sub FROM files WHERE area!='archive'")?;
     let mut rows = stmt.query([])?;
     let mut hidden = HashSet::new();
     while let Some(row) = rows.next()? {
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
         if let Some(source) = live.remove(&file) {
+            if source.area=="log" && row.get::<_,String>(4)?.trim_end_matches('?')!=source.sub {hidden.insert(file);continue;}
             if (source.mtime_ns,source.size)==info { continue; }
             let digest: String = row.get(3)?;
             if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) { continue; }
@@ -74,7 +75,7 @@ impl<'a> Visibility<'a> {
     fn current(&self, file: &str, digest: &str, pos: &str) -> bool {
         if file.starts_with("logs/") && pos.starts_with("logs/粘贴/") {
             if let Some(&ok) = self.spills.borrow().get(pos) { return ok; }
-            let ok = self.spill_current(pos);
+            let ok = store::index::spill(self.cfg,pos).is_some();
             if !ok { self.archive_stale.set(true); }
             self.spills.borrow_mut().insert(pos.into(),ok);
             return ok;
@@ -88,22 +89,7 @@ impl<'a> Visibility<'a> {
         if !ok { self.archive_stale.set(true); }
         ok
     }
-    fn spill_current(&self, pos: &str) -> bool {
-        use std::io::Read;
-        if self.cfg.plug_off() || self.cfg.is_excluded(pos) { return false; }
-        let Some(hash) = pos.strip_prefix("logs/粘贴/").and_then(|s|s.strip_suffix(".txt")) else { return false; };
-        if hash.len()!=12 || !hash.bytes().all(|b|b.is_ascii_hexdigit()) { return false; }
-        let Some(root) = self.cfg.logs_dir() else { return false; };
-        let dir = root.join("粘贴");
-        let path = dir.join(format!("{hash}.txt"));
-        if self.cfg.is_excluded(&self.cfg.rel(&path)) || dir.is_symlink() || path.is_symlink() || !path.is_file() { return false; }
-        let Ok(file) = std::fs::File::open(path) else { return false; };
-        let mut body=String::new();
-        const LIMIT: u64 = 64*1024*1024;
-        if file.take(LIMIT+1).read_to_string(&mut body).is_err() || body.len() as u64 > LIMIT { return false; }
-        crate::util::sha256_hex(body.as_bytes()).starts_with(hash) ||
-            (body.contains("\r\n") && crate::util::sha256_hex(body.replace("\r\n","\n").as_bytes()).starts_with(hash))
-    }
+
 }
 
 fn filters(sql: &mut String, vals: &mut Vec<SqlVal>, opts: &SearchOpts, is_books: bool) {
@@ -171,7 +157,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     let (k, per_doc) = (opts.k.clamp(1, 60), opts.per_doc.clamp(1, 5));
     let lim = (k * 25).max(200);
     let state_con = (opts.scope != "books").then(|| store::open_ro(&cfg.index_path())).transpose()?;
-    let books_con = if opts.scope=="books" || (opts.scope=="all" && cfg.books_index_path().is_file()) {
+    let books_con = if !cfg.books.is_empty() && (opts.scope=="books" || (opts.scope=="all" && cfg.books_index_path().is_file())) {
         Some(store::open_ro(&cfg.books_index_path())?)
     } else {None};
     // --no-stale suppresses diagnostics only. Take one stable projection snapshot per DB.

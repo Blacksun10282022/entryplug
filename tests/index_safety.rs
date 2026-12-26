@@ -601,3 +601,84 @@ fn precommit_custom_wrappers_and_earlier_backups_survive_reinstallation() {
     assert!(fs::read_dir(l.0.join(".git/hooks")).unwrap().flatten()
         .any(|f|fs::read_to_string(f.path()).unwrap()=="another checker"));
 }
+
+#[test]
+fn unverified_previews_and_detached_books_cannot_survive_in_a_running_mcp() {
+    use std::io::{BufRead,BufReader};
+    use sha2::{Digest,Sha256};
+    let l=Lab::new();
+    let body="attachmentcanary";
+    let hash=hex::encode(Sha256::digest(body));
+    let spill=format!("粘贴/{}.txt",&hash[..12]);
+    let daily=format!("## 10:00 · codex · 主人\n\npreviewcanary\n_(长文本全文见 \x60{spill}\x60)_\n## 10:01 · codex · 主人\n\nsiblingcanary\n");
+    for dir in ["journals","alternate"] {l.write(&format!("{dir}/2026-03-01.md"),&daily);}
+    l.write("books/example.md","bookcanary\n");
+    let mounted="logs: journals\nbooks: books";
+    l.cfg(mounted);
+    l.index();
+    let mut process=Command::new(env!("CARGO_BIN_EXE_plug")).current_dir(&l.0).env_remove("PLUG_ROOT")
+        .arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out=BufReader::new(process.stdout.take().unwrap());
+    let mut request=|word:&str,scope:&str,count:u64| {
+        let req=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search",
+            "arguments":{"query":word,"scope":scope,"history":true,"format":"json"}}});
+        writeln!(process.stdin.as_mut().unwrap(),"{req}").unwrap();
+        let mut line=String::new();
+        out.read_line(&mut line).unwrap();
+        let response:Value=serde_json::from_str(&line).unwrap();
+        let data:Value=serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["total"],count,"{word} {line}");
+        let cli=l.json(&["search",word,"--scope",scope,"--history","--json","--no-stale"]);
+        assert_eq!(cli["total"],count,"{word} {cli}");
+        data
+    };
+    let parity=||l.json(&["doctor","--json"])["checks"].as_array().unwrap().iter()
+        .find(|c|c["id"]=="index_parity").unwrap()["status"].clone();
+    request("previewcanary","logs",0);
+    request("siblingcanary","logs",1);
+    request("bookcanary","all",1);
+    l.cfg("logs: journals\nexclude: ['logs/粘贴/**']");
+    request("previewcanary","logs",0);
+    request("bookcanary","books",0);
+    let detached=request("bookcanary","all",0);
+    assert!(detached["stale"].is_null(),"{detached}");
+    assert!(l.0.join("books/example.md").is_file());
+    assert!(l.0.join(".kb/books.sqlite").is_file());
+    l.cfg(mounted);
+    l.write(&format!("journals/{spill}"),body);
+    l.index();
+    request(body,"logs",1);
+    l.cfg(&format!("{mounted}\nexclude: ['journals/粘贴/**']"));
+    request(body,"logs",0);
+    l.cfg("logs: alternate\nbooks: books");
+    request(body,"logs",0);
+    l.index();
+    assert_eq!(parity(),"verified");
+    l.cfg(mounted);
+    l.index();
+    request(body,"logs",1);
+    for delete in [false,true] {
+        let path=l.0.join("journals").join(&spill);
+        if delete {fs::remove_file(&path).unwrap();} else {fs::write(&path,"changed").unwrap();}
+        let revoked=request(body,"logs",0);
+        assert!(revoked["stale"].is_string());
+        assert_eq!(parity(),"failed");
+        l.index();
+        assert_eq!(parity(),"verified");
+        assert!(request(body,"logs",0)["stale"].is_null());
+        for sql in [
+            "SELECT CAST(count(*) AS TEXT) FROM chunks WHERE excerpt LIKE '%canary%' AND excerpt NOT LIKE '%sibling%'",
+            "SELECT CAST(count(*) AS TEXT) FROM passage_text WHERE body LIKE '%attachmentcanary%' OR body LIKE '%previewcanary%'",
+            "SELECT CAST(count(*) AS TEXT) FROM fts WHERE fts MATCH 'attachmentcanary OR previewcanary'",
+        ] {assert_eq!(l.scalar(sql),"0","{sql}");}
+        fs::write(&path,body).unwrap();
+        l.index();
+        request(body,"logs",1);
+    }
+    l.cfg(&format!("{mounted}\nexclude: ['books/**']"));
+    assert!(l.call(&["index","--full"]).status.success());
+    request("bookcanary","all",0);
+    assert!(l.0.join("books/example.md").is_file());
+    drop(process.stdin.take());
+    assert!(process.wait().unwrap().success());
+}
