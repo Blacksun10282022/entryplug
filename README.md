@@ -58,6 +58,8 @@ plug review --since 7d --topic deployment --json
 
 Search defaults to lexical matching over active `tools` records, manuals and shared material. Further scopes include `memory`, `corpus`, `books`, `logs` and `all`. Inspect source paths and line ranges. Rebuild with `plug index` when the result warns that the index is stale. Use `plug index --books` for a full refresh of configured books.
 
+If the first search lacks evidence, keep those results and repeat it with `--view more` to find additional documents. [Read a line preview and verify the source](docs/V3.md#follow-up-when-the-first-search-is-inconclusive).
+
 - `supersedes` replaces the named earlier record. Use `--history` to include it.
 - `extends` links a separate judgment. Its choice, outcome and due date belong to that judgment.
 - `amends` explicitly revises an earlier record for review and reminders. Earlier review code also treated `extends` as a revision. Check your reminders after upgrading. No records are rewritten.

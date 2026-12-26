@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 fn tool_schema() -> Value {
     json!({
         "name": "search",
-        "description": "Read-only retrieval over tools, corpus, books, logs, tools,logs, memory, proposals, or all. Supports multi-angle queries (merged round-robin), Active Heads default (history=true for superseded), date/series filters, and view=compact|spine.",
+        "description": "Search active sources. When offered and needed, repeat once with view=more and the same arguments. Keep both sets. Repeating unchanged calls adds no evidence. Check original lines and choices. Set history=true for historical evidence only.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -18,7 +18,7 @@ fn tool_schema() -> Value {
                 "tool": {"type": "string"}, "kind": {"type": "string"}, "date_from": {"type": "string"},
                 "date_to": {"type": "string"}, "series": {"type": "string"},
                 "history": {"type": "boolean", "default": false},
-                "view": {"type": "string", "enum": ["compact", "spine"], "default": "compact"},
+                "view": {"type": "string", "enum": ["compact", "spine", "more"], "default": "compact", "description": "compact first. more returns additional documents once, favoring dates near date_to or today. spine shows a timeline."},
                 "k": {"type": "integer", "default": 8, "minimum": 1, "maximum": 60},
                 "per_doc": {"type": "integer", "default": 2, "minimum": 1, "maximum": 5}
             },

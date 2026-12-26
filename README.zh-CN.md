@@ -58,6 +58,8 @@ plug review --since 7d --topic deployment --json
 
 默认使用词法检索，在 `tools` 范围内找当前有效的记录、说明书和共享资料。其他范围包括 `memory`、`corpus`、`books`、`logs` 和 `all`。根据文件和行号回查原文。索引过期时运行 `plug index`，需要重建单独配置的书库时加 `--books`。
 
+第一次没找到依据时，保留已有结果，用相同的查询和条数再加 `--view more` 补查其他文件。长记录有时会附上原文行号。标着 `section end` 的是段尾，作决定前还要核对上下文、正式选择和后来的改口。[检索与升级说明](docs/V3.md#follow-up-when-the-first-search-is-inconclusive)
+
 - `supersedes` 取代指定旧记录。加 `--history` 可以查回旧判断。
 - `extends` 把另一条独立判断关联到旧记录。它有自己的选择、结果和期限。
 - `amends` 明确修订原判断，复盘和到期提醒会采用修订信息。早期复盘还会把 `extends` 当成修订，升级后请复核提醒。程序不会改写原始记录。

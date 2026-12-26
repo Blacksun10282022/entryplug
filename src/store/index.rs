@@ -146,17 +146,20 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
         if wf.area == "proposal" && !matches!(shapes::canon_heading(h.split(['（', '(']).next().unwrap_or(&h).trim()), "为什么" | "最强反证") { continue; }
         let bs = ls.join("\n"); let tr = bs.trim();
         if tr.is_empty() && h.is_empty() { continue; }
-        let (mut lstart, mut tail, mut first) = (fm_lines+sb+1, bs.as_str(), true);
+        // Numeric anchors count sections, as in 0.2. Extra semantic windows live under the section.
+        seq+=1;
+        let (mut lstart, mut tail, mut window) = (fm_lines+sb+1, bs.as_str(), 0usize);
         loop {
             let cut=tail.char_indices().nth(640).map_or(tail.len(), |(i,_)|i);
             let piece=&tail[..cut];
             let passage=if h.is_empty(){piece.to_string()}else{format!("{h}\n{piece}")};
-            seq+=1;
-            let (lexical, lend, toks) = if std::mem::take(&mut first) { (true, lstart+ls.len().saturating_sub(1), tokenize::tokenize_text(&format!("{}\n{}", h, tr))) } else { (false, lstart+piece.lines().count().saturating_sub(1), String::new()) };
-            push_chunk(&mut chunks,format!("{doc}#{seq}"),&doc,&title,&wf.rel,lstart,lend,h.clone(),scope,&tool,&kind,&date,&topic,compact_excerpt(&passage),if seq==1 {htt.clone()}else{String::new()},toks);
+            let id=if window==0 {format!("{doc}#{seq}")} else {format!("{doc}#{seq}~{window}")};
+            let (lexical, lend, toks) = if window==0 { (true, lstart+ls.len().saturating_sub(1), tokenize::tokenize_text(&format!("{}\n{}", h, tr))) } else { (false, lstart+piece.lines().count().saturating_sub(1), String::new()) };
+            push_chunk(&mut chunks,id,&doc,&title,&wf.rel,lstart,lend,h.clone(),scope,&tool,&kind,&date,&topic,compact_excerpt(&passage),if seq==1 && lexical {htt.clone()}else{String::new()},toks);
             let chunk=chunks.last_mut().unwrap();
             chunk.lexical=lexical;
-            chunk.passage=if seq==1 {format!("{}\n{}",header.trim(),passage)}else{passage};
+            window+=1;
+            chunk.passage=if seq==1 && lexical {format!("{}\n{}",header.trim(),passage)}else{passage};
             if cut==tail.len(){break;}
             let next=piece.char_indices().rev().nth(63).unwrap().0;
             lstart+=piece[..next].matches('\n').count();
@@ -196,11 +199,12 @@ fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<
     }
     let mut ic = con.prepare_cached("INSERT INTO chunks(id, doc, title, file, lstart, lend, pos, scope, tool, kind, date, series, excerpt, lexical) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)").map_err(|e| e.to_string())?;
     let mut ifts = con.prepare_cached("INSERT INTO fts(rowid, title_tokens, tokens) VALUES(?1, ?2, ?3)").map_err(|e| e.to_string())?;
-    let mut ip=con.prepare_cached("INSERT INTO passage_text(rowid,body) VALUES(?1,?2)").map_err(|e|e.to_string())?;
+    let mut ip=con.prepare_cached("INSERT INTO passage_text(rowid,body,digest) VALUES(?1,?2,?3)").map_err(|e|e.to_string())?;
     for c in &pf.chunks {
         ic.execute(params![c.id, c.doc, c.title, c.file, c.lstart as i64, c.lend as i64, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt, c.lexical]).map_err(|e| e.to_string())?;
         let rowid=con.last_insert_rowid();
-        ip.execute(params![rowid,c.passage]).map_err(|e|e.to_string())?;
+        let digest=passage_digest([&c.file,&c.id,&c.passage,&c.excerpt,&c.title_tokens,&c.tokens]);
+        ip.execute(params![rowid,c.passage,digest.as_slice()]).map_err(|e|e.to_string())?;
         if c.lexical { ifts.execute(params![rowid, c.title_tokens, c.tokens]).map_err(|e| e.to_string())?; }
     }
     if st_tbl {
@@ -212,6 +216,18 @@ fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<
         for (s, d, k) in &pf.edges { ie.execute(params![s, d, k]).map_err(|e| e.to_string())?; }
     }
     Ok(())
+}
+
+// Check the projection against its own published fields, even after a same-rowid edit.
+// These local checksums detect drift, not an adversary who can rewrite the entire database.
+pub(crate) fn passage_digest(fields:[&str;6])->[u8;32] {
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    for field in fields {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().into()
 }
 
 fn resolve_supersedes(con:&Connection) -> rusqlite::Result<()> {
@@ -257,7 +273,7 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     let version=if initialized {
         tx.query_row("SELECT value FROM meta WHERE key='schema_version'",[],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?
     }else{String::new()};
-    if initialized && !matches!(version.as_str(),"1"|"2"|"3"|store::SCHEMA_VERSION){return Err("unknown index schema; refusing to downgrade".into());}
+    if initialized && !matches!(version.as_str(),"1"|"2"|"3"|"4"|store::SCHEMA_VERSION){return Err("unknown index schema; refusing to downgrade".into());}
     let need_full=full || version!=store::SCHEMA_VERSION;
     if need_full {
         tx.execute_batch("DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS passage_text;

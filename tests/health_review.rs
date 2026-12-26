@@ -293,3 +293,31 @@ fn parallel_reminders_keep_tied_dates_stable_and_read_unindexed_changes() {
     r.write("self/records/b.md",&note.replace("due:","outcome: settled\ndue:"));
     assert!(r.json(&["status","--json"])["due_line"].is_null());
 }
+
+// Matching row counts alone do not establish content integrity.
+#[test]
+fn doctor_detects_same_row_edits_and_full_rebuild_restores_evidence() {
+    let r=Repo::new("");
+    r.write("self/records/pier.md","---\nkind: note\n---\n## Basis\norchard pier\n");
+    r.run(&["index"]);
+    for sql in [
+        "UPDATE fts SET tokens='wrongword'",
+        "UPDATE fts SET title_tokens='wrongtitle'",
+        "UPDATE passage_text SET body='changedbody'",
+        "UPDATE chunks SET excerpt='changedexcerpt'",
+    ] {
+        assert_eq!(check(&r.doctor(),"index_usability")["status"],"verified");
+        let db=rusqlite::Connection::open(r.0.join(".kb/state.sqlite")).unwrap();
+        assert!(db.execute(sql,[]).unwrap()>0);
+        drop(db);
+        r.run(&["index"]);
+        let report=r.doctor();
+        let state=check(&report,"index_usability");
+        assert_eq!(state["status"],"failed");
+        assert!(metric(state,"changed passages")>0);
+        assert!(state["remediation"].as_str().unwrap().contains("--full"));
+        assert!(!report.to_string().contains("wrongword"));
+        r.run(&["index","--full"]);
+    }
+    assert_eq!(check(&r.doctor(),"index_usability")["status"],"verified");
+}

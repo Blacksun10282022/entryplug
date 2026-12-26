@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+mod evidence;
 mod encoder;
 pub mod vectors;
 
@@ -14,10 +15,11 @@ pub const BAD_SCOPE: &str = "unknown scope, expected tools, corpus, books, logs,
 pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool, pub mode: String }
 impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
 #[derive(Debug, Clone, Serialize)]
-pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str> }
+pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str>, #[serde(skip_serializing_if="Option::is_none")] pub preview: Option<evidence::Preview> }
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub next_view: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")] pub fallback: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub semantic_limits: Option<&'static str>,
 }
@@ -119,7 +121,7 @@ const DECISION: &str = ", COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALES
 const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension, COALESCE(r.superseded_by,'') AS replaced_by, r.retired AS retired";
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
     Ok(SearchRow {
-        id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
+        preview:None, id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
         pos: r.get(6)?, scope: r.get(7)?, tool: r.get(8)?, kind: r.get(9)?, date: r.get(10)?, series: r.get(11)?,
         excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?, chosen: r.get(16)?,
         extends: r.get("direct_extension")?, superseded_by: r.get("replaced_by")?, record_status: r.get::<_,Option<bool>>("retired")?.map(|retired| if retired {"superseded"} else {"visible"}),
@@ -222,6 +224,9 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         lists.push(hits);
     }
 
+    let more=opts.view=="more";
+    let mut additional=Vec::new();
+    let mut next_view=None;
     let (mut seen, mut doc_cnt, mut total, mut merged, mut curs) = (HashSet::new(), HashMap::<String, usize>::new(), 0, Vec::new(), vec![0; lists.len()]);
     loop {
         let mut moved = false;
@@ -232,12 +237,30 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
                 total += 1;
                 if merged.len() < k {
                     let c = doc_cnt.entry(row.doc.clone()).or_insert(0);
-                    if *c < per_doc { *c += 1; merged.push(row.clone()); break; }
+                    if *c < per_doc {
+                        *c += 1;
+                        merged.push((qi,row));
+                        break;
+                    }
+                } else if (more || next_view.is_none()) && !doc_cnt.contains_key(&row.doc) {
+                    if more { additional.push((qi,row)); break; }
+                    if opts.view=="compact" { next_view=Some("more"); }
                 }
             }
         }
         if !moved { break; }
     }
+    if more {
+        let anchor=opts.date_to.as_deref().and_then(crate::domain::shapes::parse_day).unwrap_or_else(||chrono::Local::now().date_naive());
+        merged=evidence::additional(additional,anchor,k);
+    }
+    let mut merged: Vec<_>=merged.into_iter().map(|(qi,hit)| {
+        let mut row=hit.clone();
+        if opts.view!="spine" {
+            row.preview=state_con.as_ref().and_then(|db|evidence::preview(cfg,db,&row,&opts.queries[qi]));
+        }
+        row
+    }).collect();
     // A historical row is evidence of its own time. A stale or revoked
     // successor can invalidate a recommendation, never authorize a path leak.
     for r in merged.iter_mut().filter(|r|!r.superseded_by.is_empty()) {
@@ -256,9 +279,10 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", "", None, Some(scope), Some(ms), Some(0)); }
     }
     if access.archive_stale.get() && stale.is_none() { stale = Some("archive changed or unavailable".into()); }
+    if stale.is_some() {next_view=None;}
     if !opts.check_stale {stale=None;}
     let semantic_limits=(mode!="lexical" && opts.scope=="all").then_some("books, proposals and facts are lexical only");
-    Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone(), mode: mode.into(), fallback, semantic_limits })
+    Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone(), mode: mode.into(), next_view, fallback, semantic_limits })
 }
 
 fn append_pointers(line: &mut String, r: &SearchRow) {
@@ -275,6 +299,7 @@ pub fn format_rows(res: &SearchResult) -> String {
     if let Some(reason) = &res.fallback { lines.push(format!("WARNING using lexical search ({reason})")); }
     if let Some(s) = res.semantic_limits {lines.push(format!("Semantic coverage limited ({s})"));}
     if let Some(s) = &res.stale { lines.push(format!("WARNING index stale ({}) — run plug index then search again", s)); }
+    if res.view=="more" {lines.push("Additional documents. Keep the first results. This is the last pass for these parameters.".into());}
     if res.view == "spine" {
         let mut sorted = res.rows.clone();
         sorted.sort_by(|a, b| a.date.cmp(&b.date).then(a.file.cmp(&b.file)));
@@ -294,9 +319,16 @@ pub fn format_rows(res: &SearchResult) -> String {
     for r in &res.rows {
         let pos = if r.pos.is_empty() { String::new() } else { format!(" [{}]", r.pos) };
         let mut line = format!("{} · {} · {}#L{}-L{}{} · {} · {}", r.id, if r.title.is_empty() { &r.doc } else { &r.title }, r.file, r.lstart, r.lend, pos, r.kind, r.excerpt);
+        if let Some(p)=&r.preview {
+            if let Some(context)=&p.previous { line.push_str(&format!(" | … #L{} · {}",p.line-1,context)); }
+            line.push_str(&format!(" | {} #L{} · {}",p.kind,p.line,p.text));
+        }
         if !r.chosen.is_empty() { line.push_str(&format!(" | chosen: {}", r.chosen.chars().take(96).collect::<String>())); }
         append_pointers(&mut line, r);
         lines.push(line);
+    }
+    if res.next_view.is_some() {
+        lines.push("If evidence is missing, repeat search ONCE with view=\"more\". Keep all other arguments identical.".into());
     }
     lines.push(format!("showing {}/{}", res.rows.len(), res.total));
     lines.join("\n")

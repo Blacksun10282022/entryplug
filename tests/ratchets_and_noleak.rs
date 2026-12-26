@@ -56,9 +56,12 @@ fn ratchet_production_src_loc_with_recovery_budget() {
     // review test module to tests/unit/review.rs offsets cmd/review by -570,
     // reallocates 45 spare lines to pilots/trace, and sets the combined cap to
     // 8650 (-570 move, +20 authorized increase; legacy-equivalent 9220).
-    let budgets=[("core",2970),("pilots/trace",1020),("store/index",700),("store/search",700),
+    // D112. Move the 363 remaining journal test lines alongside review tests.
+    // Transfer part of the old journal allowance to ranked evidence previews.
+    // The aggregate ceiling falls by 200 lines, including all code in src.
+    let budgets=[("core",2970),("pilots/trace",1020),("store/index",700),("store/search",820),
         ("cmd/doctor",410),("cmd/review",1740),("cmd/starter",140),
-        ("store/journal",1000),("gates",440)];
+        ("store/journal",640),("gates",440)];
     let mut counts=std::collections::BTreeMap::new();
     for p in files {
         let txt=fs::read_to_string(&p).unwrap();
@@ -71,7 +74,7 @@ fn ratchet_production_src_loc_with_recovery_budget() {
         let n=counts.get(area).copied().unwrap_or(0);
         assert!(n<=cap,"{area} exceeded {cap} non-comment lines ({n})");
     }
-    assert!(counts.values().sum::<usize>()<=8_650,"combined code budget exceeded: {counts:?}");
+    assert!(counts.values().sum::<usize>()<=8_450,"combined code budget exceeded: {counts:?}");
 }
 
 #[test]

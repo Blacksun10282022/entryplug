@@ -67,6 +67,19 @@ fn excluded(db:&Connection, sql:&str, denied:&impl Fn(&str)->bool) -> rusqlite::
     Ok(leaks)
 }
 
+fn altered_passages(db:&Connection)->rusqlite::Result<usize> {
+    let mut stmt=db.prepare("SELECT c.file,c.id,p.body,c.excerpt,COALESCE(f.title_tokens,''),COALESCE(f.tokens,''),p.digest
+        FROM chunks c JOIN passage_text p ON p.rowid=c.rowid LEFT JOIN fts f ON f.rowid=c.rowid")?;
+    let mut rows=stmt.query([])?;
+    let mut altered=0;
+    while let Some(r)=rows.next()? {
+        let text=|i| r.get_ref(i)?.as_str().map_err(|_|rusqlite::Error::InvalidQuery);
+        let actual=store::index::passage_digest([text(0)?,text(1)?,text(2)?,text(3)?,text(4)?,text(5)?]);
+        if r.get_ref(6)?.as_blob().ok()!=Some(actual.as_slice()) { altered+=1; }
+    }
+    Ok(altered)
+}
+
 // Always hash the original bytes. Size and mtime cannot detect a same-length rewrite.
 fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> rusqlite::Result<Vec<Check>> {
     let rebuild=if books { "Rebuild the books index with plug index --books." } else { "Refresh the local index with plug index." };
@@ -113,10 +126,12 @@ fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> r
         if file.area=="log" && (sub.trim_end_matches('?')!=file.sub || spills.contains(&file.rel)) {changed+=1;continue;}
         match digest(&file.path) { Ok(raw)=>changed+=usize::from(raw!=hash), Err(_)=>unreadable+=1 }
     }
-    let corrupt=!store::is_v2_schema(db) || actual!=passages || missing+unsearchable>0;
+    let altered=if store::is_v2_schema(db) {altered_passages(db)?} else {0};
+    let corrupt=!store::is_v2_schema(db) || actual!=passages || missing+unsearchable+altered>0;
+    let repair=if books {"Rebuild with plug index --books --full."} else {"Rebuild with plug index --full."};
     Ok(vec![
         check(if books {"books_usability"}else{"index_usability"},if books {"Book passages"}else{"Search passages"},state(corrupt,false),
-            &[("chunks",actual),("searchable",searchable),("passages",passages),("broken links",missing+unsearchable)], rebuild),
+            &[("chunks",actual),("searchable",searchable),("passages",passages),("broken links",missing+unsearchable),("changed passages",altered)], repair),
         check(if books {"books_parity"}else{"index_parity"},if books {"Book sources"}else{"Source files"},
             state(absent+expected.len()+changed>0,unreadable>0),
             &[("on disk",disk),("indexed",indexed),("missing",absent),("removed",expected.len()),("digest changes",changed),("unreadable",unreadable)], rebuild),

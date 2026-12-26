@@ -333,3 +333,42 @@ fn late_rename_failure_reports_publication_and_converges_after_retry() {
     assert!(!repo.join(".git/hooks/pre-commit-2.before-entryplug").exists());
     assert!(fs::read_to_string(backup).unwrap().contains("original-local-check"));
 }
+
+// Keep the unrestricted junction case above. These extra cases require an
+// actual file symlink and must never report a pass on a privilege error.
+fn linked_neighbor(inherit:bool) {
+    let f=Fixture::new();
+    let a=f.project("primary");
+    let b=f.project("other");
+    for repo in [&a,&b] { f.pass(repo,&["config","core.hooksPath",".githooks"]); }
+    let target=b.join(".githooks/pre-commit");
+    original_hook(&target);
+    let link=a.join(".githooks/pre-commit");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target,&link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target,&link).expect("requires Windows file symlink permission");
+    let before=snapshot(&f.0);
+    for preview in [true,false] {
+        let mut cmd=f.command(&a,env!("CARGO_BIN_EXE_plug"));
+        if inherit {
+            cmd.env("GIT_DIR",a.join(".git")).env("GIT_COMMON_DIR",a.join(".git")).env("GIT_WORK_TREE",&a);
+        }
+        cmd.args(["init","--pilot","codex"]);
+        if preview {cmd.arg("--print");}
+        let out=cmd.output().unwrap();
+        assert_eq!(out.status.success(),preview);
+        if preview {assert!(String::from_utf8_lossy(&out.stdout).contains("pre-commit blocked"));}
+        assert_eq!(fs::read_link(&link).unwrap(),target);
+        assert_eq!(snapshot(&f.0),before);
+    }
+}
+
+#[test]
+#[cfg_attr(windows,ignore="requires Windows file symlink permission")]
+fn real_symlink_to_a_neighbor_hook_is_rejected() { linked_neighbor(false); }
+
+#[test]
+#[cfg_attr(windows,ignore="requires Windows file symlink permission")]
+fn real_symlink_to_a_neighbor_hook_is_rejected_with_git_environment() { linked_neighbor(true); }

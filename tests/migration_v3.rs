@@ -48,7 +48,7 @@ fn previous_generation_survives_parse_failure_and_unknown_schema(){
     assert_eq!(db.query_row("SELECT chosen FROM records",[],|r|r.get::<_,String>(0)).unwrap(),"blueplanet");
     fs::remove_file(bad).unwrap();
     b.ok(&["index"]);
-    assert_eq!(version(),"4");
+    assert_eq!(version(),"5");
     for term in ["blueplanet","published"] {
         let hit=b.json(&["search",term,"--json"]);
         assert_eq!(hit["rows"][0]["chosen"],"blueplanet");
@@ -205,4 +205,90 @@ fn fts_bm25_no_drift_after_incremental_rewrite() {
     let (got, want) = (bm25(&drifted), bm25(&clean));
     assert!(want.len() >= 2 && want.windows(2).all(|w| (w[1] - w[0]).abs() > 1e-3), "need distinct BM25 matches: {want:?}");
     assert!(got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "BM25 score drift after incremental delete/edit/reprojection: got={got:?} want={want:?}");
+}
+
+// A whole-section lexical hit must point to its evidence even after an overlapping
+// semantic splitter is enabled. The extra windows must not renumber later sections.
+#[test]
+fn long_record_exposes_a_bounded_line_and_keeps_legacy_section_ids() {
+    let b=Base::new("long-line");
+    let file=b.0.join("self/records/anchor.md");
+    let body=format!("---\r\nkind: note\r\nsituation: bluebucket\r\n---\r\n## Details\r\nFirst draft.\r\n{}\r\nDo not apply this example.\r\nThe sample COLDHARBOR limit is 17 kg.\r\n## Next\r\nloopbackanchor\r\n","row ".repeat(600));
+    fs::write(&file,&body).unwrap();
+    b.ok(&["index"]);
+    let hit=|q:&str| b.json(&["search",q,"--json"])["rows"][0].clone();
+    let row=hit("coldharbor");
+    assert_eq!((&row["lstart"],&row["lend"]),(&serde_json::json!(6),&serde_json::json!(9)));
+    assert_eq!(row["preview"]["kind"],"match");
+    assert_eq!(row["preview"]["line"],9);
+    assert_eq!(row["preview"]["text"],"The sample COLDHARBOR limit is 17 kg.");
+    assert_eq!(row["preview"]["previous"],"Do not apply this example.");
+    assert_eq!(hit("bluebucket")["preview"]["kind"],"section end");
+    assert_eq!(hit("loopbackanchor")["id"],"anchor#2");
+    assert!(b.json(&["search","loopbackanchor","--json"]).get("next_view").is_none());
+    let n:i64=b.db().query_row("SELECT count(*) FROM chunks WHERE id LIKE 'anchor#1~%' AND NOT lexical",[],|r|r.get(0)).unwrap();
+    assert!(n>=2);
+    // Simulate a v4 cache with old numbering and no per-row digests.
+    b.db().execute_batch("ALTER TABLE passage_text DROP COLUMN digest;
+        UPDATE chunks SET id='anchor#77' WHERE id='anchor#2';
+        UPDATE meta SET value='4' WHERE key='schema_version';").unwrap();
+    b.ok(&["index"]);
+    assert_eq!(hit("loopbackanchor")["id"],"anchor#2");
+    assert_eq!(hit("coldharbor"),row);
+    let mut hidden=body.replace("17 kg","99 kg");
+    let ts=fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file,&hidden).unwrap();
+    fs::File::options().write(true).open(&file).unwrap().set_modified(ts).unwrap();
+    assert!(hit("coldharbor")["preview"].is_null(),"must not expand modified source bytes");
+    hidden.push_str("\r\n");
+    fs::write(file,hidden).unwrap();
+    assert!(hit("coldharbor").is_null());
+}
+
+#[test]
+fn long_utf8_lines_keep_the_real_match_and_respect_word_boundaries() {
+    let b=Base::new("preview-utf8");
+    let file=b.0.join("self/records/marker.md");
+    fs::write(file,format!("---\nkind: note\n---\n## Notes\n{}\n{} 熔断阈值 15% FineCode 934\nFineCode2 999\n", "a ".repeat(400),"🌿".repeat(790))).unwrap();
+    b.ok(&["index"]);
+    for (q,txt) in [("熔断阈值","15%"),("finecode","934")] {
+        let hit=b.json(&["search",q,"--json"]);
+        let p=&hit["rows"][0]["preview"];
+        assert_eq!(p["line"],6);
+        let text=p["text"].as_str().unwrap();
+        assert!(text.contains(txt) && text.chars().count()<=160);
+    }
+}
+
+// A follow-up is a disjoint second look. A rare old source stays in the first set.
+// Never fill remaining slots with withdrawn, future, or excluded documents.
+#[test]
+fn supplementary_documents_cannot_replace_or_reopen_primary_evidence() {
+    let b=Base::new("more");
+    for (i,day) in ["01","04","08","11","16","20","29"].iter().enumerate() {
+        let status=if i==5 {"status: superseded\n"}else{""};
+        let p=b.0.join(format!("self/records/2026-02-{day}-d{i}.md"));
+        fs::write(p,format!("---\nkind: decision\n{status}---\n## Point\npinestone test {i}\n## Two\npinestone\n")).unwrap();
+    }
+    b.ok(&["index"]);
+    let run=|v:&str| b.json(&["search","pinestone","--date-to","2026-02-22","--per-doc","1","-k","3","--json","--view",v]);
+    let first=run("compact");
+    let more=run("more");
+    let mut files=std::collections::HashSet::new();
+    for result in [&first,&more] {
+        let rows=result["rows"].as_array().unwrap();
+        assert!(rows.len()<=3);
+        for r in rows {
+            assert!(files.insert(r["file"].as_str().unwrap()));
+            assert!(r["date"].as_str().unwrap()<"2026-02-20");
+        }
+    }
+    assert_eq!(files.len(),5);
+    assert_eq!(first["next_view"],"more");
+    assert!(more.get("next_view").is_none());
+    assert!(b.ok(&["search","pinestone","-k","3"]).contains("view=\"more\""));
+    assert!(!b.ok(&["search","pinestone","-k","3","--view","more"]).contains("view=\"more\""));
+    assert_eq!(first,run("compact"));
+    fs::write(b.0.join(".plug-off"),"").unwrap();
+    assert!(!b.call(&["search","pinestone","--view","more"]).status.success());
 }
