@@ -16,7 +16,7 @@ pub const BAD_SCOPE: &str = "unknown scope, expected tools, corpus, books, logs,
 pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool, pub mode: String }
 impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
 #[derive(Debug, Clone, Serialize)]
-pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String }
+pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str> }
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
@@ -130,19 +130,19 @@ const COLUMNS: &str = "SELECT c.id, c.doc, c.title, c.file, c.lstart, c.lend, c.
 const DECISION: &str = ", COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALESCE(r.supersedes,''), COALESCE(r.chosen,'')";
 // Append a named column so the original decision and archive digest offsets stay stable.
 // A direct scalar edge cannot multiply hits or import text from another record.
-const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension";
+const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension, COALESCE(r.superseded_by,'') AS replaced_by";
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
     Ok(SearchRow {
         id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
         pos: r.get(6)?, scope: r.get(7)?, tool: r.get(8)?, kind: r.get(9)?, date: r.get(10)?, series: r.get(11)?,
         excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?, chosen: r.get(16)?,
-        extends: r.get("direct_extension")?,
+        extends: r.get("direct_extension")?, superseded_by: r.get("replaced_by")?, record_status: None,
     })
 }
 
 fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &SearchOpts, is_books: bool, limit: usize) -> Result<Vec<SearchRow>, String> {
     let mut sql = if is_books {
-        format!("{COLUMNS}, '', '', '', '', '', '' AS direct_extension FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
+        format!("{COLUMNS}, '', '', '', '', '', '' AS direct_extension, '' AS replaced_by FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
     } else {
         format!("{COLUMNS}{DECISION}, CASE WHEN c.file LIKE 'archive-v3/%' THEN (SELECT sha1 FROM files WHERE file=c.file) ELSE '' END, {EXTENSION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN records r ON r.file = c.file WHERE fts MATCH ?")
     };
@@ -250,6 +250,17 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         }
         if !moved { break; }
     }
+    // A historical row is evidence of its own time. A stale or revoked
+    // successor can invalidate a recommendation, never authorize a path leak.
+    for r in merged.iter_mut().filter(|r|!r.superseded_by.is_empty()) {
+        let path=&r.superseded_by;
+        let verified=access.allows(path) && store::index::plain_path(&cfg.root,path) && state_con.as_ref().is_some_and(|con| {
+            let hash=con.query_row("SELECT sha1 FROM files WHERE area='record' AND file=?",[path],|r|r.get::<_,String>(0));
+            hash.is_ok_and(|sha|std::fs::read(cfg.root.join(path)).is_ok_and(|b|crate::util::sha1_hex(&b)==sha))
+        });
+        if !verified { r.superseded_by.clear(); }
+        r.record_status=Some(if verified {"superseded"}else{"unverified"});
+    }
     if opts.record_telemetry && cfg.kb_dir().is_dir() {
         let scope = opts.scope.as_str();
         let (ms, qd) = (t0.elapsed().as_secs_f64() * 1000.0, format!("scope={scope} mode={mode}"));
@@ -263,7 +274,8 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
 }
 
 fn append_pointers(line: &mut String, r: &SearchRow) {
-    for (label, target) in [("supersedes", r.supersedes.trim()), ("extends", r.extends.trim())] {
+    if r.record_status==Some("unverified") { line.push_str(" | supersession unverified (refresh the index)"); }
+    for (label, target) in [("supersedes", r.supersedes.trim()), ("extends", r.extends.trim()), ("superseded_by", r.superseded_by.trim())] {
         if !target.is_empty() { line.push_str(&format!(" | {label}: {target}")); }
     }
 }

@@ -21,6 +21,14 @@ impl Fixture {
         String::from_utf8(out.stdout).unwrap()
     }
     fn check(&self, mode:&str) {
+        let history:Value=serde_json::from_str(&self.run(&["search","olderbody","--mode",mode,"--history","--json"])).unwrap();
+        let old=history["rows"].as_array().unwrap().iter().find(|r|r["doc"]=="2026-01-01-old").unwrap();
+        assert_eq!(old["superseded_by"],"self/records/2026-01-03-current.md");
+        assert_eq!(old["record_status"],"superseded");
+        for view in ["compact","spine"] {
+            let text=self.run(&["search","olderbody","--mode",mode,"--history","--view",view]);
+            assert!(text.contains(" | superseded_by: self/records/2026-01-03-current.md"),"{text}");
+        }
         let got:Value=serde_json::from_str(&self.run(&["search","anchorword","--mode",mode,"--date-from","2026-01-03","--per-doc","1","--json"])).unwrap();
         assert_eq!(got["mode"],mode,"{got}");
         assert_eq!(got["rows"].as_array().unwrap().len(),1);
@@ -61,12 +69,31 @@ fn direct_predecessors_survive_every_projection() {
             assert!(text.contains("showing 1/1") && !text.contains(" | supersedes:") && !text.contains(" | extends:"),"{text}");
         }
     }
+    // An old hit cannot grant access to an excluded, changed or deleted successor.
+    let config=base.join("plug.yaml");
+    let original=fs::read_to_string(&config).unwrap();
+    let successor=records.join("2026-01-03-current.md");
+    let bytes=fs::read(&successor).unwrap();
+    let check_private=||{
+        for args in [vec!["--json"],vec!["--view","compact"],vec!["--view","spine","--no-stale"]] {
+            let text=f.run(&[&["search","olderbody","--history"][..],args.as_slice()].concat());
+            assert!(text.contains("unverified") && !text.contains("2026-01-03-current") && !text.contains("anchorword"),"{text}");
+        }
+    };
+    fs::write(&config,format!("{original}\nexclude: [self/records/2026-01-03-current.md]\n")).unwrap();
+    check_private();
+    fs::write(&config,original).unwrap();
+    fs::write(&successor,"changed").unwrap();
+    check_private();
+    fs::remove_file(&successor).unwrap();
+    check_private();
+    fs::write(&successor,bytes).unwrap();
     // The optional encoder fixture uses the actual isolated subprocess protocol, without weights.
     let Some(py)=["python","python3"].iter().find_map(|bin|Command::new(bin).args(["-I","-c","import sys;print(sys.executable)"]).output().ok().filter(|o|o.status.success())) else { return; };
     fs::write(f.0.join("interpreter"),py.stdout).unwrap();
     fs::write(f.0.join("encoder.py"),"import sys,json\nfor line in sys.stdin:\n print(json.dumps({'vectors':[[1,0] for _ in json.loads(line)['texts']],'device':'cpu'}),flush=True)\n").unwrap();
     for name in ["model","tokenizer"] { fs::write(f.0.join(name),"synthetic").unwrap(); }
-    f.run(&["vectors","build"]);
+    f.run(&["vectors","build","--history"]);
     f.check("vector");
     f.check("hybrid");
 }

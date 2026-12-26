@@ -24,6 +24,57 @@ pub fn fm_list(fm: &Fm, key: &str) -> Vec<String> {
     }
 }
 
+/// Record relationships and tags allow either a list or a delimited scalar.
+pub fn fm_refs(fm: &Fm, key: &str) -> Vec<String> {
+    let mut refs = fm_list(fm, key);
+    if matches!(fm.get(key), Some(Value::String(_) | Value::Number(_))) {
+        refs.extend(fm_str(fm, key).split([',',';']).map(str::trim).map(str::to_owned));
+    }
+    let mut seen = HashSet::new();
+    refs.retain(|r| !r.is_empty() && seen.insert(r.clone()));
+    refs
+}
+
+// The index, review, status and doctor must agree. A qualified but missing
+// reference never falls back to a same-named file elsewhere.
+pub(crate) fn record_target<'a>(raw:&str, records:impl Iterator<Item=(&'a str,&'a str)>) -> Option<usize> {
+    let raw=raw.trim();
+    let label=raw.strip_prefix("[[").and_then(|x|x.strip_suffix("]]")).unwrap_or(raw);
+    let normalized=label.split('|').next()?.trim().replace('\\',"/");
+    let name=normalized.trim_start_matches("./");
+    if name.is_empty() || name.contains(':') || name.split('/').any(|p|matches!(p,""|"."|"..")) {return None;}
+    let stem=name.strip_suffix(".md").or_else(||name.strip_suffix(".MD")).unwrap_or(name);
+    let path=format!("{stem}.md");
+    let suffix=format!("/{path}");
+    let mut hits=records.enumerate().filter(|(_, (file, doc))| {
+        if name.contains('/') { *file==path || file.ends_with(&suffix) }
+        else { *doc==stem || file.ends_with(&suffix) }
+    });
+    let (i,_)=hits.next()?;
+    hits.next().is_none().then_some(i)
+}
+
+/// Direct (replacement, predecessor) pairs, in input order. A projection may
+/// persist these pointers or remove predecessors from its eligible records.
+/// No source of records, chronological guess or client convention is assumed.
+pub fn supersessions<T>(rows:&[T], header:impl Fn(&T)->(&str,&str,&str)) -> Vec<(usize,usize)> {
+    let mut pairs=Vec::new();
+    for (i,row) in rows.iter().enumerate() {
+        let (_,_,references)=header(row);
+        for target in references.split([',',';']).filter(|s|!s.is_empty()) {
+            let names=rows.iter().map(|r|{let (file,doc,_)=header(r); (file,doc)});
+            if let Some(j)=record_target(target,names).filter(|&j|j!=i) {pairs.push((i,j));}
+        }
+    }
+    pairs
+}
+
+#[test]
+fn direct_replacements_need_unique_non_self_targets() {
+    let rows=[("self/records/a.md","a",""),("self/records/b.md","b","other/a.md, b, records/a.md")];
+    assert_eq!(supersessions(&rows,|r|*r),vec![(1,0)]);
+}
+
 pub fn split_frontmatter(text: &str) -> (Option<Fm>, String, Option<String>) {
     let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !clean.starts_with("---") { return (None, clean.into(), None); }
