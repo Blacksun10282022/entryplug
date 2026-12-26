@@ -26,12 +26,15 @@ pub fn read_blind_map(cfg: &Config) -> HashMap<String, BlindEntry> {
     map
 }
 
-pub fn record_blind_commitment(cfg: &Config, rel: &str, text: &str, verdict: &str, has_chosen: bool) {
-    if verdict.trim().is_empty() || read_blind_map(cfg).contains_key(rel) { return; }
+pub fn record_blind_commitment(cfg: &Config, rel: &str, text: &str, verdict: &str, has_chosen: bool) -> std::io::Result<()> {
+    // Serialize only this ledger's first-observation check and append. SQLite has
+    // its own writer arbitration and quote verification need not hold either lock.
+    let _writer = store::runtime::state_lock(&cfg.kb_dir(), "blind.lock")?;
+    if verdict.trim().is_empty() || read_blind_map(cfg).contains_key(rel) { return Ok(()); }
     let entry = BlindEntry { ts: util::now_iso(), file: rel.into(), sha1: util::sha1_hex(text.as_bytes()), verdict_hash: util::sha256_hex(verdict.trim().as_bytes())[..16].into(), has_chosen };
-    let p = blind_path(cfg);
-    if let Some(par) = p.parent() { let _ = std::fs::create_dir_all(par); }
-    if let (Ok(line), Ok(mut fh)) = (serde_json::to_string(&entry), OpenOptions::new().create(true).append(true).open(&p)) { let _ = writeln!(fh, "{}", line); }
+    let mut line = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    OpenOptions::new().create(true).append(true).open(blind_path(cfg))?.write_all(&line)
 }
 
 // Journal fields are an allowlist. Values can originate in untrusted hook JSON or an

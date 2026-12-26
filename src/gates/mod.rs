@@ -83,12 +83,6 @@ pub fn run_posttool() -> i32 {
     let mut advs = Vec::new();
     for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_from(&cfg.root, call.cwd.as_deref(), p)) {
         let Some((area, _, _)) = config::classify_rel(&cfg, &rel) else { continue };
-        // One writer per project across clients, including the blind ledger's
-        // read-before-append. The OS releases this lock even after an interrupted hook.
-        let Ok(_writer) = store::runtime::state_lock(&cfg.kb_dir(), "posttool.lock") else {
-            advs.push("entryplug: local update lock unavailable, run plug index".into());
-            break;
-        };
         if index::index_one_file(&cfg, &rel).is_err() {
             advs.push("entryplug: local index update failed, run plug index".into());
         }
@@ -98,7 +92,10 @@ pub fn run_posttool() -> i32 {
         if area == "record" {
             let v = shapes::fm_str(&p.fm, "verdict");
             if shapes::record_kind(&p.fm) == shapes::RecordKind::Decision && !v.is_empty() {
-                telemetry::record_blind_commitment(&cfg, &rel, &text, &v, !shapes::fm_str(&p.fm, "chosen").is_empty());
+                let chosen = !shapes::fm_str(&p.fm, "chosen").is_empty();
+                if telemetry::record_blind_commitment(&cfg, &rel, &text, &v, chosen).is_err() {
+                    advs.push("entryplug: initial commitment could not be saved".into());
+                }
             }
             let (qtotal, bad) = verify_record_quotes_fast(&cfg, &p.body);
             let tool = shapes::fm_str(&p.fm, "tool");
