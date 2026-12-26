@@ -1,4 +1,4 @@
-use super::{parse, safe_id, sources, util, Archive, Cursor, Fallible};
+use super::{lineage::Links, parse, safe_id, sources, util, Archive, Cursor, Fallible};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -86,7 +86,9 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
-    let mut trusted=(same && !c.outside) || root.is_empty() || mapped;
+    let mut trusted=if same {!c.outside} else {root.is_empty() || mapped};
+    let mut links=Links::new(&key)?;
+    if pilot=="claude-code" && !same {links.reset(a)?;}
     let name=safe_id(stem);
     let mut scanned=false;
     loop{
@@ -98,7 +100,14 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
         }
         let v=match item{
             Record::Json(v)=>v,
-            Record::Malformed=>{c.gaps+=1;if pilot=="claude-code" && !root.is_empty(){trusted=false;c.begin(String::new());}continue},
+            Record::Malformed=>{
+                c.gaps+=1;
+                if matches!(pilot,"claude-code"|"antigravity") && !root.is_empty() {
+                    c.segment=c.line;
+                    trusted=false;c.begin(String::new());
+                }
+                continue
+            },
             _=>continue
         };
         if pilot=="codex" && v["type"]=="session_meta"{
@@ -116,33 +125,27 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             c.automation|=parse::is_job(parse::field(p,"source")) || parse::is_job(parse::field(p,"thread_source"));
             trusted=true;
         }
+        let locator=format!("{name}.jsonl#L{}",c.line);
         if pilot=="claude-code" {
-            // A sidechain belongs to a separate conversation. Its scope cannot
-            // grant access to the parent stream or replace the parent's turn.
-            if parse::is_child(&v){a.coverage.children+=1;continue}
-            let id=parse::field(&v,"sessionId");
-            let switched=!id.is_empty() && safe_id(id)!=c.session;
-            // A lossy slug only selects a candidate. A foreign row revokes
-            // inheritance, even across restarts, until a new exact match.
-            if !root.is_empty() {
-                trusted=v["cwd"].as_str().filter(|s|!s.is_empty())
-                    .map_or(trusted && !switched,|cwd|sources::norm(cwd)==root);
+            links.consume(a,&mut c,&v,&locator,root,&mut trusted)?;
+            if !trusted {continue}
+        } else {
+            if pilot=="antigravity" && !root.is_empty(){
+                trusted=sources::agy_metadata(&v,root).unwrap_or(trusted);
+                if let Some(depth)=v.get("nesting_depth"){c.nested=depth.as_u64()!=Some(0);}
+                if parse::is_child(&v){c.nested=true;}
+                if c.nested {a.coverage.children+=1;trusted=false;}
                 if !trusted {c.begin(String::new());continue}
             }
-            if switched {c.session=safe_id(id);c.begin(String::new());}
-        }
-        if !trusted {
-            if pilot=="antigravity" && sources::agy_metadata(&v,root){
-                if parse::is_child(&v) || v["nesting_depth"].as_u64().unwrap_or(0)>0 {a.coverage.children+=1;return Ok(())}
-                trusted=true
-            }
-            else {return Ok(())}
+            if !trusted {return Ok(())}
+            parse::consume(a,pilot,&mut c,&v,&locator)?;
         }
         if !scanned {a.stats.files_scanned+=1;scanned=true;}
-        let locator=format!("{name}.jsonl#L{}",c.line);
-        parse::consume(a,pilot,&mut c,&v,&locator)?;
     }
-    if !trusted && c.seen==0 {return Ok(())}
+    if !trusted && c.seen==0 {
+        if pilot=="claude-code"{links.reset(a)?;}
+        return Ok(())
+    }
     c.outside=!trusted;
     drop(rd);
     let after=file.metadata()?;

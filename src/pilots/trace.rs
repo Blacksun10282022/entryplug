@@ -1,6 +1,7 @@
 //! V3 uses native sources only. The private archive and its source cursors commit together.
 //! A searchable index can be dropped and rebuilt without resetting ingestion.
 mod files;
+mod lineage;
 mod mask;
 mod parse;
 mod sources;
@@ -31,13 +32,15 @@ CREATE INDEX IF NOT EXISTS message_at ON messages(at,id);
 CREATE INDEX IF NOT EXISTS by_turn ON messages(pilot,session,turn_id);
 CREATE TABLE IF NOT EXISTS trace_interruptions(parent_id TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_sources(key TEXT PRIMARY KEY,cursor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trace_links(source BLOB, node BLOB, segment INTEGER, owner BLOB, kind TEXT NOT NULL,
+  PRIMARY KEY(source,node)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT NULL);";
 
 #[derive(Default,Serialize,Deserialize)]
 #[serde(default)]
 struct Cursor {
     offset: u64, anchor:String, line:u64, session:String, turn:String, parent:String,
-    automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String, outside:bool,
+    automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String, outside:bool, nested:bool, segment:u64,
     // An event can precede a richer response item in the same rollout.
     pending:String, last:String, automated_parent:bool,
     // Persist only row IDs and the normalized digest, never unmasked transcripts.
@@ -80,10 +83,9 @@ impl Archive<'_> {
     }
 
     fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str, mirror:Option<&str>)->Fallible<String>{
-        // A stop marker describes the assistant's own output. With no prompt
-        // inside the verified Claude segment, it cannot establish who asked.
+        // A stop marker cannot establish who asked across a workspace boundary.
         let kind=if row.role!="assistant" {row.kind} else if c.automated_parent || c.automation {"automation"}
-            else if pilot=="claude-code" && c.parent.is_empty() {"unattributed"} else {row.kind};
+            else if pilot!="codex" && c.parent.is_empty() {"unattributed"} else {row.kind};
         if let Some(id)=mirror {
             // A richer item confirms the existing event, including one from an earlier sync.
             // Preserve the original identity, ordinal and links to the owner's prompt.
@@ -137,6 +139,10 @@ impl Archive<'_> {
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;
             if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }
+        } else if pilot=="claude-code" && c.parent==id && !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND session=?)",params![id,c.session],|r|r.get::<_,bool>(0))? {
+            // A copied fork prompt was deduplicated into another session.
+            c.begin(String::new());
         }
         Ok(id)
     }
@@ -190,6 +196,16 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
     let filter=if filter=="all" {"all"} else {super::PilotKind::from_str(filter).ok_or("unknown pilot")?.name()};
     let path=cfg.kb_dir().join("archive-v3.sqlite");
     let _guard=if dry {None} else {Some(runtime::state_lock(&cfg.kb_dir(),"trace-v3.lock")?)};
+    // Old preview archives may contain misattributed messages. Replaying just
+    // their cursors cannot remove those rows. Check before any writable open.
+    if path.is_file() {
+        let saved=crate::store::open_ro(&path)?;
+        let old:bool=saved.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='messages')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trace_links')",[],|r|r.get(0))?;
+        if old && saved.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE pilot IN ('claude-code','antigravity'))",[],|r|r.get::<_,bool>(0))? {
+            return Err("unverified preview archive; keep it intact and run trace backfill --from <original-project-root> in a fresh workspace".into())
+        }
+    }
     let db=if dry && path.is_file() {
         crate::store::open_ro(&path)?
     } else {
