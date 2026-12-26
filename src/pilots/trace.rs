@@ -1,168 +1,181 @@
-use crate::config::Config;
-use crate::util;
-use chrono::{DateTime, Local, NaiveDateTime};
-use regex::Regex;
+//! V3 uses native sources only. The private archive and its source cursors commit together.
+//! A searchable index can be dropped and rebuilt without resetting ingestion.
+mod files;
+mod mask;
+mod parse;
+mod sources;
+
+pub use mask::mask_sensitive;
+use crate::{config::Config, store::runtime, util};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::Path;
 
-#[derive(Debug, Default, Serialize, Deserialize)] struct TraceState { offsets: HashMap<String, u64> }
-struct Turn { day: String, hhmm: String, pilot: String, role: String, text: String }
-#[derive(Debug, Default)] pub struct TraceStats { pub files_scanned: usize, pub turns_written: usize, pub days_touched: usize, pub masked_hits: usize }
+const PILOTS: [&str;3]=["claude-code","codex","antigravity"];
+type Fallible<T> = Result<T,Box<dyn std::error::Error>>;
 
-fn luhn_ok(digits: &str) -> bool {
-    digits.chars().rev().enumerate().try_fold(0u32, |s, (i, c)| {
-        let mut n = c.to_digit(10)?; if i % 2 == 1 { n *= 2; if n > 9 { n -= 9; } } Some(s + n)
-    }).map(|s| s % 10 == 0).unwrap_or(false)
+#[derive(Debug, Default)]
+pub struct TraceStats {
+    pub files_scanned: usize, pub turns_written: usize, pub days_touched: usize, pub masked_hits: usize
 }
 
-pub fn mask_sensitive(input: &str) -> (String, usize) {
-    static RE_KEY: OnceLock<Regex> = OnceLock::new(); static RE_PEM: OnceLock<Regex> = OnceLock::new();
-    static RE_PWD: OnceLock<Regex> = OnceLock::new(); static RE_NUM: OnceLock<Regex> = OnceLock::new();
-    let mut n = 0;
-    let s1 = RE_KEY.get_or_init(|| Regex::new(r"sk-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[bap]-[A-Za-z0-9\-]{20,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]+)?").unwrap()).replace_all(input, |_: &regex::Captures| { n += 1; "〔已遮：密钥〕" }).into_owned();
-    let s2 = RE_PEM.get_or_init(|| Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----").unwrap()).replace_all(&s1, |_: &regex::Captures| { n += 1; "〔已遮：私钥〕" }).into_owned();
-    let s3 = RE_PWD.get_or_init(|| Regex::new(r"(?i)((?:password|passwd|pwd|密码)\s*(?:是|为|[:：=])\s*)(\S{4,})").unwrap()).replace_all(&s2, |c: &regex::Captures| { n += 1; format!("{}〔已遮：密码〕", &c[1]) }).into_owned();
-    let (mut out, mut last, b) = (String::with_capacity(s3.len()), 0, s3.as_bytes());
-    for m in RE_NUM.get_or_init(|| Regex::new(r"(?:\d{4}[ \-]?){3}\d{4}(?:[ \-]?\d{1,3})?[Xx]?").unwrap()).find_iter(&s3) {
-        let prev_ok = m.start() == 0 || !matches!(b[m.start() - 1], b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'/' | b'=' | b'_' | b'-' | b':');
-        let next_ok = m.end() == b.len() || !matches!(b[m.end()], b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'/' | b'=' | b'_' | b'-');
-        let compact: String = m.as_str().chars().filter(|c| *c != ' ' && *c != '-').collect();
-        let body = compact.trim_end_matches(&['X', 'x'][..]);
-        let is_id = compact.len() == 18 && body.len() >= 12 && matches!(&body[6..8], "19" | "20") && (&body[8..10] >= "01" && &body[8..10] <= "12") && (&body[10..12] >= "01" && &body[10..12] <= "31");
-        out.push_str(&s3[last..m.start()]);
-        if prev_ok && next_ok && (is_id || (compact.chars().all(|c| c.is_ascii_digit()) && (16..=19).contains(&compact.len()) && luhn_ok(&compact))) { n += 1; out.push_str("〔已遮：卡号或证件号形状〕"); }
-        else { out.push_str(m.as_str()); }
-        last = m.end();
+const SCHEMA:&str="
+CREATE TABLE IF NOT EXISTS messages(
+  id TEXT PRIMARY KEY, pilot TEXT NOT NULL, session TEXT NOT NULL, at TEXT NOT NULL,
+  role TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, kind TEXT NOT NULL,
+  ordinal INTEGER NOT NULL, source TEXT NOT NULL, turn_id TEXT NOT NULL, parent_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS session_order ON messages(pilot,session,ordinal);
+CREATE INDEX IF NOT EXISTS message_at ON messages(at,id);
+CREATE INDEX IF NOT EXISTS by_turn ON messages(pilot,session,turn_id);
+CREATE TABLE IF NOT EXISTS trace_sources(key TEXT PRIMARY KEY,cursor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT NULL);";
+
+#[derive(Default,Serialize,Deserialize)]
+#[serde(default)]
+struct Cursor {
+    offset: u64, anchor:String, line:u64, session:String, turn:String, parent:String,
+    automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String,
+    // An event can precede a richer response item in the same rollout.
+    pending:String, last:String,
+}
+#[derive(Default)]
+struct Coverage { sources:usize, checked:usize, gaps:usize, children:usize, database:usize, partial:usize }
+
+struct Archive<'a> {
+    db:&'a Connection,
+    stats:TraceStats, days:BTreeSet<String>, coverage:Coverage,
+    dry:bool, legacy:Option<std::path::PathBuf>,
+}
+
+fn safe_id(raw:&str)->String {
+    if raw.len()<=160 && raw.chars().all(|c|c.is_ascii_alphanumeric() || "-_.".contains(c)) && mask_sensitive(raw).1==0 {
+        raw.into()
+    } else { util::sha256_hex(raw.as_bytes()) }
+}
+
+impl Archive<'_> {
+    fn cursor(&self,key:&str)->Fallible<Cursor>{
+        let s:Option<String>=self.db.query_row("SELECT cursor FROM trace_sources WHERE key=?",[key],|r|r.get(0)).optional()?;
+        Ok(match s {Some(s)=>serde_json::from_str(&s)?,None=>Cursor::default()})
     }
-    out.push_str(&s3[last..]);
-    (out, n)
+
+    fn save(&mut self,key:&str,c:&Cursor)->Fallible<()>{
+        self.coverage.sources+=1;
+        self.coverage.gaps+=c.gaps;
+        self.coverage.checked+=c.seen;
+        if !self.dry {
+            self.db.execute("INSERT OR REPLACE INTO trace_sources VALUES(?,?)",params![key,serde_json::to_string(c)?])?;
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str)->Fallible<()>{
+        if row.text.trim().is_empty() {return Ok(())}
+        let (body,n)=mask_sensitive(&row.text);
+        let id=util::sha256_hex(format!("{pilot}\0{}\0{}\0{}",c.session,row.identity,row.role).as_bytes());
+        let previous=c.parent.clone();
+        if matches!(row.role,"user"|"automation"|"quote") {
+            if c.turn.is_empty() || row.new_turn { c.turn=id.clone(); }
+            c.parent=id.clone();
+        }
+        let parent=if row.kind=="annotation" || row.role=="assistant" {previous.as_str()} else {""};
+        c.ordinal+=1;
+        c.seen+=1;
+        if row.at.is_empty() { c.gaps+=1; }
+        let added=if self.dry {
+            !self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?
+        } else {
+            self.db.prepare_cached("INSERT INTO messages(id,pilot,session,at,role,body,status,kind,ordinal,source,turn_id,parent_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?
+                .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,row.kind,c.ordinal,source,c.turn,parent])?>0
+        };
+        if added {
+            self.stats.turns_written+=1;
+            self.stats.masked_hits+=n;
+            if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }
+        }
+        Ok(())
+    }
+
+    fn finish_turn(&self,pilot:&str,c:&Cursor,status:&str)->Fallible<()> {
+        if !self.dry && !c.turn.is_empty() {
+            self.db.execute("UPDATE messages SET status=? WHERE pilot=? AND session=? AND turn_id=? AND role='assistant'
+                             AND status<>? AND (kind='final' OR ?='interrupted')",
+                             params![status,pilot,c.session,c.turn,status,status])?;
+        }
+        Ok(())
+    }
+
+    fn report(&self,pilot:&str)->Fallible<()>{
+        if self.dry {return Ok(())}
+        let total:i64=self.db.query_row("SELECT count(*) FROM messages WHERE pilot=?",[pilot],|r|r.get(0))?;
+        let v=&self.coverage;
+        let gaps=v.gaps + v.partial;
+        let report=json!({"name":pilot,"messages":total,"gaps":gaps,
+            "verified":v.checked>0 && total>0 && gaps==0 && self.legacy.is_none(),
+            "sources":v.sources,"checked_messages":v.checked,"skipped_children":v.children,
+            "database_sessions":v.database,"partial_lines":v.partial,"checked_at":util::now_iso()});
+        self.db.execute("INSERT OR REPLACE INTO trace_checks VALUES(?,?)",params![pilot,report.to_string()])?;
+        Ok(())
+    }
+
+    fn publish(&self,cfg:&Config)->Fallible<()>{
+        let mut pilots=Vec::new();
+        for name in PILOTS {
+            let saved:Option<String>=self.db.query_row("SELECT report FROM trace_checks WHERE pilot=?",[name],|r|r.get(0)).optional()?;
+            pilots.push(if let Some(s)=saved {serde_json::from_str::<Value>(&s)?}
+                else {json!({"name":name,"messages":0,"gaps":0,"verified":false})});
+        }
+        runtime::publish(&cfg.kb_dir().join("trace-health.json"),&json!({"pilots":pilots}))?;
+        // Only explicitly supplied synthetic fixtures have a Markdown compatibility mirror.
+        if let Some(dir)=&self.legacy {
+            files::fixture_mirror(self.db,dir,&self.days)?;
+        }
+        Ok(())
+    }
 }
 
-fn parse_ts(ts: &str) -> (String, String) {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(ts) { let l = dt.with_timezone(&Local); return (l.format("%Y-%m-%d").to_string(), l.format("%H:%M").to_string()); }
-    if let Ok(n) = NaiveDateTime::parse_from_str(&ts[..19.min(ts.len())], "%Y-%m-%dT%H:%M:%S") { return (n.format("%Y-%m-%d").to_string(), n.format("%H:%M").to_string()); }
-    (util::today_iso(), Local::now().format("%H:%M").to_string())
-}
-
-fn extract_turn(pilot: &str, val: &Value) -> Option<Turn> {
-    let text_blocks = |v: &Value| -> String {
-        v.as_str().map(|s| s.trim().into()).unwrap_or_else(|| v.as_array().map(|a| a.iter().filter_map(|b| (b.get("type").and_then(|t| t.as_str()).unwrap_or("text") == "text").then(|| b.get("text").and_then(|s| s.as_str())).flatten()).collect::<Vec<_>>().join("\n").trim().into()).unwrap_or_default())
+fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fallible<TraceStats>{
+    let filter=if filter=="all" {"all"} else {super::PilotKind::from_str(filter).ok_or("unknown pilot")?.name()};
+    let path=cfg.kb_dir().join("archive-v3.sqlite");
+    let _guard=if dry {None} else {Some(runtime::state_lock(&cfg.kb_dir(),"trace-v3.lock")?)};
+    let db=if dry && path.is_file() {
+        crate::store::open_ro(&path)?
+    } else {
+        let db=if dry {Connection::open_in_memory()?} else {Connection::open(&path)?};
+        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;")?;
+        db.execute_batch(SCHEMA)?;
+        db
     };
-    let (role, text, ts) = match pilot {
-        "claude-code" => {
-            let ty = val.get("type").and_then(|v| v.as_str())?;
-            if (ty != "user" && ty != "assistant") || val.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true) { return None; }
-            (if ty == "user" { "主人" } else { "驾驶员" }, text_blocks(val.pointer("/message/content")?), val.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""))
-        }
-        "codex" => {
-            let p = val.get("payload").unwrap_or(val);
-            let r = p.get("role").and_then(|v| v.as_str()).or_else(|| val.get("role").and_then(|v| v.as_str()))?;
-            if (r != "user" && r != "assistant") || (val.get("type").and_then(|v| v.as_str()) == Some("event_msg") && p.get("type").and_then(|v| v.as_str()) != Some("user_message")) { return None; }
-            (if r == "user" { "主人" } else { "驾驶员" }, text_blocks(p.get("content").or_else(|| p.get("message"))?), val.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""))
-        }
-        "antigravity" => {
-            let r = match val.get("type").and_then(|v| v.as_str())? { "USER_INPUT" => "主人", "PLANNER_RESPONSE" => "驾驶员", _ => return None };
-            (r, val.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().into(), val.get("created_at").and_then(|v| v.as_str()).unwrap_or(""))
-        }
-        _ => return None,
-    };
-    const SKIP: &[&str] = &["<system-reminder", "<task-notification", "<teammate-message", "<local-command-", "<bash-stdout", "<bash-stderr", "<user-prompt-submit-hook", "<command-message", "<persisted-output", "<available-deferred-tools", "[SYSTEM NOTIFICATION", "Stop hook feedback"];
-    if text.is_empty() || SKIP.iter().any(|p| text.starts_with(p)) { return None; }
-    let (day, hhmm) = parse_ts(ts);
-    Some(Turn { day, hhmm, pilot: pilot.into(), role: role.into(), text })
-}
-
-fn collect_jsonl(dir: &Path, depth: usize, pilot: &str, out: &mut Vec<(String, PathBuf)>) {
-    if depth == 0 { return; }
-    for ent in fs::read_dir(dir).ok().into_iter().flatten().flatten() {
-        let p = ent.path();
-        if p.is_dir() { collect_jsonl(&p, depth - 1, pilot, out); }
-        else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") { out.push((pilot.into(), p)); }
-    }
-}
-
-fn file_mentions_repo(path: &Path, needle: &str) -> bool {
-    let Ok(mut f) = File::open(path) else { return false };
-    let mut buf = vec![0u8; 8192];
-    let n = f.read(&mut buf).unwrap_or(0);
-    // The repo name must end there: `base` must not match a sibling copy named `base-wt-x`.
-    let s = String::from_utf8_lossy(&buf[..n]).to_lowercase(); s.match_indices(needle).any(|(i, m)| !s[i + m.len()..].starts_with(|c: char| c == '-' || c == '_' || c.is_alphanumeric()))
-}
-
-fn discover_sources(cfg: &Config, pf: &str) -> Vec<(String, PathBuf)> {
-    if let Ok(extra) = std::env::var("PLUG_TRACE_SOURCES") {
-        return extra.split(';').filter_map(|it| it.split_once('=').map(|(p, path)| (p.trim().into(), PathBuf::from(path.trim())))).collect();
-    }
-    let (home, leaf, mut out) = (util::home_dir(), cfg.root.file_name().unwrap_or_default().to_string_lossy().to_lowercase(), Vec::new());
-    if pf == "all" || pf == "claude-code" {
-        let slug = util::posix_str(&cfg.root).replace(':', "-").replace('/', "-").to_lowercase();
-        for ent in fs::read_dir(home.join(".claude/projects")).ok().into_iter().flatten().flatten() {
-            let n = ent.file_name().to_string_lossy().to_lowercase();
-            if n == slug || n.ends_with(&leaf) { collect_jsonl(&ent.path(), 1, "claude-code", &mut out); }
-        }
-    }
-    if pf == "all" || pf == "codex" {
-        let ch = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
-        let mut c = Vec::new(); collect_jsonl(&ch.join("sessions"), 4, "codex", &mut c);
-        out.extend(c.into_iter().filter(|(_, p)| file_mentions_repo(p, &leaf)));
-    }
-    if pf == "all" || pf == "antigravity" {
-        for ent in fs::read_dir(home.join(".gemini/antigravity/brain")).ok().into_iter().flatten().flatten() {
-            let p = ent.path().join(".system_generated/logs/transcript.jsonl");
-            if p.is_file() && file_mentions_repo(&p, &leaf) { out.push(("antigravity".into(), p)); }
-        }
-    }
-    out
-}
-
-pub fn sync(cfg: &Config, pilot_filter: &str, dry_run: bool) -> Result<TraceStats, String> {
-    let Some(out_dir) = cfg.logs_dir() else { return Err("plug.yaml has no `logs:` directory configured".into()) };
-    let sp = cfg.kb_dir().join("trace_state.json");
-    let mut state: TraceState = fs::read_to_string(&sp).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let (mut by_day, mut stats) = (BTreeMap::<String, Vec<Turn>>::new(), TraceStats::default());
-    for (pilot, path) in discover_sources(cfg, pilot_filter) {
-        let Ok(meta) = fs::metadata(&path) else { continue };
-        let key = util::posix_str(&path);
-        let prev = state.offsets.get(&key).copied().unwrap_or(0);
-        if meta.len() <= prev { continue; }
-        stats.files_scanned += 1;
-        let (Ok(mut fh), mut buf) = (File::open(&path), String::new()) else { continue };
-        if fh.seek(SeekFrom::Start(prev)).is_err() || fh.read_to_string(&mut buf).is_err() { continue; }
-        let last_nl = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        if last_nl == 0 { continue; }
-        for line in buf[..last_nl].lines() {
-            if let Some(t) = serde_json::from_str::<Value>(line).ok().and_then(|v| extract_turn(&pilot, &v)) { by_day.entry(t.day.clone()).or_default().push(t); }
-        }
-        state.offsets.insert(key, prev + last_nl as u64);
-    }
-    if !dry_run && !by_day.is_empty() {
-        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-        let paste_dir = out_dir.join("粘贴");
-        for (day, turns) in &by_day {
-            let df = out_dir.join(format!("{}.md", day));
-            let is_new = !df.exists();
-            let mut fh = OpenOptions::new().create(true).append(true).open(&df).map_err(|e| e.to_string())?;
-            if is_new { let _ = writeln!(fh, "# {} 流水\n", day); }
-            for t in turns {
-                let (masked, n) = mask_sensitive(&t.text);
-                stats.masked_hits += n;
-                let body = if masked.chars().count() > 2000 {
-                    let h = &util::sha256_hex(masked.as_bytes())[..12];
-                    let _ = fs::create_dir_all(&paste_dir);
-                    let _ = util::write_lf(&paste_dir.join(format!("{}.txt", h)), &masked);
-                    format!("{}…\n\n_(长文本全文见 `粘贴/{}.txt`)_", masked.chars().take(400).collect::<String>(), h)
-                } else { masked };
-                let _ = writeln!(fh, "## {} · {} · {}\n\n{}\n", t.hhmm, t.pilot, t.role, body);
-                stats.turns_written += 1;
+    let legacy=fixtures.as_ref().and_then(|_|cfg.logs_dir()).filter(|p|p.file_name().is_some_and(|n|n=="logs"));
+    let mut a=Archive{db:&db,stats:TraceStats::default(),days:BTreeSet::new(),coverage:Coverage::default(),dry,legacy};
+    if !dry {db.execute_batch("BEGIN IMMEDIATE")?}
+    let root=sources::norm(&util::posix_str(root));
+    for pilot in PILOTS {
+        if filter!="all" && filter!=pilot {continue}
+        a.coverage=Coverage::default();
+        if let Some(list)=&fixtures {
+            for (p,f) in list.split(';').filter_map(|pair|pair.split_once('=')) {
+                if super::PilotKind::from_str(p.trim()).is_some_and(|x|x.name()==pilot) {
+                    files::ingest(&mut a,pilot,Path::new(f.trim()),"",None,false)?;
+                }
             }
-            stats.days_touched += 1;
+        } else {
+            sources::native(&mut a,pilot,&root)?;
         }
-        let _ = util::write_lf(&sp, &serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".into()));
-    } else { stats.days_touched = by_day.len(); stats.turns_written = by_day.values().map(Vec::len).sum(); }
-    Ok(stats)
+        a.report(pilot)?;
+    }
+    if !dry {db.execute_batch("COMMIT")?;a.publish(cfg)?;}
+    a.stats.days_touched=a.days.len();
+    Ok(a.stats)
+}
+
+pub fn sync(cfg:&Config,pilot_filter:&str,dry_run:bool)->Result<TraceStats,String>{
+    run(cfg,&cfg.root,pilot_filter,dry_run,std::env::var("PLUG_TRACE_SOURCES").ok()).map_err(|e|e.to_string())
+}
+
+pub fn backfill(cfg:&Config,original_root:&Path,dry_run:bool)->Result<TraceStats,String>{
+    run(cfg,original_root,"all",dry_run,None).map_err(|e|e.to_string())
 }
