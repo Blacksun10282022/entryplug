@@ -685,3 +685,80 @@ fn failed_item_revises_rollout_even_if_the_turn_row_is_missing() {
     assert_eq!(s.turns()[0]["reply_status"], "interrupted");
     assert_eq!(s.turns()[0]["reply"]["status"], "interrupted");
 }
+
+#[test]
+fn claude_mixed_workspaces_resume_at_proven_rows_and_keep_coverage() {
+    let s = Sandbox::new("claude-return");
+    let path = s.claude("mixed");
+    let user = |id:&str, cwd:&Path| json!({"type":"user","sessionId":"mixed","uuid":id,"timestamp":TS,
+        "cwd":cwd,"message":{"content":id}});
+    let assistant = |id:&str| json!({"type":"assistant","sessionId":"mixed","uuid":id,"timestamp":TS,
+        "message":{"content":id,"stop_reason":"end_turn"}});
+    let other = s.home.join("demo_app"); // The native slug for this sibling collides.
+    let report = || {
+        let text = fs::read_to_string(s.root.join(".kb/trace-health.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["pilots"][0].clone()
+    };
+    append(&path,&[
+        user("before",&s.root),user("foreign",&s.root.join("nested-project")),assistant("foreign-reply"),
+        user("returned",&s.root),assistant("back"),user("foreign-again",&other),
+    ]);
+    s.sync();
+    assert_eq!(count(&s,"SELECT count(*) FROM messages"),3);
+    assert_eq!(report()["checked_messages"],3);
+    assert_eq!(report()["verified"],true);
+    assert_eq!(count(&s,"SELECT count(*) FROM trace_sources"),1);
+    append(&path,&[assistant("foreign-after-reopen")]);
+    s.sync();
+    let mut explicit = assistant("new-answer");
+    explicit["cwd"]=json!(s.root);
+    append(&path,&[explicit, user("last",&s.root), assistant("answer")]);
+    s.sync();
+    s.sync();
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body LIKE 'foreign%'"),0);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='new-answer' AND parent_id=''"),1);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages"),6);
+    assert_eq!(report()["checked_messages"],6);
+    assert_eq!(report()["verified"],true);
+    let turns=s.turns();
+    assert_eq!(turns[0]["reply"]["text"],"answer");
+    assert_eq!(turns[1]["reply"]["text"],"back");
+    assert_eq!(turns[2]["reply_status"],"unknown");
+    assert!(turns[2]["reply"].is_null());
+}
+
+#[test]
+fn claude_requires_fresh_workspace_evidence_after_a_foreign_prefix_or_session_change() {
+    let s = Sandbox::new("claude-evidence");
+    let path = s.claude("switches");
+    let row = |id:&str,session:&str|json!({"type":"user","timestamp":TS,"sessionId":session,
+        "uuid":id,"message":{"content":id}});
+    let mut first=row("foreign-first","switches");
+    first["cwd"]=json!(s.home.join("demo_app"));
+    let mut here=row("here","switches");
+    here["cwd"]=json!(s.root);
+    let mut second=row("here-again","another");
+    second["cwd"]=json!(s.root);
+    append(&path,&[first,row("foreign-no-project","switches"),here,row("foreign-state","another")]);
+    s.sync();
+    append(&path,&[row("foreign-resumed","switches"),second,row("valid","another")]);
+    s.sync();
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body LIKE 'foreign%'"),0);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages"),3);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE session='another'"),2);
+}
+
+#[test]
+fn claude_progress_can_revoke_a_project_before_an_implicit_message() {
+    let s=Sandbox::new("claude-progress");
+    let path=s.claude("scope");
+    let local=|id|json!({"uuid":id,"type":"user","timestamp":TS,"cwd":s.root,"message":{"content":id}});
+    append(&path,&[local("a")]);
+    let mut file=fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file,r#"{{"type":"progress","cwd":{}}}"#,json!(s.home.join("another"))).unwrap();
+    drop(file);
+    append(&path,&[json!({"type":"user","timestamp":TS,"message":{"content":"foreign"}}),local("b")]);
+    s.sync();
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='foreign'"),0);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages"),2);
+}

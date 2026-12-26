@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT 
 #[serde(default)]
 struct Cursor {
     offset: u64, anchor:String, line:u64, session:String, turn:String, parent:String,
-    automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String,
+    automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String, outside:bool,
     // An event can precede a richer response item in the same rollout.
     pending:String, last:String, automated_parent:bool,
     // Persist only row IDs and the normalized digest, never unmasked transcripts.

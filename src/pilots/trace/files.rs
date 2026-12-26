@@ -42,7 +42,10 @@ fn next(reader:&mut impl BufRead, pilot:&str, buf:&mut Vec<u8>)->std::io::Result
     buf.clear();
     let mut n=Read::by_ref(reader).take(PREFIX).read_until(b'\n',buf)? as u64;
     if n==0{return Ok((Record::End,0))}
-    let skip=disposable(pilot,buf);
+    // A progress envelope can change workspace or session even though it
+    // contributes no message. Preserve those headers before filtering content.
+    let skip=disposable(pilot,buf) && !(pilot=="claude-code" &&
+        (buf.windows(5).any(|x|x==b"\"cwd\"") || buf.windows(11).any(|x|x==b"\"sessionId\"")));
     if buf.last()!=Some(&b'\n') && !skip {
         n+=Read::by_ref(reader).take(MAX_LINE-PREFIX).read_until(b'\n',buf)? as u64;
     }
@@ -71,8 +74,8 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     let meta=file.metadata()?;
     let length=meta.len();
     let stamp=format!("{:?}",meta.modified().ok());
-    // Older Claude cursors did not prove the workspace before resuming a file.
-    let version=if pilot=="claude-code" {"v3.2"}else{"v3.1"};
+    // Do not share a cursor with older readers that assume a saved offset implies trust.
+    let version=if pilot=="claude-code" {"v3.3"}else{"v3.1"};
     let key=util::sha256_hex(format!("{version}\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
     let mut c=a.cursor(&key)?;
     let mismatch=known.is_some_and(|id|safe_id(id)!=c.session);
@@ -92,19 +95,19 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
-    let mut trusted=same || root.is_empty() || mapped;
+    let mut trusted=(same && !c.outside) || root.is_empty() || mapped;
     let name=safe_id(stem);
     let mut scanned=false;
     loop{
         let (item,n)=next(&mut rd,pilot,&mut buf)?;
         match item {
             Record::End=>break,
-            Record::Incomplete=>{if trusted {a.coverage.partial+=1;}break}
+            Record::Incomplete=>{if trusted || c.seen>0 {a.coverage.partial+=1;}break}
             _=>{c.offset+=n;c.line+=1;}
         }
         let v=match item{
             Record::Json(v)=>v,
-            Record::Malformed=>{c.gaps+=1;continue},
+            Record::Malformed=>{c.gaps+=1;if pilot=="claude-code" && !root.is_empty(){trusted=false;c.begin(String::new());}continue},
             _=>continue
         };
         if pilot=="codex" && v["type"]=="session_meta"{
@@ -122,16 +125,17 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             c.automation|=parse::is_job(parse::field(p,"source")) || parse::is_job(parse::field(p,"thread_source"));
             trusted=true;
         }
-        if pilot=="claude-code" && !root.is_empty() {
-            // Project slugs are lossy. A transcript must first prove its workspace.
-            // Stop without advancing the saved cursor across a foreign boundary.
-            if let Some(cwd)=v["cwd"].as_str().filter(|x|!x.is_empty()) {
-                if sources::norm(cwd)!=root{return Ok(())}
-                trusted=true;
-            } else if v["sessionId"].as_str().is_some_and(|id|!id.is_empty() && safe_id(id)!=c.session) {
-                trusted=false;
+        if pilot=="claude-code" {
+            let id=parse::field(&v,"sessionId");
+            let switched=!id.is_empty() && safe_id(id)!=c.session;
+            // A lossy slug only selects a candidate. A foreign row revokes
+            // inheritance, even across restarts, until a new exact match.
+            if !root.is_empty() {
+                trusted=v["cwd"].as_str().filter(|s|!s.is_empty())
+                    .map_or(trusted && !switched,|cwd|sources::norm(cwd)==root);
+                if !trusted {c.begin(String::new());continue}
             }
-            if !trusted {continue}
+            if switched {c.session=safe_id(id);c.begin(String::new());}
         }
         if !trusted {
             if pilot=="antigravity" && sources::agy_metadata(&v,root){
@@ -141,14 +145,11 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             else {return Ok(())}
         }
         if !scanned {a.stats.files_scanned+=1;scanned=true;}
-        if pilot=="claude-code"{
-            let id=parse::field(&v,"sessionId");
-            if !id.is_empty() && safe_id(id)!=c.session {c.session=safe_id(id);c.begin(String::new());}
-        }
         let locator=format!("{name}.jsonl#L{}",c.line);
         parse::consume(a,pilot,&mut c,&v,&locator)?;
     }
-    if !trusted {return Ok(())}
+    if !trusted && c.seen==0 {return Ok(())}
+    c.outside=!trusted;
     drop(rd);
     let after=file.metadata()?;
     if after.len()<length || (after.len()==length && after.modified().ok()!=meta.modified().ok()) {
