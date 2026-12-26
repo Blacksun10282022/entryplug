@@ -1,9 +1,10 @@
-# extras · where connector side-scripts live
+# Optional tools
 
-Transcription (bilibili → text), a WeChat export, pulling text out of a pdf or epub: connectors go here. They are
-side-scripts — run one when you want to. They do not count towards the machine's line budget, they are not
-tested, and `plug` never calls them. All they produce is text files you drop into the content repo's
-`corpus/raw/` or `materials/`; being in the index is not the same as being equipment.
+- [Semantic retrieval](semantic/README.md) provides the local Python worker for vector indexing and
+  semantic queries. Configure trusted absolute paths outside the content project. The Rust binary
+  launches the worker on demand. Default keyword search runs without Python or model weights.
+- [Benchmarks](bench/README.md) measure command and hook latency in disposable examples.
+  Run these scripts separately.
 
-Empty in this version. A connector's config (accounts, cookies, paths) is never committed —
-`tests/test_no_leak.py` catches it.
+Keep local credentials, machine paths and model weights out of Git. The repository hygiene checks
+live in `tests/ratchets_and_noleak.rs`. The worker has its own tests in `semantic/test_encoder.py`.

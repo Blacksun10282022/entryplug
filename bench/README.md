@@ -20,8 +20,9 @@ the lecture transcript) and the tools layer (all ten dictionary entries and all 
 comment names the angle it tests: verbatim term, synonym rewrite, concept without the original word, cross-chapter,
 an English gloss reaching the Chinese corpus, a described situation reaching a playbook. Measured on the example
 equipment (2026-09-05): overall recall@10 0.98, Chinese 0.96, English 1.00; the single miss is the deliberate
-homophone typo, kept on purpose. `tests/test_eval_goldset.py` holds this in CI with a floor of 0.93 — the measured
-0.98 minus a 0.05 margin — plus a separate assertion that Chinese recall is never zero.
+homophone typo, kept on purpose. In `tests/integration.rs`, the test
+`c0_to_c4_full_acceptance_on_example_tool` requires a successful evaluation and accepts overall
+recall@10 of 0.96, 0.98 or 1.00 on these 50 cases. The evaluator fails if Chinese recall drops to zero.
 
 ## Gold set yaml format
 
