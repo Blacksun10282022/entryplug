@@ -90,6 +90,13 @@ fn catchup_preserves_short_choice_and_distinguishes_missing_reply(){
     b.ok(&["index"]);
     assert_eq!(b.db().query_row("SELECT count(*) FROM passage_text WHERE body LIKE '%early%'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     fs::write(b.0.join(".plug-off"),"").unwrap();
+    let off=b.json(&["status","--json"]);
+    assert_eq!(off["plug_off"],true);
+    let index=&off["layers"][0];
+    assert_eq!(index["ok"],true);
+    assert!(index["detail"].as_str().unwrap().contains("search disabled"));
+    assert!(!off["panel"].as_str().unwrap().contains("query failed"));
+    assert!(off["due_line"].is_null() && off["review_line"].is_null());
     assert!(!b.call(&["catchup"]).status.success());
     assert!(!b.call(&["search","A"]).status.success());
 }

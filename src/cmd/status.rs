@@ -28,6 +28,8 @@ fn check_index(cfg: &Config) -> (bool, String, bool) {
     if !ip.is_file() { return (false, format!("{} missing — nothing can be searched", cfg.index_rel), false); }
     let con = match store::open_ro(&ip) { Ok(c) => c, Err(e) => return (false, format!("{} unreadable ({})", cfg.index_rel, e), false) };
     if !store::is_v2_schema(&con) { return (false, format!("{} needs schema v{} (run plug index --full)", cfg.index_rel, store::SCHEMA_VERSION), false); }
+    // Withdrawal disables content probes, not the file and schema checks above.
+    if cfg.plug_off() { return (true, format!("{} present, search disabled (.plug-off)", cfg.index_rel), true); }
     let docs: i64 = con.query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='docs_count'", [], |r| r.get(0)).unwrap_or(0);
     let t0 = Instant::now();
     if let Err(e) = search::search(cfg, &SearchOpts { queries: vec!["entryplug".into()], scope: "all".into(), k: 3, check_stale: false, ..Default::default() }) {
