@@ -686,3 +686,48 @@ fn unverified_previews_and_detached_books_cannot_survive_in_a_running_mcp() {
     drop(process.stdin.take());
     assert!(process.wait().unwrap().success());
 }
+
+#[test]
+fn scoped_search_rechecks_permissions_and_only_warns_about_the_requested_scope() {
+    use std::io::{BufRead,BufReader};
+    let l=Lab::new();
+    let config="corpus:\n  - path: corpus/clean\n    tool: demo\n    sub: clean";
+    l.cfg(config);
+    let note="corpus/clean/disguised.md";
+    l.write(note,"---\nkind: memory:verified\ntitle: disguised\n---\nscopedcanary\n");
+    l.write("self/memory/real.md","---\nstatus: verified\n---\nscopedcanary\n");
+    l.write("self/records/first.md","---\nkind: note\n---\nscopedcanary\n");
+    l.write("self/records/second.md","---\nkind: note\n---\nscopedcanary\n");
+    l.index();
+    let mut process=Command::new(env!("CARGO_BIN_EXE_plug")).current_dir(&l.0).env_remove("PLUG_ROOT")
+        .arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out=BufReader::new(process.stdout.take().unwrap());
+    let mut check=|scope:&str,expected:u64,stale:bool| {
+        let req=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search",
+            "arguments":{"query":"scopedcanary","scope":scope,"format":"json"}}});
+        writeln!(process.stdin.as_mut().unwrap(),"{req}").unwrap();
+        let mut line=String::new();
+        out.read_line(&mut line).unwrap();
+        let response:Value=serde_json::from_str(&line).unwrap();
+        let data:Value=serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["total"],expected,"{scope} {line}");
+        assert_eq!(data["stale"].is_string(),stale,"{scope} {line}");
+        let cli=l.json(&["search","scopedcanary","--scope",scope,"--json"]);
+        assert_eq!(cli["rows"],data["rows"]);
+        assert_eq!(cli["stale"],data["stale"]);
+    };
+    check("memory",1,false);
+    check("tools",3,false);
+    check("all",4,false);
+    fs::remove_file(l.0.join(note)).unwrap();
+    check("memory",1,false);
+    check("tools",3,false);
+    check("corpus",0,true);
+    check("all",3,true);
+    fs::remove_file(l.0.join("self/records/first.md")).unwrap();
+    l.write("self/records/second.md","redacted");
+    l.cfg(&format!("{config}\nexclude: ['self/memory/**']"));
+    for scope in ["tools","tools,logs","memory","all"] {check(scope,0,true);}
+    drop(process.stdin.take());
+    assert!(process.wait().unwrap().success());
+}

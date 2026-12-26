@@ -26,48 +26,55 @@ pub struct SearchResult {
 
 fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_row("SELECT value FROM meta WHERE key='aliases'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
 
-// Check freshness and revocations in one walk. The index is never mutated during search.
-pub(crate) fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
-    projection_state(con, store::index::walk_indexable(cfg))
+// A search reports freshness for its own scope. Global status calls this with "all".
+// Admit only sources confirmed by this request's walk. Skipping a directory must
+// never make its indexed rows implicitly eligible, even if a document forged its kind.
+pub(crate) fn source_state(cfg: &Config, con: &Connection, scope:&str) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+    projection_state(con, store::index::scoped_files(cfg,scope),scope)
 }
 
-fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>,scope:&str) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
     let mut live: HashMap<_,_> = files.into_iter().map(|f| (f.rel.clone(), f)).collect();
-    let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1,sub FROM files WHERE area!='archive'")?;
+    let area=match scope {
+        "memory"=>"area='memory'", "logs"=>"area='log'", "proposals"=>"area='proposal'", "corpus"=>"area='corpus'",
+        "tools"=>"area NOT IN ('log','proposal','corpus')", "tools,logs"=>"area NOT IN ('proposal','corpus')", _=>"1",
+    };
+    let mut stmt = con.prepare(&format!("SELECT file,mtime_ns,size,sha1,sub FROM files WHERE area!='archive' AND {area}"))?;
     let mut rows = stmt.query([])?;
-    let mut hidden = HashSet::new();
+    let mut visible = HashSet::new();
+    let mut changes=0;
     while let Some(row) = rows.next()? {
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
         if let Some(source) = live.remove(&file) {
-            if source.area=="log" && row.get::<_,String>(4)?.trim_end_matches('?')!=source.sub {hidden.insert(file);continue;}
-            if (source.mtime_ns,source.size)==info { continue; }
+            if source.area=="log" && row.get::<_,String>(4)?.trim_end_matches('?')!=source.sub {changes+=1;continue;}
+            if (source.mtime_ns,source.size)==info { visible.insert(file);continue; }
             let digest: String = row.get(3)?;
-            if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) { continue; }
+            if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) {visible.insert(file);continue; }
         }
-        hidden.insert(file);
+        changes+=1;
     }
-    let changes = hidden.len() + live.len();
+    changes+=live.len();
     let stale = if !store::is_v2_schema(con) { Some("older schema (needs rebuild)".into()) }
         else { (changes>0).then(||format!("{changes} file(s) changed/removed since last index")) };
-    Ok((hidden,stale))
+    Ok((visible,stale))
 }
 
 struct Visibility<'a> {
-    cfg: &'a Config, hidden: HashSet<String>, archive: Option<Connection>,
+    cfg: &'a Config, visible: HashSet<String>, archive: Option<Connection>,
     archive_stale: std::cell::Cell<bool>,
     spills: std::cell::RefCell<HashMap<String,bool>>,
 }
 impl<'a> Visibility<'a> {
-    fn new(cfg: &'a Config, hidden: HashSet<String>, scope: &str) -> Self {
+    fn new(cfg: &'a Config, visible: HashSet<String>, scope: &str) -> Self {
         let archive = if matches!(scope,"logs"|"all"|"tools,logs") {
             cfg.readable_archive().ok().and_then(|p| store::open_ro(&p).ok())
                 .filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok())
         } else { None };
-        Self { cfg, hidden, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
+        Self { cfg, visible, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
     }
     fn allows(&self, file: &str) -> bool {
-        (self.hidden.is_empty() || !self.hidden.contains(file)) &&
+        (self.visible.contains(file) || self.archive.is_some() && file.starts_with("archive-v3/") && file.ends_with(".md")) &&
             (self.cfg.exclude_res.is_empty() || !self.cfg.is_excluded(file))
     }
     // Do this only for competitive candidates, before taking a slot. An archive deletion,
@@ -94,7 +101,7 @@ impl<'a> Visibility<'a> {
 
 fn filters(sql: &mut String, vals: &mut Vec<SqlVal>, opts: &SearchOpts, is_books: bool) {
     if !is_books {
-        if opts.scope == "memory" { sql.push_str(" AND (c.kind = 'memory' OR c.kind LIKE 'memory:%')"); }
+        if opts.scope == "memory" { sql.push_str(" AND c.scope='tools' AND c.file IN (SELECT file FROM files WHERE area='memory')"); }
         else if opts.scope == "tools,logs" { sql.push_str(" AND c.scope IN ('tools','logs')"); }
         else if opts.scope != "all" { sql.push_str(" AND c.scope = ?"); vals.push(SqlVal::Text(opts.scope.clone())); }
         if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '') AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy','log:duplicate')"); }
@@ -131,9 +138,7 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
     else { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) * (CASE WHEN c.scope='tools' AND c.kind IN ('memory:verified','memory:caution','rules','manual') THEN 1.35 WHEN c.scope='tools' AND (c.kind='memory' OR c.kind LIKE 'memory:%') THEN 1.20 ELSE 1.0 END) * (CASE WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-30 days') THEN 1.10 WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-90 days') THEN 1.04 ELSE 1.0 END) LIMIT ?"); }
     // A revoked native row, detached book or missing legacy spill must not spend
     // one of the available slots. Stream as far as the first N permitted matches.
-    let post_filter = is_books || matches!(opts.scope.as_str(),"all"|"logs"|"tools,logs")
-        || !access.hidden.is_empty() || !access.cfg.exclude_res.is_empty();
-    vals.push(SqlVal::Integer(if post_filter { -1 } else { limit as i64 }));
+    vals.push(SqlVal::Integer(-1));
 
     let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
     let mut hits=Vec::new();
@@ -164,20 +169,20 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     for con in state_con.iter().chain(&books_con) {
         con.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|_|"cannot open search snapshot")?;
     }
-    let (hidden,mut stale)=match &state_con {
-        Some(con)=>source_state(cfg,con).map_err(|_|"cannot check current source permissions")?,
+    let (visible,mut stale)=match &state_con {
+        Some(con)=>source_state(cfg,con,&opts.scope).map_err(|_|"cannot check current source permissions")?,
         None=>Default::default(),
     };
-    let (book_hidden,book_warning)=match &books_con {
-        Some(con)=>projection_state(con,crate::config::walk_books(cfg)).map_err(|_|"cannot check current book permissions")?,
+    let (book_visible,book_warning)=match &books_con {
+        Some(con)=>projection_state(con,crate::config::walk_books(cfg),"books").map_err(|_|"cannot check current book permissions")?,
         None if opts.scope=="all" && !cfg.books.is_empty()=>(HashSet::new(),Some("index missing".into())),
         None=>Default::default(),
     };
     if let Some(reason)=book_warning {
         stale=Some(format!("{}books: {reason}",stale.map(|s|format!("{s}, ")).unwrap_or_default()));
     }
-    let access=Visibility::new(cfg,hidden,&opts.scope);
-    let books_access=Visibility::new(cfg,book_hidden,"books");
+    let access=Visibility::new(cfg,visible,&opts.scope);
+    let books_access=Visibility::new(cfg,book_visible,"books");
     let aliases = state_con.as_ref().map(load_aliases).unwrap_or_else(|| store::open_ro(&cfg.index_path()).ok().map(|c| load_aliases(&c)).unwrap_or_default());
 
     let mut fallback = None;

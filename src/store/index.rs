@@ -304,13 +304,11 @@ fn target_visible(cfg:&Config,fm:&shapes::Fm) -> bool {
     !cfg.is_excluded(&target) && !config::canonical_rel_inside(&cfg.root,&target).is_some_and(|p|cfg.is_excluded(&p))
 }
 
-pub(crate) fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
+pub(crate) fn walk_indexable(cfg:&Config)->Vec<WalkFile> {scoped_files(cfg,"all")}
+pub(super) fn scoped_files(cfg:&Config,scope:&str)->Vec<WalkFile> {
     let off=cfg.plug_off();
-    dedup_corpus(config::walk(cfg).into_iter().filter(|f|match f.area.as_str(){
-        "checks"=>false,
-        "proposal"=>f.sub=="pending" && proposal_visible(cfg,&f.path),
-        "log"=>!off && (cfg.exclude_res.is_empty() || !cfg.is_excluded(&cfg.rel(&f.path))),
-        _=>true,
+    dedup_corpus(config::walk_scoped(cfg,Some(scope)).into_iter().filter(|f|match f.area.as_str(){
+        "proposal"=>proposal_visible(cfg,&f.path), "log"=>!off, _=>true,
     }).collect())
 }
 
@@ -557,5 +555,5 @@ pub fn stale_lag(cfg: &Config) -> Option<String> {
     let con = store::open_ro(&cfg.index_path()).ok()?;
     if !store::is_v2_schema(&con) { return Some("older schema (needs rebuild)".into()); }
     if !stale_spills(cfg,&con).is_ok_and(|stale|stale.is_empty()) {return Some("legacy attachment changed or unavailable".into());}
-    store::search::source_state(cfg,&con).ok()?.1
+    store::search::source_state(cfg,&con,"all").ok()?.1
 }
