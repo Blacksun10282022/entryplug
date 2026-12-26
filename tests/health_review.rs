@@ -6,10 +6,14 @@ use std::{fs, path::PathBuf, process::Command};
 struct Repo(PathBuf);
 impl Repo {
     fn new(config: &str) -> Self {
+        // A single Windows clock tick may be shared by concurrent test threads.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "ep3-review-{}-{}",
+            "ep3-review-{}-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
         for dir in [".kb", "self/records", "daily"] {
