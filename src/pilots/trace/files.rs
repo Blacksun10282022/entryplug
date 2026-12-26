@@ -66,7 +66,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     let length=meta.len();
     let stamp=format!("{:?}",meta.modified().ok());
     // Do not share a cursor with older readers that assume a saved offset implies trust.
-    let version=if pilot=="claude-code" {"v3.4"}else{"v3.1"};
+    let version=if pilot=="claude-code" {"v3.5"}else{"v3.1"};
     let key=util::sha256_hex(format!("{version}\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
     let mut c=a.cursor(&key)?;
     let mismatch=known.is_some_and(|id|safe_id(id)!=c.session);
@@ -87,8 +87,8 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
     let mut trusted=if same {!c.outside} else {root.is_empty() || mapped};
-    let mut links=Links::new(&key)?;
-    if pilot=="claude-code" && !same {links.reset(a)?;}
+    let links=Links(hex::decode(&key)?);
+    if pilot=="claude-code" {links.begin(a,same,c.segment)?;}
     let name=safe_id(stem);
     let mut scanned=false;
     loop{
@@ -143,7 +143,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
         if !scanned {a.stats.files_scanned+=1;scanned=true;}
     }
     if !trusted && c.seen==0 {
-        if pilot=="claude-code"{links.reset(a)?;}
+        if pilot=="claude-code"{links.begin(a,false,c.segment)?;}
         return Ok(())
     }
     c.outside=!trusted;

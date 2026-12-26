@@ -976,18 +976,208 @@ fn claude_late_automated_tool_chain_survives_restarts_without_taking_the_active_
     assert_eq!(s.turns()[0]["reply"]["text"],"answer");
 }
 
+fn claude_node(s:&Sandbox, file:&str, name:&str, kind:&str, parent:&str) -> Value {
+    let mut v=json!({"type":kind,"uuid":name,"sessionId":file,"timestamp":TS,"cwd":s.root});
+    if !parent.is_empty() {v["parentUuid"]=json!(parent);}
+    if matches!(kind,"user"|"assistant") {
+        v["message"]=json!({"content":format!("{file}{name}"),"stop_reason":"end_turn"});
+    }
+    v
+}
+
 #[test]
-fn old_preview_requires_isolated_rebuild_before_writing() {
-    let s=Sandbox::new("preview-boundary");
-    agy_files(&s,"alpha",&s.root);
+fn claude_unordered_chains_converge_with_one_pass_and_after_restart() {
+    let mut baseline=None;
+    for order in ["UYXVTRC","UXYVTRC","UX|YVTRC","UXVTRC|Y","UVR|T|X|Y"] {
+        let s=Sandbox::new("converge");
+        let path=s.claude("main");
+        let mut detached=None;
+        for epoch in order.split('|') {
+            for name in epoch.chars() {
+                let (kind,parent)=match name {
+                    'U'|'V'=>("user",""),'Y'=>("attachment","U"),'X'=>("attachment","Y"),
+                    'T'=>("user","X"),'R'=>("assistant","T"),'C'=>("assistant",""),_=>unreachable!()
+                };
+                let mut row=claude_node(&s,"main",&name.to_string(),kind,parent);
+                if name=='T' {
+                    row.as_object_mut().unwrap().remove("cwd");
+                    row["message"]["content"]=json!([{"type":"tool_result","content":"ignored"}]);
+                }
+                append(&path,&[row]);
+            }
+            s.sync();
+            if let Ok(id)=s.db().query_row("SELECT id FROM messages WHERE body='mainR' AND kind='unattributed'
+                AND parent_id='' AND turn_id=''",[],|r|r.get::<_,String>(0)) {
+                assert!(s.run(&["catchup","--id",&id,"--json","--full"]).contains("mainR"));
+                assert!(!s.turns().to_string().contains("mainR"));
+                detached=Some(id);
+            }
+        }
+        assert!(s.sync().contains("0 turns"));
+        let turns=s.turns();
+        assert_eq!(turns[0]["message"]["text"],"mainV");
+        assert_eq!(turns[1]["reply"]["text"],"mainR","{order}");
+        if let Some(id)=detached {assert_eq!(turns[1]["reply"]["id"],id);}
+        assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='mainT'"),0);
+        if !order.contains('C') {continue}
+        assert_eq!(turns[0]["reply"]["text"],"mainC");
+        assert_eq!(turns, *baseline.get_or_insert_with(||turns.clone()),"{order}");
+    }
+}
+
+#[test]
+fn claude_late_child_excludes_linked_local_prompts_but_keeps_independent_roots() {
+    let s=Sandbox::new("child-prompt");
+    for name in ["ordered","delayed","after","active"] {
+        let p=s.claude(name);
+        let node=|id,kind,parent|claude_node(&s,name,id,kind,parent);
+        let mut y=node("Y","attachment","");
+        y["isSidechain"]=json!(true);
+        append(&p,&[node("U","user","")]);
+        if name=="ordered" {append(&p,&[y.clone()]);}
+        append(&p,&[node("X","user","Y")]);
+        if name=="active" {append(&p,&[node("R","assistant","")]);continue}
+        if name=="delayed" {append(&p,&[y]);}
+        append(&p,&[node("R","assistant","X"),node("V","user",""),node("C","assistant","V")]);
+    }
     s.sync();
-    s.db().execute("DROP TABLE trace_links",[]).unwrap();
+    let mut y=claude_node(&s,"after","Y","attachment","");
+    y["isSidechain"]=json!(true);
+    append(&s.claude("after"),&[y]);
+    let mut y=claude_node(&s,"active","Y","attachment","");
+    y["isSidechain"]=json!(true);
+    append(&s.claude("active"),&[y,claude_node(&s,"active","I","assistant","")]);
+    let mut fresh=claude_node(&s,"active","Z","user","laterchild");
+    fresh["sessionId"]=json!("independent");
+    let mut child=claude_node(&s,"active","laterchild","attachment","");
+    child["isSidechain"]=json!(true);
+    append(&s.claude("active"),&[fresh,child]);
+    s.sync();
+    let seen:Vec<String>=s.db().prepare("SELECT body FROM messages WHERE body GLOB '*[XR]' ORDER BY body")
+        .unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert!(seen.is_empty(),"{seen:?}");
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE role='user'"),8);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='activeZ' AND session='independent'"),1);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages a JOIN messages u ON a.parent_id=u.id
+        WHERE a.body='activeI' AND u.body='activeU'"),1);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages a JOIN messages u ON a.parent_id=u.id
+        WHERE a.body=a.session||'C' AND u.body=a.session||'V'"),3);
+}
+
+#[test]
+fn claude_long_reversed_chain_resolves_without_a_depth_cutoff() {
+    let s=Sandbox::new("long");
+    let p=s.claude("long");
+    let mut rows=vec![claude_node(&s,"long","U","user",""),claude_node(&s,"long","R","assistant","0")];
+    for i in 0..4096 {
+        rows.push(claude_node(&s,"long",&i.to_string(),"attachment",&(i+1).to_string()));
+    }
+    append(&p,&rows);
+    s.sync();
+    append(&p,&[claude_node(&s,"long","4096","attachment","U")]);
+    s.sync();
+    assert_eq!(s.turns()[0]["reply"]["text"],"longR");
+    assert_eq!(count(&s,"SELECT count(*) FROM trace_links WHERE kind='pending'"),0);
+}
+
+#[test]
+fn claude_pending_branches_require_unique_local_evidence_and_exclude_late_children() {
+    let s=Sandbox::new("pending");
+    let names=["absent","loop","fork","conflict","conflictafter","outside","switch","otherfile","badrow",
+        "child","childafter","automatic","replay"];
+    for name in names {
+        let node=|id,kind,parent|claude_node(&s,name,id,kind,parent);
+        let p=s.claude(name);
+        let mut u=node("U","user","");
+        if name=="automatic" {u["rowSource"]=json!("automation");}
+        append(&p,&[u,node("X","attachment","Y")]);
+        if name=="conflictafter" {append(&p,&[node("Y","attachment","U")]);}
+        if matches!(name,"childafter"|"conflictafter"|"automatic") {append(&p,&[node("R","assistant","X")]);}
+    }
+    s.sync();
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='childafterR' AND kind='unattributed'"),1);
+    for name in names {
+        let node=|id,kind,parent|claude_node(&s,name,id,kind,parent);
+        let p=s.claude(name);
+        let mut y=node("Y","attachment","U");
+        match name {
+            "child"|"childafter"=>y["isSidechain"]=json!(true),
+            "loop"=>y["parentUuid"]=json!("X"),
+            "outside"=>y["cwd"]=json!(s.home),
+            "switch"=>y["sessionId"]=json!("elsewhere"),
+            "otherfile"=>append(&s.claude("unrelated"),&[y.clone()]),
+            "badrow"=>writeln!(fs::OpenOptions::new().append(true).open(&p).unwrap(),"{{broken").unwrap(),
+            _=>{}
+        }
+        if !matches!(name,"absent"|"otherfile"|"conflictafter") {append(&p,&[y.clone()]);}
+        if name=="replay" {append(&p,&[y]);}
+        if matches!(name,"fork"|"conflict"|"conflictafter") {append(&p,&[node("V","user","")]);}
+        if name.starts_with("conflict") {append(&p,&[node("Y","attachment","V"),node("Y","attachment","U")]);}
+        if !matches!(name,"childafter"|"conflictafter"|"automatic") {append(&p,&[node("R","assistant","X")]);}
+    }
+    let original=fs::read(s.claude("childafter")).unwrap();
     let archive=s.root.join(".kb/archive-v3.sqlite");
     let before=fs::read(&archive).unwrap();
-    for args in [&["trace","sync"][..], &["trace","sync","--dry-run"]] {
-        let result=s.command(args).output().unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("fresh workspace"));
-        assert_eq!(fs::read(&archive).unwrap(),before);
+    s.run(&["trace","sync","--dry-run"]);
+    assert_eq!(fs::read(&archive).unwrap(),before);
+    s.sync();
+    assert_eq!(fs::read(s.claude("childafter")).unwrap(),original);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body IN ('childR','childafterR')"),0);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages a JOIN messages p ON a.parent_id=p.id AND a.turn_id=p.id
+        WHERE a.body IN ('forkR','replayR','automaticR') AND p.body=a.session||'U' AND
+        a.kind=CASE WHEN a.session='automatic' THEN 'automation' ELSE 'final' END"),3);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE kind='unattributed' AND parent_id='' AND turn_id=''"),8);
+    s.run(&["index"]);
+    for text in ["loopR","absentR","conflictafterR","childafterR","automaticR"] {
+        let result:Value=serde_json::from_str(&s.run(&["search",text,"--scope","logs","--json"])).unwrap();
+        assert_eq!(result["total"],0,"{text}");
+    }
+    assert!(s.sync().contains("0 turns"));
+}
+
+fn simulate_old_links(s:&Sandbox, empty:bool) {
+    s.db().execute("DROP TABLE trace_links",[]).unwrap();
+    if empty {
+        s.db().execute("CREATE TABLE trace_links(source BLOB,node BLOB,segment INTEGER,owner BLOB,kind TEXT NOT NULL,
+            PRIMARY KEY(source,node)) WITHOUT ROWID",[]).unwrap();
+    }
+}
+
+#[test]
+fn codex_only_preview_can_add_claude_links_without_losing_messages() {
+    for empty in [true,false] {
+        let s=Sandbox::new("codex-only");
+        append(&s.rollout(),&[start("a"),event("user_message","preserved")]);
+        s.sync();
+        let original=s.turns()[0]["message"]["id"].clone();
+        simulate_old_links(&s,empty);
+        append(&s.claude("new"),&[claude_node(&s,"new","Q","user",""),claude_node(&s,"new","R","assistant","Q")]);
+        s.run(&["trace","sync","--dry-run"]);
+        assert_eq!(count(&s,"SELECT count(*) FROM pragma_table_info('trace_links') WHERE name='parent'"),0);
+        s.sync();
+        assert_eq!(count(&s,"SELECT count(*) FROM messages"),3);
+        assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='newR' AND kind='final'"),1);
+        assert!(s.run(&["catchup","--id",original.as_str().unwrap(),"--json","--full"]).contains("preserved"));
+    }
+}
+
+#[test]
+fn old_preview_requires_isolated_rebuild_before_writing() {
+    for fixture in ["no-table","old-table","old-links-only"] {
+        let s=Sandbox::new("preview-boundary");
+        if fixture!="old-links-only" {agy_files(&s,"alpha",&s.root);}
+        s.sync();
+        simulate_old_links(&s,fixture!="no-table");
+        if fixture=="old-links-only" {
+            s.db().execute("INSERT INTO trace_links VALUES(zeroblob(32),zeroblob(32),0,NULL,'child')",[]).unwrap();
+        }
+        let archive=s.root.join(".kb/archive-v3.sqlite");
+        let before=fs::read(&archive).unwrap();
+        for args in [&["trace","sync"][..], &["trace","sync","--dry-run"]] {
+            let result=s.command(args).output().unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("fresh workspace"));
+            assert_eq!(fs::read(&archive).unwrap(),before);
+        }
     }
 }

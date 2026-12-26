@@ -32,8 +32,6 @@ CREATE INDEX IF NOT EXISTS message_at ON messages(at,id);
 CREATE INDEX IF NOT EXISTS by_turn ON messages(pilot,session,turn_id);
 CREATE TABLE IF NOT EXISTS trace_interruptions(parent_id TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_sources(key TEXT PRIMARY KEY,cursor TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS trace_links(source BLOB, node BLOB, segment INTEGER, owner BLOB, kind TEXT NOT NULL,
-  PRIMARY KEY(source,node)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT NULL);";
 
 #[derive(Default,Serialize,Deserialize)]
@@ -45,10 +43,14 @@ struct Cursor {
     pending:String, last:String, automated_parent:bool,
     // Persist only row IDs and the normalized digest, never unmasked transcripts.
     mirrors:std::collections::VecDeque<Vec<String>>,
+    // Keep the active Claude node digest for implicit continuations. Only
+    // rows inserted here may be withdrawn when an ancestor proves to be a child.
+    active_node:Option<[u8;32]>,
+    #[serde(skip)] reply:Option<(String,&'static str)>,
 }
 impl Cursor {
     fn begin(&mut self,turn:String){
-        self.turn=turn;self.parent.clear();self.automated_parent=false;self.mirrors.clear();
+        self.turn=turn;self.parent.clear();self.automated_parent=false;self.active_node=None;self.mirrors.clear();
     }
 }
 #[derive(Default)]
@@ -135,6 +137,7 @@ impl Archive<'_> {
                 .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
         if added {
+            if pilot=="claude-code" {c.reply=Some((id.clone(),if row.role=="assistant"{row.kind}else{"root"}));}
             if !self.dry && self.legacy.is_some(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;
@@ -198,11 +201,14 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
     let _guard=if dry {None} else {Some(runtime::state_lock(&cfg.kb_dir(),"trace-v3.lock")?)};
     // Old preview archives may contain misattributed messages. Replaying just
     // their cursors cannot remove those rows. Check before any writable open.
+    let mut upgrade_links=false;
     if path.is_file() {
         let saved=crate::store::open_ro(&path)?;
         let old:bool=saved.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='messages')
-            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trace_links')",[],|r|r.get(0))?;
-        if old && saved.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE pilot IN ('claude-code','antigravity'))",[],|r|r.get::<_,bool>(0))? {
+            AND (SELECT count(*) FROM pragma_table_info('trace_links') WHERE name IN ('parent','reply','phase'))<>3",[],|r|r.get(0))?;
+        upgrade_links=old && saved.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trace_links')",[],|r|r.get(0))?;
+        let stale_links=upgrade_links && saved.query_row("SELECT EXISTS(SELECT 1 FROM trace_links)",[],|r|r.get(0))?;
+        if stale_links || old && saved.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE pilot IN ('claude-code','antigravity'))",[],|r|r.get::<_,bool>(0))? {
             return Err("unverified preview archive; keep it intact and run trace backfill --from <original-project-root> in a fresh workspace".into())
         }
     }
@@ -218,8 +224,11 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
     let mut a=Archive{db:&db,stats:TraceStats::default(),days:BTreeSet::new(),coverage:Coverage::default(),dry,fixture:fixtures.is_some(),legacy};
     if !dry {
         db.execute_batch("BEGIN IMMEDIATE")?;
+        if upgrade_links {db.execute_batch("ALTER TABLE trace_links ADD COLUMN parent BLOB;
+            ALTER TABLE trace_links ADD COLUMN reply TEXT; ALTER TABLE trace_links ADD COLUMN phase TEXT;")?;}
         if a.legacy.is_some(){db.execute_batch("CREATE TEMP TABLE mirrored(id TEXT PRIMARY KEY)")?;}
     }
+    lineage::prepare(&db,dry)?;
     let root=sources::norm(&util::posix_str(root));
     for pilot in PILOTS {
         if filter!="all" && filter!=pilot {continue}
