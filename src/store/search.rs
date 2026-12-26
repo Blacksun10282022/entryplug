@@ -90,7 +90,7 @@ impl<'a> Visibility<'a> {
         let Some(id) = file.strip_prefix("archive-v3/").and_then(|s|s.strip_suffix(".md")) else { return true; };
         let ok = self.archive.as_ref().and_then(|db| {
             let mut st = db.prepare_cached("SELECT at||' · '||pilot||' · '||role||' · '||kind||' ['||status||']'||char(10)||body
-                FROM messages WHERE id=? AND role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation') AND body<>''").ok()?;
+                FROM messages WHERE id=? AND role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation','unattributed') AND body<>''").ok()?;
             st.query_row([id], |r| r.get::<_,String>(0)).ok()
         }).is_some_and(|text| crate::util::sha1_hex(text.as_bytes())==digest);
         if !ok { self.archive_stale.set(true); }

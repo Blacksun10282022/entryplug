@@ -716,7 +716,17 @@ fn claude_mixed_workspaces_resume_at_proven_rows_and_keep_coverage() {
     s.sync();
     s.sync();
     assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body LIKE 'foreign%'"),0);
-    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='new-answer' AND parent_id=''"),1);
+    // An explicit stop can be preserved without inventing an owner or a
+    // verified automated source. Direct ID lookup remains available.
+    let orphan:String=s.db().query_row("SELECT id FROM messages WHERE body='new-answer'
+        AND parent_id='' AND kind='unattributed' AND status='complete'",[],|r|r.get(0)).unwrap();
+    let direct:Value=serde_json::from_str(&s.run(&["catchup","--id",&orphan,"--json","--full"])).unwrap();
+    assert_eq!(direct["turns"][0]["message"]["text"], "new-answer");
+    assert_eq!(direct["turns"][0]["message"]["role"], "assistant");
+    s.run(&["index"]);
+    let logs:Value=serde_json::from_str(&s.run(&["search","answer","--scope","logs","--json"])).unwrap();
+    assert_eq!(logs["rows"].as_array().unwrap().len(),1);
+    assert!(!logs.to_string().contains(&orphan));
     assert_eq!(count(&s,"SELECT count(*) FROM messages"),6);
     assert_eq!(report()["checked_messages"],6);
     assert_eq!(report()["verified"],true);

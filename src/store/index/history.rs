@@ -122,7 +122,7 @@ pub(super) fn project(cfg:&Config, db:&Connection)->Result<(usize,usize),String>
     if let Some(path)=cfg.readable_archive().ok().filter(|p| p.is_file()) {
         let a=store::open_ro(&path)?;
         a.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(err)?;
-        let mut stmt=a.prepare("SELECT id,pilot,at,role,kind,body,status FROM messages WHERE role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation') AND body<>'' ORDER BY rowid").map_err(err)?;
+        let mut stmt=a.prepare("SELECT id,pilot,at,role,kind,body,status FROM messages WHERE role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation','unattributed') AND body<>'' ORDER BY rowid").map_err(err)?;
         let mut rows=stmt.query([]).map_err(err)?;
         while let Some(r)=rows.next().map_err(err)? {
             let [id,pilot,at,role,kind,body,status]=[0,1,2,3,4,5,6].map(|i|r.get::<_,String>(i).unwrap_or_default());

@@ -123,7 +123,7 @@ fn archive_days(
     let mut days = Days::new();
     let mut st = db.prepare("SELECT id, substr(at,1,10), CASE WHEN ?2 THEN body END FROM messages
         WHERE at>=?1 AND role IN ('user','assistant') AND body<>''
-        AND kind NOT IN ('progress','quote','automation')")?;
+        AND kind NOT IN ('progress','quote','automation','unattributed')")?;
     let mut rows = st.query((cutoff_day, tm.is_some()))?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;

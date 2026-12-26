@@ -80,7 +80,10 @@ impl Archive<'_> {
     }
 
     fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str, mirror:Option<&str>)->Fallible<String>{
-        let kind=if row.role=="assistant" && (c.automated_parent || c.automation) {"automation"} else {row.kind};
+        // A stop marker describes the assistant's own output. With no prompt
+        // inside the verified Claude segment, it cannot establish who asked.
+        let kind=if row.role!="assistant" {row.kind} else if c.automated_parent || c.automation {"automation"}
+            else if pilot=="claude-code" && c.parent.is_empty() {"unattributed"} else {row.kind};
         if let Some(id)=mirror {
             // A richer item confirms the existing event, including one from an earlier sync.
             // Preserve the original identity, ordinal and links to the owner's prompt.
