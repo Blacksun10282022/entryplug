@@ -123,10 +123,13 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
 fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->Fallible<()>{
     let key=util::sha256_hex(format!("codex-db\0{root}\0{id}").as_bytes());
     a.coverage.database+=1;
+    // Completing or cancelling a turn need not append an item or move the projection cursor.
     let stamp=db.prepare_cached("SELECT next_rollout_ordinal, next_rollout_byte_offset, items_revision,
-            items_revision_byte_offset FROM thread_history_projection_state WHERE thread_id=?")
-        .ok().and_then(|mut q|q.query_row([id],|r|Ok(format!("{:?}/{:?}/{:?}/{:?}/{}",
-            r.get_ref(0)?,r.get_ref(1)?,r.get_ref(2)?,r.get_ref(3)?,job))).optional().ok().flatten())
+            items_revision_byte_offset,(SELECT group_concat(turn_id||':'||coalesce(status,'')) FROM
+              (SELECT turn_id,status FROM thread_turns WHERE thread_id=?1 ORDER BY turn_id))
+            FROM thread_history_projection_state WHERE thread_id=?1")
+        .ok().and_then(|mut q|q.query_row([id],|r|Ok(format!("{:?}/{:?}/{:?}/{:?}/{:?}/{}",
+            r.get_ref(0)?,r.get_ref(1)?,r.get_ref(2)?,r.get_ref(3)?,r.get_ref(4)?,job))).optional().ok().flatten())
         .map(|s|util::sha256_hex(s.as_bytes())).unwrap_or_default();
     let prev=a.cursor(&key)?;
     if !stamp.is_empty() && prev.stamp==stamp {
@@ -144,7 +147,7 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
         let Ok(mut p)=serde_json::from_str::<Value>(&body) else {c.gaps+=1;continue};
         if !p.is_object(){c.gaps+=1;continue}
         let turn=safe_id(&r.get::<_,String>(1)?);
-        if turn!=c.turn {c.turn=turn;c.parent.clear();}
+        if turn!=c.turn {c.begin(turn);}
         c.line=r.get(2)?;
         let at=DateTime::<Utc>::from_timestamp_millis(r.get(3)?).map(|t|t.to_rfc3339()).unwrap_or_default();
         p["id"]=Value::String(r.get(4)?);
