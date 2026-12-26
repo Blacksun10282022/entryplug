@@ -123,6 +123,88 @@ fn shared_hooks_and_global_overrides_keep_the_original_executable_hook() {
     assert!(!inherited.join(".git/hooks/pre-commit").exists());
 }
 #[test]
+fn hook_install_stays_in_the_selected_git_repository_even_with_inherited_git_env() {
+    let f=Fixture::new();
+    let a=f.project("outer");
+    f.pass(&a,&["init","-q","B"]);
+    f.pass(&a,&["init","-q","--bare","bare.git"]);
+    fs::create_dir_all(a.join(".git/modules")).unwrap();
+    f.pass(&a,&["init","-q","--separate-git-dir",a.join(".git/modules/C").to_str().unwrap(),"C"]);
+    let git_dir=|dir:&Path|{
+        let out=f.git(dir,&["rev-parse","--absolute-git-dir"]);
+        assert!(out.status.success() && !out.stdout.is_empty());
+        out.stdout
+    };
+    let outer=git_dir(&a);
+    for (repo,rel) in [("B","B/.git/hooks"),("B","B/.githooks"),("B","B/not-yet/hooks"),
+                       ("bare.git","bare.git/hooks"),("C",".git/modules/C/hooks")] {
+        let b=a.join(repo);
+        if let Some(custom)=rel.strip_prefix("B/").filter(|p|!p.starts_with(".git/")) {
+            f.pass(&b,&["config","core.hooksPath",custom]);
+        }
+        f.pass(&a,&["config","core.hooksPath",rel]);
+        let dir=a.join(rel);
+        if rel=="B/.githooks" {original_hook(&dir.join("pre-commit"));}
+        if rel=="B/not-yet/hooks" {assert!(!dir.exists());}
+        let owner=git_dir(dir.ancestors().find(|p|p.is_dir()).unwrap());
+        assert_eq!(owner,git_dir(&b),"{rel}");
+        assert_ne!(owner,outer,"{rel}");
+        let before=snapshot(&f.0);
+        for inherited in [false,true] {
+            for preview in [true,false] {
+                let mut cmd=f.command(&a,env!("CARGO_BIN_EXE_plug"));
+                cmd.args(["init","--pilot","codex"]);
+                if inherited {
+                    // The parent process names A even when Git starts inside B.
+                    cmd.env("GIT_DIR",a.join(".git")).env("GIT_COMMON_DIR",a.join(".git")).env("GIT_WORK_TREE",&a);
+                }
+                if preview {cmd.arg("--print");}
+                let out=cmd.output().unwrap();
+                let text=String::from_utf8_lossy(if preview {&out.stdout}else{&out.stderr});
+                assert_eq!(out.status.success(),preview,"{rel} inherited={inherited}: {text}");
+                assert!(text.contains("another Git repository"),"{rel}: {text}");
+                if preview {assert!(text.contains("pre-commit blocked"),"{rel}: {text}");}
+                assert_eq!(before,snapshot(&f.0),"changed {rel}, inherited={inherited}, preview={preview}");
+            }
+        }
+    }
+    f.pass(&a,&["config","core.hooksPath",".githooks"]);
+    let local=a.join(".githooks/pre-commit");
+    f.preview(&a,".githooks/pre-commit");
+    assert!(!local.exists());
+    // A caller entering A from another repo must still resolve A's own config.
+    let other=a.join("B");
+    let out=f.command(&a,env!("CARGO_BIN_EXE_plug")).args(["init","--pilot","codex"])
+        .env("GIT_DIR",other.join(".git")).env("GIT_COMMON_DIR",other.join(".git")).env("GIT_WORK_TREE",&other)
+        .output().unwrap();
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert!(fs::read_to_string(local).unwrap().contains("gate precommit"));
+    assert!(!other.join("not-yet").exists());
+}
+#[test]
+fn a_redirect_at_the_precommit_entry_is_rejected_before_writing() {
+    let f=Fixture::new();
+    let a=f.project("outer");
+    f.pass(&a,&["init","-q","B"]);
+    let b=a.join("B");
+    let target=b.join(".git").join("hooks").join("pre-commit");
+    original_hook(&target);
+    let link=a.join(".git").join("hooks").join("pre-commit");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target,&link).unwrap();
+    #[cfg(windows)]
+    if let Err(e)=std::os::windows::fs::symlink_file(&target,&link) {
+        // A junction at the final component still exercises reparse rejection
+        // on Windows accounts without the file symlink privilege.
+        assert_eq!(e.raw_os_error(),Some(1314));
+        let out=Command::new("cmd.exe").args(["/d","/c","mklink","/J"]).arg(&link).arg(target.parent().unwrap()).output().unwrap();
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    }
+    f.preview(&a,"pre-commit blocked");
+    f.reject(&a,"linked");
+}
+#[test]
 fn worktree_reads_the_shared_location_but_must_not_install_into_it() {
     let f=Fixture::new();
     let main=f.project("primary");
