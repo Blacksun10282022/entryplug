@@ -66,7 +66,9 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
     let meta=file.metadata()?;
     let length=meta.len();
     let stamp=format!("{:?}",meta.modified().ok());
-    let key=util::sha256_hex(format!("v3.1\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
+    // Older Claude cursors did not prove the workspace before resuming a file.
+    let version=if pilot=="claude-code" {"v3.2"}else{"v3.1"};
+    let key=util::sha256_hex(format!("{version}\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
     let mut c=a.cursor(&key)?;
     let same=c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
         && anchor(&mut file,c.offset)?==c.anchor;
@@ -81,7 +83,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
-    let mut trusted=same || root.is_empty() || known.is_some() || pilot=="claude-code";
+    let mut trusted=same || root.is_empty() || known.is_some();
     let name=safe_id(stem);
     let mut scanned=false;
     loop{
@@ -111,15 +113,25 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
             c.automation|=parse::is_job(parse::field(p,"source")) || parse::is_job(parse::field(p,"thread_source"));
             trusted=true;
         }
+        if pilot=="claude-code" && !root.is_empty() {
+            // Project slugs are lossy. A transcript must first prove its workspace.
+            // Stop without advancing the saved cursor across a foreign boundary.
+            if let Some(cwd)=v["cwd"].as_str().filter(|x|!x.is_empty()) {
+                if sources::norm(cwd)!=root{return Ok(())}
+                trusted=true;
+            } else if v["sessionId"].as_str().is_some_and(|id|!id.is_empty() && safe_id(id)!=c.session) {
+                trusted=false;
+            }
+            if !trusted {continue}
+        }
         if !trusted {
             if pilot=="antigravity" && sources::agy_metadata(&v,root){trusted=true}
             else {return Ok(())}
         }
         if !scanned {a.stats.files_scanned+=1;scanned=true;}
         if pilot=="claude-code"{
-            if !root.is_empty() && v["cwd"].as_str().is_some_and(|p|sources::norm(p)!=root){continue}
             let id=parse::field(&v,"sessionId");
-            if !id.is_empty(){c.session=safe_id(id);}
+            if !id.is_empty() && safe_id(id)!=c.session {c.session=safe_id(id);c.begin(String::new());}
         }
         let locator=format!("{name}.jsonl#L{}",c.line);
         parse::consume(a,pilot,&mut c,&v,&locator)?;

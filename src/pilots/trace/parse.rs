@@ -12,11 +12,11 @@ fn date(ts:&str)->String {
     if let Ok(d)=DateTime::parse_from_rfc3339(ts) { return d.with_timezone(&Local).format("%Y-%m-%dT%H:%M:%S%.3f").to_string() }
     NaiveDateTime::parse_from_str(ts,"%Y-%m-%dT%H:%M:%S%.f").map(|d|d.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()).unwrap_or_default()
 }
-fn content(v:&Value)->String {
+fn content(v:&Value,owner:bool)->String {
     if let Some(s)=v.as_str(){return s.into()}
     v.as_array().into_iter().flatten().filter_map(|b|{
         if matches!(field(b,"type"),"text"|"input_text"|"output_text"|"Text"|"OutputText") {
-            b["text"].as_str()
+            b["text"].as_str().filter(|s|!owner || !harness(s))
         } else {None}
     }).collect::<Vec<_>>().join("\n")
 }
@@ -60,17 +60,21 @@ fn scheduled(s:&str)->bool{
     ["定时","一次性","到点","巡检","轮询","闹钟触发","自动检查"].iter().any(|x|heading.contains(x))
         || (heading.contains("落地") && heading.contains(" · "))
 }
+fn harness(text:&str)->bool {
+    let s=text.trim().trim_start_matches('\u{feff}').trim();
+    starts(s,&["# AGENTS.md instructions","<environment_context","<system-reminder","<local-command-","<bash-stdout",
+        "<bash-stderr","<user-prompt-submit-hook","<command-message","<command-name","<persisted-output",
+        "<available-deferred-tools","<skills_instructions","<permissions instructions","<turn_aborted","<tool_result","<system_message",
+        "[SYSTEM NOTIFICATION","Stop hook feedback","[Request interrupted by user","This session is being continued from a previous conversation"])
+}
 fn prompt(text:&str,job:bool)->Vec<Piece>{
     let s=text.trim().trim_start_matches('\u{feff}').trim();
-    if starts(s,&["# AGENTS.md instructions","<environment_context","<system-reminder","<local-command-","<bash-stdout",
-        "<bash-stderr","<user-prompt-submit-hook","<command-message","<command-name","<persisted-output",
-        "<available-deferred-tools","<skills_instructions","<permissions instructions","<turn_aborted",
-        "[SYSTEM NOTIFICATION","Stop hook feedback","[Request interrupted by user","This session is being continued from a previous conversation"]) {
-        return vec![]
-    }
-    if !job && starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:"]) {
+    if harness(s) {return vec![]}
+    if starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:"]) {
         for heading in ["\n## My request for Codex:","\n## My request:","\n# My request:"] {
-            if let Some((_,body))=s.split_once(heading) {return vec![("user","prompt",body.trim().into())]}
+            if let Some((_,body))=s.split_once(heading) {
+                return vec![if job {("automation","automation",body.trim().into())} else {("user","prompt",body.trim().into())}]
+            }
         }
         return vec![("quote","quote",s.into())]
     }
@@ -111,7 +115,7 @@ fn prompt(text:&str,job:bool)->Vec<Piece>{
 
 fn status(s:&str)->&'static str {
     match s {
-        "interrupted"|"aborted"|"cancelled"|"failed"|"ERROR"|"CANCELLED"=>"interrupted",
+        "interrupted"|"aborted"|"cancelled"|"canceled"|"failed"|"error"|"ERROR"|"CANCELLED"|"CANCELED"=>"interrupted",
         "completed"|"complete"|"DONE"|"end_turn"|"stop_sequence"=>"complete",
         "inProgress"|"in_progress"|"incomplete"|"partial"|"max_tokens"|"tool_use"|"RUNNING"=>"partial",
         _=>"unknown"
@@ -131,11 +135,11 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
             if flag(v,"isMeta") && !job {return Ok(())}
             let stop=field(m,"stop_reason");
             let phase=match stop {"end_turn"|"stop_sequence"=>"final_answer","tool_use"=>"commentary",_=>""};
-            (ty,content(&m["content"]),phase,stop,field(v,"uuid"))
+            (ty,content(&m["content"],ty=="user"),phase,stop,field(v,"uuid"))
         }
         "antigravity"=>{
             let role=match ty {"USER_INPUT"=>"user","PLANNER_RESPONSE"=>"assistant",_=>return Ok(())};
-            let mut t=content(&v["content"]);
+            let mut t=content(&v["content"],role=="user");
             if role=="user"{
                 if let Some(req)=tag(&t,"USER_REQUEST") {t=req.into()}
                 else if let Some((before,_))=t.split_once("<ADDITIONAL_METADATA>") {t=before.into()}
@@ -149,43 +153,58 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
             if ty=="event_msg" {
                 match field(p,"type") {
                     "task_started"|"turn_started"=>{
-                        c.turn=safe_id(field(p,"turn_id"));c.parent.clear();c.last.clear();c.pending.clear();return Ok(())
+                        c.begin(safe_id(field(p,"turn_id")));return Ok(())
                     }
-                    "turn_aborted"|"task_aborted"|"task_failed"=>return a.finish_turn(pilot,c,"interrupted"),
-                    "task_complete"|"turn_completed"=>return a.finish_turn(pilot,c,"complete"),
+                    "turn_aborted"|"task_aborted"|"task_failed"|"task_complete"|"turn_completed"=>{
+                        let specified=safe_id(field(p,"turn_id"));
+                        let turn=if specified.is_empty(){&c.turn}else{&specified};
+                        if turn==&c.turn {c.mirrors.clear();}
+                        let done=matches!(field(p,"type"),"task_complete"|"turn_completed") && status(field(p,"status"))!="interrupted";
+                        return a.finish_turn(pilot,c,turn,if done {"complete"} else {"interrupted"},&date(field(v,"timestamp")))
+                    }
                     "user_message"|"agent_message"=>event=true,
                     _=>return Ok(())
                 }
             }
             if ty=="turn_context" {
                 let turn=safe_id(field(p,"turn_id"));
-                if !turn.is_empty() && turn!=c.turn {c.turn=turn;c.parent.clear();}
+                if !turn.is_empty() && turn!=c.turn {c.begin(turn);}
                 return Ok(())
             }
             if ty=="session_meta" {return Ok(())}
             if !matches!(field(p,"type"),"message"|"user_message"|"agent_message"|"userMessage"|"agentMessage"|"") {return Ok(())}
             let role=match field(p,"type") {"user_message"|"userMessage"=>"user","agent_message"|"agentMessage"=>"assistant",_=>field(p,"role")};
             if !matches!(role,"user"|"assistant"){return Ok(())}
-            let text=content(p.get("content").or_else(||p.get("message")).unwrap_or(&p["text"]));
+            let text=content(p.get("content").or_else(||p.get("message")).unwrap_or(&p["text"]),role=="user");
             job|=is_job(field(p,"source")) || is_job(field(p,"origin")) || flag(p,"automated");
             (role,text,field(p,"phase"),field(p,"status"),field(p,"id"))
         }
     };
-    if text.trim().is_empty() {return Ok(())}
     let at=date(if pilot=="antigravity"{field(v,"created_at")}else{field(v,"timestamp")});
-    if pilot=="codex" {
-        // Event mirrors are not an independent speaker turn. Equal consecutive real
-        // prompts retain their own IDs, even within the same millisecond.
-        let signature=util::sha256_hex(format!("{who}\0{text}").as_bytes());
-        if c.last==signature && (event != (c.pending=="event")) {
-            c.last.clear();c.pending.clear();return Ok(())
-        }
-        c.last=signature;c.pending=if event {"event".into()}else{String::new()};
+    if text.trim().is_empty() && who=="assistant" && status(state)=="interrupted" {
+        return a.finish_turn(pilot,c,&c.turn,"interrupted",&at)
     }
-    let pieces=if who=="user" {prompt(&text,job)} else {
+    if text.trim().is_empty() {return Ok(())}
+    let mut pieces=if who=="user" {prompt(&text,job)} else {
         let kind=match phase {"final_answer"|"finalAnswer"|"final"=>"final","commentary"|"progress"=>"progress",_=>"unknown"};
         vec![("assistant",kind,text)]
     };
+    pieces.retain(|p|!p.2.trim().is_empty());
+    if pieces.is_empty(){return Ok(())}
+    // Pair opposite encodings one-to-one, after stripping IDE and harness wrappers.
+    // Two equal owner messages in the same millisecond still have separate identities.
+    let pairable=pilot=="codex" && matches!(ty,"event_msg"|"response_item");
+    let mut mirror=None;
+    if pairable {
+        let texts=pieces.iter().map(|p|p.2.trim()).collect::<Vec<_>>();
+        let signature=util::sha256_hex(&serde_json::to_vec(&(who,texts))?);
+        let side=if event {"event"}else{"item"};
+        if c.last!=signature {c.mirrors.clear();}
+        if c.pending!=side {mirror=c.mirrors.pop_front();}
+        if mirror.is_some() && event {return Ok(())}
+        if mirror.is_none(){c.last=signature;c.pending=side.into();}
+    }
+    let mut ids=Vec::new();
     let key=if !id.is_empty(){id.to_string()}else if let Some(i)=v["step_index"].as_u64(){format!("step-{i}")}
         else {format!("{}:{}:{}",at,c.line,util::sha256_hex(pieces.first().map_or("",|p|&p.2).as_bytes()))};
     for (i,(role,kind,text)) in pieces.into_iter().enumerate() {
@@ -193,7 +212,14 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
             else if kind=="progress" && status(state)!="interrupted" {"partial"}
             else if kind=="final" && state.is_empty() {"complete"} else {status(state)};
         let new_turn=pilot!="codex" || c.turn.is_empty() || c.turn==c.parent;
-        a.insert(pilot,c,&Row{text,role,kind,status:st,identity:format!("{key}:{i}"),at:at.clone(),new_turn},locator)?;
+        let row=Row{text,role,kind,status:st,identity:format!("{key}:{i}"),at:at.clone(),new_turn};
+        ids.push(a.insert(pilot,c,&row,locator,mirror.as_ref().and_then(|v|v.get(i)).map(String::as_str))?);
+    }
+    if pairable && mirror.is_none(){c.mirrors.push_back(ids);}
+    if !a.dry && who=="user" && locator.starts_with("thread_history_1.sqlite#") {
+        if status(state)=="interrupted" {
+            a.db.execute("INSERT OR REPLACE INTO trace_interruptions VALUES(?,?)",[&c.parent,&at])?;
+        } else {a.db.execute("DELETE FROM trace_interruptions WHERE parent_id=?",[&c.parent])?;}
     }
     Ok(())
 }

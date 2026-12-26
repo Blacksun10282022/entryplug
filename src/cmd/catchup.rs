@@ -33,6 +33,8 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
     let allowed=|v:&Value| !cfg.is_excluded(&format!("archive-v3/{}.md",v["id"].as_str().unwrap_or("")));
     let mut out=vec![];
     let err=|e:rusqlite::Error|e.to_string();
+    let has_stops=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='trace_interruptions')",
+        [],|r|r.get::<_,bool>(0)).map_err(err)?;
     let stmt=format!("{columns} WHERE (?1='' OR pilot=?1) AND (?2='' OR session=?2) AND (?3='' OR at<?3)
         AND ((?4='' AND role='user') OR (?4<>'' AND id=?4)) ORDER BY at DESC,ordinal DESC,id DESC");
     let mut q=db.prepare(&stmt).map_err(err)?;
@@ -47,9 +49,16 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
         };
         let mut item=json!({});
         if turn["role"]=="user" {
-            let reply=adjacent("parent_id=?4 AND ordinal>?3 AND role='assistant' AND kind='final' ORDER BY ordinal DESC")?;
+            let reply=adjacent("parent_id=?4 AND ordinal>?3 AND role='assistant' AND
+                (kind='final' OR (kind IN ('progress','unknown') AND status IN ('partial','interrupted')))
+                ORDER BY (kind='final') DESC,ordinal DESC")?;
             item["reply_status"]=reply.as_ref().map_or(json!("unknown"),|r|r["status"].clone());
-            item["reply"]=json!(reply);
+            if reply.is_none() && has_stops && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM trace_interruptions WHERE parent_id=?1 AND (?2='' OR at<?2))",
+                params![key.as_str(),before],|r|r.get::<_,bool>(0)).map_err(err)? {
+                item["reply_status"]=json!("interrupted");
+            }
+            item["reply"]=json!(reply.filter(|r|r["kind"]=="final"));
             // A short choice is uninterpretable on its own. Preserve the immediate prior
             // question as context, never infer that it was accepted or that it was owner text.
             if turn["kind"]=="annotation" || turn["text"].as_str().unwrap_or("").chars().count()<=24 {
@@ -82,7 +91,9 @@ pub fn run(cfg:&Config,args:&[String])->i32{
                     let s=|k:&str|row[k].as_str().unwrap_or("");
                     println!("{} · {} · {} · {} [{}]  {}\n{}",s("at"),s("pilot"),s("role"),s("kind"),s("status"),s("id"),s("text"));
                 }
-                if item["reply_status"]=="unknown"{println!("[no verified final reply]");}
+                if item["message"]["role"]=="user" && item["reply"].is_null(){
+                    println!("[no verified final reply · {}]",item["reply_status"].as_str().unwrap_or("unknown"));
+                }
                 println!();
             }
             0

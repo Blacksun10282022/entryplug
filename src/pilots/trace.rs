@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS messages(
 CREATE INDEX IF NOT EXISTS session_order ON messages(pilot,session,ordinal);
 CREATE INDEX IF NOT EXISTS message_at ON messages(at,id);
 CREATE INDEX IF NOT EXISTS by_turn ON messages(pilot,session,turn_id);
+CREATE TABLE IF NOT EXISTS trace_interruptions(parent_id TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_sources(key TEXT PRIMARY KEY,cursor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT NULL);";
 
@@ -39,6 +40,13 @@ struct Cursor {
     automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String,
     // An event can precede a richer response item in the same rollout.
     pending:String, last:String, automated_parent:bool,
+    // Persist only row IDs and the normalized digest, never unmasked transcripts.
+    mirrors:std::collections::VecDeque<Vec<String>>,
+}
+impl Cursor {
+    fn begin(&mut self,turn:String){
+        self.turn=turn;self.parent.clear();self.automated_parent=false;self.mirrors.clear();
+    }
 }
 #[derive(Default)]
 struct Coverage { sources:usize, checked:usize, gaps:usize, children:usize, database:usize, partial:usize }
@@ -71,8 +79,21 @@ impl Archive<'_> {
         Ok(())
     }
 
-    fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str)->Fallible<()>{
-        if row.text.trim().is_empty() {return Ok(())}
+    fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str, mirror:Option<&str>)->Fallible<String>{
+        let kind=if row.role=="assistant" && (c.automated_parent || c.automation) {"automation"} else {row.kind};
+        if let Some(id)=mirror {
+            // A richer item confirms the existing event, including one from an earlier sync.
+            // Preserve the original identity, ordinal and links to the owner's prompt.
+            if row.role!="assistant" {c.automated_parent=row.role!="user";}
+            if !self.dry {
+                self.db.prepare_cached("UPDATE messages SET role=?1,kind=CASE WHEN ?2='unknown' THEN kind ELSE ?2 END,
+                    status=CASE WHEN ?3='unknown' OR status='interrupted' THEN status ELSE ?3 END,
+                    source=CASE WHEN source LIKE 'thread_history_1.sqlite#%' THEN source ELSE ?4 END,
+                    at=CASE WHEN at='' THEN ?5 ELSE at END WHERE id=?6 AND session=?7")?
+                    .execute(params![row.role,kind,row.status,source,row.at,id,c.session])?;
+            }
+            return Ok(id.into())
+        }
         let (body,n)=mask_sensitive(&row.text);
         // A Claude fork copies transcript rows under a new session, retaining their UUID.
         let scope=if pilot=="claude-code" && row.identity.split_once(':').is_some_and(|(x,_)|x.len()==36 && x.matches('-').count()==4) {""} else {&c.session};
@@ -82,7 +103,7 @@ impl Archive<'_> {
         if pilot=="codex" && !c.turn.is_empty(){
             let alternative:Option<String>=self.db.prepare_cached(
                 "SELECT id FROM messages WHERE pilot='codex' AND session=? AND turn_id=? AND role=?
-                 AND (source LIKE 'thread_history_1.sqlite#%')<>? AND body=? ORDER BY abs(ordinal-?) LIMIT 1")?
+                 AND (source LIKE 'thread_history_1.sqlite#%')<>? AND body=? AND ordinal=? LIMIT 1")?
                 .query_row(params![c.session,c.turn,row.role,source.starts_with("thread_history_1.sqlite#"),body,c.ordinal+1],|r|r.get(0)).optional()?;
             if let Some(original)=alternative {id=original;}
         }
@@ -93,7 +114,6 @@ impl Archive<'_> {
             c.parent=id.clone();
         }
         let parent=if row.kind=="annotation" || row.role=="assistant" {previous.as_str()} else {""};
-        let kind=if row.role=="assistant" && (c.automated_parent || c.automation) {"automation"} else {row.kind};
         c.ordinal+=1;
         c.seen+=1;
         if row.at.is_empty() { c.gaps+=1; }
@@ -101,7 +121,10 @@ impl Archive<'_> {
             !self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?
         } else {
             self.db.prepare_cached("INSERT INTO messages(id,pilot,session,at,role,body,status,kind,ordinal,source,turn_id,parent_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    status=excluded.status,kind=excluded.kind,body=excluded.body
+                WHERE messages.source LIKE 'thread_history_1.sqlite#%' AND excluded.source LIKE 'thread_history_1.sqlite#%'
+                  AND (messages.status<>excluded.status OR messages.kind<>excluded.kind OR messages.body<>excluded.body)")?
                 .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
         if added {
@@ -110,14 +133,21 @@ impl Archive<'_> {
             self.stats.masked_hits+=n;
             if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }
         }
-        Ok(())
+        Ok(id)
     }
 
-    fn finish_turn(&self,pilot:&str,c:&Cursor,status:&str)->Fallible<()> {
-        if !self.dry && !c.turn.is_empty() {
+    fn finish_turn(&self,pilot:&str,c:&Cursor,turn:&str,status:&str,at:&str)->Fallible<()> {
+        if !self.dry && !turn.is_empty() {
             self.db.execute("UPDATE messages SET status=? WHERE pilot=? AND session=? AND turn_id=? AND role='assistant'
-                             AND status<>? AND (kind='final' OR ?='interrupted')",
-                             params![status,pilot,c.session,c.turn,status,status])?;
+                             AND status<>? AND status<>'interrupted' AND (kind='final' OR ?='interrupted')",
+                             params![status,pilot,c.session,turn,status,status])?;
+            // An explicit cancellation before any assistant text is evidence of a stop,
+            // not a reason to synthesize an empty message or modify the owner's prompt.
+            if status=="interrupted" {
+                self.db.execute("INSERT OR REPLACE INTO trace_interruptions SELECT id,? FROM messages
+                    WHERE pilot=? AND session=? AND turn_id=? AND role='user' ORDER BY ordinal DESC LIMIT 1",
+                    params![at,pilot,c.session,turn])?;
+            }
         }
         Ok(())
     }
