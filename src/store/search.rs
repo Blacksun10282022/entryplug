@@ -6,67 +6,130 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+mod encoder;
+pub mod vectors;
+
 #[derive(Debug, Clone)]
-pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool }
-impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false } } }
+pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool, pub mode: String }
+impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
 #[derive(Debug, Clone, Serialize)]
-pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub outcome: String, pub supersedes: String }
+pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String }
 #[derive(Debug, Clone, Serialize)]
-pub struct SearchResult { pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String }
+pub struct SearchResult {
+    pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub fallback: Option<String>,
+}
 
 fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_row("SELECT value FROM meta WHERE key='aliases'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
 
-fn run_single_db(con: &Connection, fts_expr: &str, opts: &SearchOpts, is_books: bool, limit: usize) -> Result<Vec<SearchRow>, String> {
-    let mut sql = if is_books {
-        "SELECT c.id, c.doc, c.title, c.file, c.lstart, c.lend, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt, '', '', '' FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?".to_string()
-    } else {
-        "SELECT c.id, c.doc, c.title, c.file, c.lstart, c.lend, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt, COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALESCE(r.supersedes,'') FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN records r ON r.file = c.file WHERE fts MATCH ?".to_string()
-    };
-    let mut vals: Vec<SqlVal> = vec![SqlVal::Text(fts_expr.into())];
+// An index warning alone is insufficient for a revoked or deleted source. Virtual archive
+// entries are reconciled by the archive importer rather than the Markdown walker.
+fn inactive_files(cfg: &Config, con: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let live: HashMap<_,_> = crate::config::walk(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
+    let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
+    let mut rows = stmt.query([])?;
+    let mut hidden = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let file: String = row.get(0)?;
+        let info: (i64,i64) = (row.get(1)?,row.get(2)?);
+        if let Some(source) = live.get(&file) {
+            if (source.mtime_ns,source.size)==info { continue; }
+            let digest: String = row.get(3)?;
+            if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) { continue; }
+        }
+        hidden.insert(file);
+    }
+    Ok(hidden)
+}
+
+struct Visibility<'a> { cfg: &'a Config, hidden: HashSet<String> }
+impl Visibility<'_> {
+    fn allows(&self, file: &str) -> bool {
+        (self.hidden.is_empty() || !self.hidden.contains(file)) &&
+            (self.cfg.exclude_res.is_empty() || !self.cfg.is_excluded(file))
+    }
+}
+
+fn filters(sql: &mut String, vals: &mut Vec<SqlVal>, opts: &SearchOpts, is_books: bool) {
     if !is_books {
         if opts.scope == "memory" { sql.push_str(" AND (c.kind = 'memory' OR c.kind LIKE 'memory:%')"); }
         else if opts.scope != "all" { sql.push_str(" AND c.scope = ?"); vals.push(SqlVal::Text(opts.scope.clone())); }
-        if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '')"); }
+        if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '') AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy')"); }
     }
     for (col, val) in [("c.tool = ?", &opts.tool), ("c.kind = ?", &opts.kind), ("c.date >= ?", &opts.date_from), ("c.date != '' AND c.date <= ?", &opts.date_to)] {
         if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) { sql.push_str(" AND "); sql.push_str(col); vals.push(SqlVal::Text(v.into())); }
     }
     if let Some(s) = opts.series.as_deref().filter(|s| !s.is_empty()) { sql.push_str(" AND c.series LIKE ?"); vals.push(SqlVal::Text(format!("%{}%", s))); }
-    if is_books || opts.scope == "corpus" { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) LIMIT ?"); }
-    else { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) * (CASE WHEN c.scope='tools' AND c.kind IN ('memory:verified','memory:caution','rules','manual') THEN 1.35 WHEN c.scope='tools' AND (c.kind='memory' OR c.kind LIKE 'memory:%') THEN 1.20 ELSE 1.0 END) * (CASE WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-30 days') THEN 1.10 WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-90 days') THEN 1.04 ELSE 1.0 END) LIMIT ?"); }
-    vals.push(SqlVal::Integer(limit as i64));
+}
 
-    let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
-    let rows = st.query_map(params_from_iter(vals), |r| Ok(SearchRow {
+const COLUMNS: &str = "SELECT c.id, c.doc, c.title, c.file, c.lstart, c.lend, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt";
+const DECISION: &str = ", COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALESCE(r.supersedes,''), COALESCE(r.chosen,'')";
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
+    Ok(SearchRow {
         id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
         pos: r.get(6)?, scope: r.get(7)?, tool: r.get(8)?, kind: r.get(9)?, date: r.get(10)?, series: r.get(11)?,
-        excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?,
-    })).map_err(|e| format!("search query: {}", e))?.filter_map(Result::ok).collect();
+        excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?, chosen: r.get(16)?,
+    })
+}
+
+fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &SearchOpts, is_books: bool, limit: usize) -> Result<Vec<SearchRow>, String> {
+    let mut sql = if is_books {
+        format!("{COLUMNS}, '', '', '', '' FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
+    } else {
+        format!("{COLUMNS}{DECISION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN records r ON r.file = c.file WHERE fts MATCH ?")
+    };
+    let mut vals: Vec<SqlVal> = vec![SqlVal::Text(fts_expr.into())];
+    filters(&mut sql, &mut vals, opts, is_books);
+    if is_books || opts.scope == "corpus" { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) LIMIT ?"); }
+    else { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) * (CASE WHEN c.scope='tools' AND c.kind IN ('memory:verified','memory:caution','rules','manual') THEN 1.35 WHEN c.scope='tools' AND (c.kind='memory' OR c.kind LIKE 'memory:%') THEN 1.20 ELSE 1.0 END) * (CASE WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-30 days') THEN 1.10 WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-90 days') THEN 1.04 ELSE 1.0 END) LIMIT ?"); }
+    vals.push(SqlVal::Integer(if access.hidden.is_empty() { limit as i64 } else { -1 }));
+
+    let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
+    let rows = st.query_map(params_from_iter(vals), read_row).map_err(|e| format!("search query: {}", e))?
+        .filter_map(Result::ok).filter(|r| access.allows(&r.file)).take(limit).collect();
     Ok(rows)
 }
 
 pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     let t0 = Instant::now();
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} — refusing to run", cfg.shape_version)); }
+    if !matches!(opts.mode.as_str(), "lexical" | "vector" | "hybrid") { return Err("mode must be lexical, vector or hybrid".into()); }
+    if opts.queries.len() > 32 || opts.queries.iter().any(|q| q.len() > 8192) { return Err("search supports up to 32 queries, each up to 8192 bytes".into()); }
     let (k, per_doc) = (opts.k.clamp(1, 60), opts.per_doc.clamp(1, 5));
     let lim = (k * 25).max(200);
     let stale = (opts.check_stale && opts.scope != "books").then(|| index::stale_lag(cfg)).flatten();
     let state_con = (opts.scope != "books").then(|| store::open_ro(&cfg.index_path())).transpose()?;
+    let hidden = if let (Some(_),Some(con)) = (&stale,&state_con) {
+        inactive_files(cfg, con).map_err(|_| "cannot check current source permissions")?
+    } else { HashSet::new() };
+    let access = Visibility { cfg, hidden };
     let aliases = state_con.as_ref().map(load_aliases).unwrap_or_else(|| store::open_ro(&cfg.index_path()).ok().map(|c| load_aliases(&c)).unwrap_or_default());
     let books_con = if opts.scope == "books" { Some(store::open_ro(&cfg.books_index_path())?) }
         else if opts.scope == "all" && cfg.books_index_path().is_file() { store::open_ro(&cfg.books_index_path()).ok() } else { None };
 
+    let mut fallback = None;
+    let mut dense = Vec::new();
+    if opts.mode != "lexical" {
+        match state_con.as_ref().ok_or("books are lexical only").and_then(|c| vectors::retrieve(&access, c, opts, lim)) {
+            Ok(rows) => dense = rows,
+            Err(reason) => fallback = Some(reason.to_owned()),
+        }
+    }
+    let mode = if fallback.is_some() { "lexical" } else { &opts.mode };
     let mut lists = Vec::new();
-    for raw_q in &opts.queries {
-        let (Some(p_expr), fb) = tokenize::build_fts_queries(raw_q, &aliases) else { continue };
+    for (i, raw_q) in opts.queries.iter().enumerate() {
+        if mode == "vector" { lists.push(std::mem::take(&mut dense[i])); continue; }
         let mut hits = Vec::new();
-        for (con_opt, is_b) in [(&state_con, false), (&books_con, true)] {
-            if let Some(con) = con_opt {
-                let mut r = run_single_db(con, &p_expr, opts, is_b, lim)?;
-                if r.len() < k { if let Some(f) = &fb { r.extend(run_single_db(con, f, opts, is_b, lim)?); } }
-                hits.extend(r);
+        if let (Some(p_expr), fb) = tokenize::build_fts_queries(raw_q, &aliases) {
+            for (con_opt, is_b) in [(&state_con, false), (&books_con, true)] {
+                if let Some(con) = con_opt {
+                    let mut r = run_single_db(&access, con, &p_expr, opts, is_b, lim)?;
+                    if r.len() < k { if let Some(f) = &fb { r.extend(run_single_db(&access, con, f, opts, is_b, lim)?); } }
+                    hits.extend(r);
+                }
             }
         }
+        if mode == "hybrid" { hits = vectors::fuse(raw_q, hits, std::mem::take(&mut dense[i])); }
         lists.push(hits);
     }
 
@@ -87,15 +150,17 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         if !moved { break; }
     }
     if opts.record_telemetry && cfg.kb_dir().is_dir() {
-        let (ms, qd) = (t0.elapsed().as_secs_f64() * 1000.0, format!("scope={} q={}", opts.scope, opts.queries.join(" | ")));
-        telemetry::log_span(cfg, "search_call", &qd, "", opts.tool.as_deref().unwrap_or(""), None, Some(&opts.scope), Some(ms), Some(total));
-        if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", opts.tool.as_deref().unwrap_or(""), None, Some(&opts.scope), Some(ms), Some(0)); }
+        let scope = match opts.scope.as_str() { s @ ("tools" | "corpus" | "logs" | "books" | "memory" | "all") => s, _ => "other" };
+        let (ms, qd) = (t0.elapsed().as_secs_f64() * 1000.0, format!("scope={scope} mode={mode}"));
+        telemetry::log_span(cfg, "search_call", &qd, "", "", None, Some(scope), Some(ms), Some(total));
+        if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", "", None, Some(scope), Some(ms), Some(0)); }
     }
-    Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone() })
+    Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone(), mode: mode.into(), fallback })
 }
 
 pub fn format_rows(res: &SearchResult) -> String {
     let mut lines = Vec::new();
+    if let Some(reason) = &res.fallback { lines.push(format!("WARNING using lexical search ({reason})")); }
     if let Some(s) = &res.stale { lines.push(format!("WARNING index stale ({}) — run plug index then search again", s)); }
     if res.view == "spine" {
         let mut sorted = res.rows.clone();
@@ -105,6 +170,7 @@ pub fn format_rows(res: &SearchResult) -> String {
             if !seen.insert(r.doc.clone()) { continue; }
             let core: String = (if !r.verdict.is_empty() { &r.verdict } else { &r.excerpt }).chars().take(68).collect();
             let mut tail = String::new();
+            if !r.chosen.is_empty() { tail.push_str(&format!(" | chosen: {}", r.chosen.chars().take(64).collect::<String>())); }
             if !r.outcome.is_empty() { tail.push_str(&format!(" | outcome: {}", r.outcome.chars().take(32).collect::<String>())); }
             if !r.supersedes.is_empty() { tail.push_str(&format!(" | supersedes: {}", r.supersedes)); }
             lines.push(format!("{} | {} [{}] | {}{}", if r.date.is_empty() { "----------" } else { &r.date }, r.file, r.tool, core, tail));
@@ -115,6 +181,7 @@ pub fn format_rows(res: &SearchResult) -> String {
     for r in &res.rows {
         let pos = if r.pos.is_empty() { String::new() } else { format!(" [{}]", r.pos) };
         lines.push(format!("{} · {} · {}#L{}-L{}{} · {} · {}", r.id, if r.title.is_empty() { &r.doc } else { &r.title }, r.file, r.lstart, r.lend, pos, r.kind, r.excerpt));
+        if !r.chosen.is_empty() { lines.last_mut().unwrap().push_str(&format!(" | chosen: {}", r.chosen.chars().take(96).collect::<String>())); }
     }
     lines.push(format!("showing {}/{}", res.rows.len(), res.total));
     lines.join("\n")

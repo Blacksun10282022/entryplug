@@ -61,11 +61,13 @@ fn main() {
                     Ok(st) => { println!("indexed {} file(s) (skipped {}, removed {}) · total {} docs / {} chunks{}", st.indexed_files, st.skipped_files, st.removed_files, st.total_docs, st.total_chunks, if st.books_chunks > 0 { format!(" · books {} ({} chunks)", st.books_indexed, st.books_chunks) } else { String::new() }); 0 }
                     Err(e) => { eprintln!("index: {}", e); 1 }
                 },
+                "vectors" => search::vectors::run(&cfg, rest),
                 "search" => {
                     let (mut opts, mut as_json, mut j) = (SearchOpts { record_telemetry: true, ..Default::default() }, false, 0);
                     while j < rest.len() {
                         match rest[j].as_str() {
                             "--scope" if j + 1 < rest.len() => { opts.scope = rest[j + 1].clone(); j += 2; }
+                            "--mode" => { opts.mode = rest.get(j + 1).cloned().unwrap_or_default(); j += 2; }
                             "--tool" if j + 1 < rest.len() => { opts.tool = Some(rest[j + 1].clone()); j += 2; }
                             "--kind" if j + 1 < rest.len() => { opts.kind = Some(rest[j + 1].clone()); j += 2; }
                             "--date-from" if j + 1 < rest.len() => { opts.date_from = Some(rest[j + 1].clone()); j += 2; }
@@ -105,5 +107,6 @@ fn main() {
             }
         }
     };
+    search::vectors::shutdown();
     process::exit(code);
 }
