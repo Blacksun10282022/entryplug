@@ -157,10 +157,6 @@ pub fn record_kind(fm: &Fm) -> RecordKind {
         _ => if matches!(fm_str(fm, "tool").to_lowercase().as_str(), "" | "none") { RecordKind::Note } else { RecordKind::Decision },
     }
 }
-pub fn outcome_owed(fm: &Fm, age: i64, today: NaiveDate, default_days: i64, superseded: bool) -> bool {
-    if superseded || record_kind(fm) == RecordKind::Note || !fm_str(fm, "outcome").is_empty() { return false; }
-    due_date(fm).map(|d| d <= today).unwrap_or(default_days > 0 && age >= default_days)
-}
 pub fn has_four_elements(secs: &BTreeMap<String, String>) -> bool {
     let basis = secs.get("依据").map(String::as_str).unwrap_or("");
     ["依据", "最强反证", "什么会改判"].iter().all(|h| !secs.get(*h).map(|v| v.trim()).unwrap_or("").is_empty())

@@ -60,9 +60,6 @@ fn load_referenced_corpus(hints: &HashSet<String>, corpus: &[WalkFile]) -> HashM
     map
 }
 
-fn is_sup(r: &LoadedFile, sup: &HashSet<String>) -> bool {
-    sup.contains(&r.wf.rel) || sup.contains(r.wf.path.file_stem().and_then(|s| s.to_str()).unwrap_or(""))
-}
 fn run_trusted_tool_checks(cfg: &Config, at: &str, errs: &mut Vec<Finding>, warns: &mut Vec<Finding>) {
     let scripts: Vec<_> = cfg.tools.iter().flat_map(|t| fs::read_dir(t.dir.join("checks")).ok().into_iter().flatten().flatten())
         .map(|e| e.path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("py")).map(|p| (cfg.rel(&p), p)).collect();
@@ -157,8 +154,7 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
             }
         }
     }
-    let mut sup_set = HashSet::new();
-    for r in &records { let sup = shapes::fm_str(&r.parsed.fm, "supersedes"); if !sup.is_empty() { sup_set.insert(sup.clone()); if let Some(st) = Path::new(&sup).file_stem().and_then(|s| s.to_str()) { sup_set.insert(st.into()); } } }
+    let pending = super::review::pending_dates(cfg, today, records.iter().map(|r|(r.wf.rel.as_str(),&r.parsed)));
     for r in &records {
         let basis = r.parsed.sections.get("依据").map(String::as_str).unwrap_or("");
         let mut unsure = Vec::new();
@@ -168,9 +164,8 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
             else if !unsure.contains(&rid) { unsure.push(rid); }
         }
         if !unsure.is_empty() && shapes::record_kind(&r.parsed.fm) == shapes::RecordKind::Decision { pw(&mut out, "rid_unsure", &r.wf.rel, format!("{} look like rule ids", unsure.join("、"))); }
-        let od = tool_map.get(shapes::fm_str(&r.parsed.fm, "tool").as_str()).and_then(|t| t.outcome_days).unwrap_or(cfg.outcome_days);
-        if shapes::outcome_owed(&r.parsed.fm, r.age, today, od, is_sup(r, &sup_set)) {
-            if let Some(d) = shapes::due_date(&r.parsed.fm) { pw(&mut out, "due", &r.wf.rel, format!("due {} ({}d ago) has no outcome", d, (today - d).num_days())); }
+        if let Some(&date) = pending.get(&r.wf.rel) {
+            if let Some(d) = date { pw(&mut out, "due", &r.wf.rel, format!("due {} ({}d ago) has no outcome", d, (today - d).num_days())); }
             else { pw(&mut out, "outcome", &r.wf.rel, format!("decision record has had no outcome for {} days", r.age)); }
         }
     }
@@ -219,18 +214,18 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
     if let Some(lag) = index::stale_lag(cfg) { pw(&mut out, "index_stale", &cfg.index_rel, format!("index stale ({}); run plug index", lag)); }
     else if !cfg.index_path().is_file() { pw(&mut out, "index_stale", &cfg.index_rel, "index missing; run plug index".into()); }
     if tool_checks { run_trusted_tool_checks(cfg, &at, &mut out.errors, &mut out.warnings); }
-    if write_numbers { out.numbers = render_numbers_page(cfg, &records, &sup_set, &docs_norm, &anchors, &rule_ids, &tool_map, today); let _ = util::write_lf(&cfg.numbers_path(), &out.numbers); }
+    if write_numbers { out.numbers = render_numbers_page(cfg, &records, pending.len(), &docs_norm, &anchors, &rule_ids, today); let _ = util::write_lf(&cfg.numbers_path(), &out.numbers); }
     out
 }
 
-fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], sup_set: &HashSet<String>, docs_norm: &HashMap<String, Vec<String>>, anchors: &HashSet<String>, rule_ids: &HashSet<String>, tool_map: &HashMap<&str, &config::ToolDecl>, today: NaiveDate) -> String {
+fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], pending: usize, docs_norm: &HashMap<String, Vec<String>>, anchors: &HashSet<String>, rule_ids: &HashSet<String>, today: NaiveDate) -> String {
     let blind = telemetry::read_blind_map(cfg);
     let decisions: Vec<&LoadedFile> = records.iter().copied().filter(|r| shapes::record_kind(&r.parsed.fm) == shapes::RecordKind::Decision).collect();
     let mut tools: Vec<String> = cfg.tools.iter().map(|t| t.name.clone()).collect();
     tools.extend(decisions.iter().map(|r| shapes::fm_str(&r.parsed.fm, "tool")).filter(|t| !t.is_empty() && !tools.contains(t)).collect::<BTreeSet<_>>());
     if tools.is_empty() { tools.push("none".into()); }
     #[derive(Default)]
-    struct S { n: usize, unans: usize, pend: usize, valid: usize, nonblind: usize, nocom: usize, agree: usize, it: usize, me: usize, unc: usize, qo: usize, qa: usize, ro: usize, ra: usize, four: usize, cite: usize }
+    struct S { n: usize, unans: usize, valid: usize, nonblind: usize, nocom: usize, agree: usize, it: usize, me: usize, unc: usize, qo: usize, qa: usize, ro: usize, ra: usize, four: usize, cite: usize }
     let mut st: BTreeMap<String, S> = tools.iter().map(|t| (t.clone(), S::default())).collect();
     let re_p = Regex::new(r"\^p\d+").unwrap();
     // Who was right is the last marker the outcome carries: 它对 / 我对 · 你对 / 说不清, or in English `it was right` / `I was right` · `you were right` / `unclear` (D103).
@@ -240,9 +235,7 @@ fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], sup_set: &HashSet<
         let Some(s) = st.get_mut(&tn) else { continue };
         s.n += 1;
         let (chosen, outcome) = (shapes::fm_str(&r.parsed.fm, "chosen"), shapes::fm_str(&r.parsed.fm, "outcome"));
-        let od = tool_map.get(tn.as_str()).and_then(|t| t.outcome_days).unwrap_or(cfg.outcome_days);
         if chosen.is_empty() { s.unans += 1; }
-        if shapes::outcome_owed(&r.parsed.fm, r.age, today, od, is_sup(r, sup_set)) { s.pend += 1; }
         if !chosen.is_empty() {
             match blind.get(&r.wf.rel) { Some(b) if !b.has_chosen => { s.valid += 1; if agrees(&r.parsed.fm) { s.agree += 1; } } Some(_) => s.nonblind += 1, None => s.nocom += 1 }
             if !agrees(&r.parsed.fm) && !outcome.is_empty() {
@@ -258,7 +251,7 @@ fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], sup_set: &HashSet<
     }
     let head = format!("# Sync rate (numbers page) · {} · machine entryplug {} · decision records {} ({}) · unanswered {} · outcome pending {}",
         today, util::VERSION, decisions.len(), tools.iter().map(|t| format!("{} {}", t, st[t].n)).collect::<Vec<_>>().join(" · "),
-        st.values().map(|s| s.unans).sum::<usize>(), st.values().map(|s| s.pend).sum::<usize>());
+        st.values().map(|s| s.unans).sum::<usize>(), pending);
     let row = |lbl: &str, f: &dyn Fn(&S) -> String| format!("| {} | {} |", lbl, tools.iter().map(|t| f(&st[t])).collect::<Vec<_>>().join(" | "));
     vec![
         head, String::new(), format!("| metric | {} |", tools.join(" | ")), format!("|---|{}", "---|".repeat(tools.len())),
@@ -274,7 +267,7 @@ fn render_numbers_page(cfg: &Config, records: &[&LoadedFile], sup_set: &HashSet<
         row("rule references real", &|s| ratio(s.ro, s.ra, false)),
         row("four elements present", &|s| ratio(s.four, s.n, false)),
         row("cites earlier records", &|s| if s.n >= 10 { ratio(s.cite, s.n, false) } else { format!("n<10 ({}/{})", s.cite, s.n) }),
-        String::new(), "Decision records only (notes excluded). Blind-valid verified by .kb/blind.jsonl pre-reveal commitment.".into(),
+        String::new(), "The table covers decisions only. Outcome pending also counts dated notes. Blind-valid verified by .kb/blind.jsonl pre-reveal commitment.".into(),
     ].join("\n") + "\n"
 }
 
