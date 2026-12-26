@@ -9,7 +9,7 @@ pub(super) fn protected(cfg:&Config,policy:&Policy,rel:&str)->Option<&'static st
     let folded=if cfg!(windows){rel.to_ascii_lowercase()}else{rel.into()};
     let hooks=if cfg!(windows){cfg.hooks_rel.to_ascii_lowercase()}else{cfg.hooks_rel.clone()};
     let hooks=hooks.trim_matches('/');
-    if !rel.is_empty() && (hooks.starts_with(&format!("{folded}/")) || folded==hooks || folded.starts_with(&format!("{hooks}/"))){return Some("hooks");}
+    if rel.is_empty() || hooks.starts_with(&format!("{folded}/")) || folded==hooks || folded.starts_with(&format!("{hooks}/")) {return Some("hooks");}
     if !config::is_protected(policy,rel) && !config::contains_protected(policy,rel){return None;}
     Some(if rel.eq_ignore_ascii_case("plug.yaml") {"config"}
         else if rel.starts_with(&format!("{}/facts/",cfg.self_rel)) {"facts"}
@@ -19,15 +19,7 @@ pub(super) fn protected(cfg:&Config,policy:&Policy,rel:&str)->Option<&'static st
         else {"custom"})
 }
 
-pub(super) fn target(cfg:&Config,policy:&Policy,cwd:Option<&str>,raw:&str)->Option<&'static str>{
-    let check=|s:&str|config::canonical_rel_inside(&cfg.root,s).and_then(|rel|protected(cfg,policy,&rel));
-    if let Some(class)=check(raw){return Some(class);}
-    let base=std::path::Path::new(cwd?);
-    if base==cfg.root || !base.is_absolute(){return None;}
-    check(&crate::util::posix_str(&base.join(raw)))
-}
-
-pub(super) fn detect(cfg:&Config,cwd:Option<&str>,cmd:&str)->Option<String>{
+pub(super) fn detect(cmd:&str, hooks:&str, target:impl Fn(&str)->Option<&'static str>)->Option<String>{
     static NO_OUTPUT:OnceLock<Regex>=OnceLock::new();
     static MUTATION:OnceLock<Regex>=OnceLock::new();
     static REDIRECT:OnceLock<Regex>=OnceLock::new();
@@ -56,16 +48,17 @@ pub(super) fn detect(cfg:&Config,cwd:Option<&str>,cmd:&str)->Option<String>{
         spans.extend(redir.find_iter(&clean).map(|m|(m.as_str(),"redirect")));
     }
     if spans.is_empty(){return None;}
-    let (policy,_)=cfg.head_policy();
     let tokens=TOKENS.get_or_init(||Regex::new(r#""([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"';|&()<>]+)"#).unwrap());
+    let fold=|s:&str| if cfg!(windows){s.to_ascii_lowercase()}else{s.to_owned()};
+    let stamp_dir=format!("{}/", fold(hooks.trim_matches('/')));
     for (span,verb) in spans{
         // Probe both quoted paths with spaces and literal paths nested in a script string.
         let words=span.split(|c:char|c.is_whitespace()||"\"';|&()<>".contains(c));
         let quoted=tokens.captures_iter(span).filter_map(|c|c.get(1).or(c.get(2)).map(|v|v.as_str()));
         for raw in words.chain(quoted).filter(|s|!s.is_empty()&&!s.starts_with('-')){
-            let norm=raw.replace('\\',"/");
-            if norm.contains(&format!("{}/",cfg.hooks_rel.trim_matches('/'))){return Some(format!("hooks/{verb}"));}
-            if let Some(class)=target(cfg,&policy,cwd,&norm){return Some(format!("{class}/{verb}"));}
+            // Keep the literal hook suffix tripwire even with an unexpanded shell variable.
+            if fold(raw).replace('\\',"/").contains(&stamp_dir){return Some(format!("hooks/{verb}"));}
+            if let Some(class)=target(raw){return Some(format!("{class}/{verb}"));}
         }
     }
     None

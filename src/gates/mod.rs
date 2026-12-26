@@ -11,13 +11,17 @@ fn agy_empty(p: PilotKind) -> i32 { if p == PilotKind::Antigravity { println!("{
 
 fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
     if std::env::var("KB_APPROVE").ok().as_deref() == Some("1") { return None; }
-    if EDIT_TOOLS.contains(&call.tool_name.as_str()) || call.command.as_deref().map_or(false, pilots::is_shell_patch) {
-        let (policy, _) = cfg.head_policy();
-        for rel in &call.file_paths {
-            if let Some(class)=shell::target(cfg,&policy,call.cwd.as_deref(),rel){return Some(format!("{class}/patch"));}
+    let policy = std::cell::LazyCell::new(|| cfg.head_policy().0);
+    let target = |path: &str| {
+        let rel = config::canonical_rel_from(&cfg.root, call.cwd.as_deref(), path)?;
+        shell::protected(cfg, &policy, &rel)
+    };
+    if EDIT_TOOLS.contains(&call.tool_name.as_str()) || call.command.as_deref().is_some_and(pilots::is_shell_patch) {
+        for path in &call.file_paths {
+            if let Some(class) = target(path) { return Some(format!("{class}/patch")); }
         }
     }
-    call.command.as_ref().filter(|_|call.tool_name!="apply_patch").and_then(|cmd|shell::detect(cfg,call.cwd.as_deref(),cmd))
+    call.command.as_ref().filter(|_|call.tool_name!="apply_patch").and_then(|cmd|shell::detect(cmd, &cfg.hooks_rel, target))
 }
 
 pub fn run_pretool() -> i32 {
@@ -76,7 +80,7 @@ pub fn run_posttool() -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
     if !cfg.plug_off() { pin::edit(&cfg, &call, true); }
     let mut advs = Vec::new();
-    for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_inside(&cfg.root, p)) {
+    for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_from(&cfg.root, call.cwd.as_deref(), p)) {
         let _ = index::index_one_file(&cfg, &rel);
         let Some((area, _, _)) = config::classify_rel(&cfg, &rel).filter(|(a, _, _)| a == "record" || a == "memory") else { continue };
         let Ok(text) = fs::read_to_string(cfg.root.join(&rel)) else { continue };
@@ -114,15 +118,21 @@ pub fn run_prompt() -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
     if cfg.plug_off() { return agy_empty(call.pilot); }
     let prompt = call.prompt.as_deref().unwrap_or("");
-    let mut notes: Vec<String> = cfg.prompt_hints.iter().filter(|h| Regex::new(&h.pattern).map(|r| r.is_match(prompt)).unwrap_or(false) && cooldown_ready(&cfg.hooks_dir().join(format!("hint_{}", &util::sha256_hex(h.id.as_bytes())[..16])), h.cooldown_hours))
-        .map(|h| { util::stamp_hook(&cfg.hooks_dir(), &format!("hint_{}", &util::sha256_hex(h.id.as_bytes())[..16])); h.hint.clone() }).collect();
+    // Writable topic names and configured hint IDs are data, never path components.
+    let cooldown = |kind: &str, key: &str, hours: f64| {
+        let name = format!("{kind}_{}", &util::sha256_hex(key.as_bytes())[..16]);
+        if !cooldown_ready(&cfg.hooks_dir().join(&name), hours) { return false; }
+        util::stamp_hook(&cfg.hooks_dir(), &name);
+        true
+    };
+    let mut notes: Vec<String> = cfg.prompt_hints.iter().filter(|h| Regex::new(&h.pattern).is_ok_and(|r| r.is_match(prompt)) && cooldown("hint", &h.id, h.cooldown_hours))
+        .map(|h| h.hint.clone()).collect();
     if let Some(msg) = pin::prompt(&cfg, &call, prompt) { notes.push(msg); }
     if !prompt.is_empty() {
         let low = prompt.to_lowercase();
         for tp in telemetry::list_topic_pulse(&cfg).into_iter().filter(|tp| tp.topic.len() >= 2 && low.contains(&tp.topic.to_lowercase())) {
-            let st_name = format!("pulse_{}", &util::sha256_hex(tp.topic.to_lowercase().as_bytes())[..16]);
             let mut cs = tp.sessions_since;
-            if cooldown_ready(&cfg.hooks_dir().join(&st_name), 1.0) { util::stamp_hook(&cfg.hooks_dir(), &st_name); telemetry::bump_topic_pulse(&cfg, &tp.topic, 1, 0); cs += 1; }
+            if cooldown("pulse", &tp.topic.to_lowercase(), 1.0) { telemetry::bump_topic_pulse(&cfg, &tp.topic, 1, 0); cs += 1; }
             if cs >= cfg.topic_pulse_sessions || tp.fragments_since >= cfg.topic_pulse_fragments {
                 notes.push(format!("[topic_pulse] '{}' accumulated {} sessions / {} fragments — consider `plug review --topic {}` to draft a 2-column experience card for owner approval.", tp.topic, cs, tp.fragments_since, tp.topic));
             }
@@ -179,8 +189,8 @@ pub fn run_stop() -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.as_ref().and_then(|c| c.cwd.as_deref())) else { return 0 };
     if cfg.plug_off() { return 0; }
     // A linked worktree (`.git` is a file) is a copy: its `../archive` may be the real one, so it never syncs.
-    // The sync appends to today's log outside any edit tool, so the index is caught up right after (incremental, ~0.1 s);
-    // without it every turn left the next boot panel STALE / PATTERN ORANGE (2026-11-25).
+    // A zero insertion count can still mean a reply's completion status changed,
+    // or an earlier sync committed before its index refresh failed. Recheck the index.
     if cfg.logs_rel.is_some() && !cfg.root.join(".git").is_file() { let _ = pilots::trace::sync(&cfg, "all", false); if cfg.index_path().is_file() { let _ = index::build(&cfg, false, false); } }
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let win_h: f64 = std::env::var("PLUG_RECORD_WINDOW").ok().and_then(|s| s.parse().ok()).unwrap_or(8.0);

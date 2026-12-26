@@ -174,7 +174,7 @@ impl Config {
         let mut ancestors=Vec::new();
         for rule in &rules {
             let mut base=String::new();
-            for part in rule.split('/') {
+            for part in rule.replace('\\', "/").trim_start_matches("./").split('/') {
                 if part.contains(['*','?']) {break;}
                 if !base.is_empty() {base.push('/');}
                 base.push_str(part);
@@ -213,6 +213,13 @@ pub fn is_protected(policy: &Policy, rel: &str) -> bool {
 }
 
 pub fn canonical_rel_inside(root: &Path, candidate: &str) -> Option<String> {
+    canonical_rel_from(root, None, candidate)
+}
+
+// Hook targets can be relative to a nested working directory. Always check containment
+// against the project root after resolving that directory and any existing symlinks.
+pub fn canonical_rel_from(root: &Path, cwd: Option<&str>, candidate: &str) -> Option<String> {
+    let base = cwd.map_or_else(||root.to_owned(), |dir| root.join(dir));
     let raw = candidate.trim().trim_matches(&['"', '\''][..]); if raw.is_empty() { return None; }
     let mut s = util::posix_str(Path::new(raw));
     if let Some((sch, rest)) = s.split_once("://") {
@@ -227,8 +234,9 @@ pub fn canonical_rel_inside(root: &Path, candidate: &str) -> Option<String> {
         _ => s,
     });
     let joined = match norm.as_bytes() {
-        [d, b':', r @ ..] if cfg!(windows) && d.is_ascii_alphabetic() && r.first() != Some(&b'/') => if rs.as_bytes().get(1) == Some(&b':') && rs.as_bytes()[0].eq_ignore_ascii_case(d) { root.join(&norm[2..]) } else { return None; },
-        _ => { let p = PathBuf::from(&norm); if p.is_absolute() { p } else { root.join(&p) } }
+        [d,b':'] if cfg!(windows) && d.is_ascii_alphabetic() => return None,
+        [d, b':', r @ ..] if cfg!(windows) && d.is_ascii_alphabetic() && r.first() != Some(&b'/') => if rs.as_bytes().get(1) == Some(&b':') && rs.as_bytes()[0].eq_ignore_ascii_case(d) { base.join(&norm[2..]) } else { return None; },
+        _ => { let p = PathBuf::from(&norm); if p.is_absolute() { p } else { base.join(&p) } }
     };
     let a = util::posix_str(&util::resolve_existing_or_lexical(&joined));
     let (al, rl) = if cfg!(windows) { (a.to_lowercase(), rs.to_lowercase()) } else { (a.clone(), rs.clone()) };

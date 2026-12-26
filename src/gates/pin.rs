@@ -19,12 +19,12 @@ struct Pin {
     pending: Option<(String,String)>, saved: bool, #[serde(default)] directive: String,
     #[serde(default)] ticket: String, #[serde(default)] author: String, #[serde(default)] choices: std::collections::BTreeMap<String,String>,
 }
-fn record(cfg: &Config, path: &str) -> Option<String> {
-    let rel = config::canonical_rel_inside(&cfg.root,path)?;
+fn record(cfg: &Config, cwd: Option<&str>, path: &str) -> Option<String> {
+    let rel = config::canonical_rel_from(&cfg.root,cwd,path)?;
     (config::classify_rel(cfg,&rel)?.0 == "record" && !rel.contains(['\r','\n'])).then_some(rel)
 }
 fn read(cfg: &Config, path: &str) -> Option<(String,String)> {
-    if record(cfg,path)? != path { return None; }
+    if record(cfg,None,path)? != path { return None; }
     let text = fs::read_to_string(cfg.root.join(path)).ok()?;
     let situation = shapes::fm_str(&shapes::split_frontmatter(&text).0?,"situation");
     (!situation.trim().is_empty()).then(|| (util::sha256_hex(text.as_bytes()),situation))
@@ -55,7 +55,7 @@ fn slot<T>(cfg: &Config, pilot: PilotKind, key: &str, sweep: bool, edit: impl Fn
     runtime::publish(&file,&pin).map(|_|result)
 }
 pub(super) fn edit(cfg: &Config, call: &HookCall, post: bool) {
-    let mut records = call.file_paths.iter().filter_map(|p|record(cfg,p));
+    let mut records = call.file_paths.iter().filter_map(|p|record(cfg,call.cwd.as_deref(),p));
     let Some(path) = records.next() else { return };
     let _ = transact(cfg,call,false,|p| {
         if records.any(|s|s!=path) { *p=Pin::default(); return; }
@@ -85,7 +85,7 @@ fn select(cfg: &Config, p: &mut Pin, request: &str, confirming: bool) -> Option<
     for entry in fs::read_dir(cfg.records_dir()).ok()? {
         let file=entry.ok()?.path();
         if file.extension().is_none_or(|e|e!="md") || cfg.is_excluded(&cfg.rel(&file)) { continue; }
-        let path=record(cfg,file.to_str()?)?; let text=fs::read_to_string(cfg.root.join(&path)).ok()?;
+        let path=record(cfg,None,file.to_str()?)?; let text=fs::read_to_string(cfg.root.join(&path)).ok()?;
         let Some(fm)=shapes::split_frontmatter(&text).0 else { continue };
         old.insert(Path::new(&shapes::fm_str(&fm,"supersedes")).file_stem().unwrap_or_default().to_owned());
         let author=shapes::fm_str(&fm,"by").to_lowercase().replace("claude code","claude-code");
@@ -99,7 +99,7 @@ fn select(cfg: &Config, p: &mut Pin, request: &str, confirming: bool) -> Option<
     bind(cfg,p,&path,Some(&hash))
 }
 fn bind(cfg: &Config, p: &mut Pin, path: &str, expected: Option<&str>) -> Option<String> {
-    let record=record(cfg,path)?; let (revision,_)=read(cfg,&record)?;
+    let record=record(cfg,None,path)?; let (revision,_)=read(cfg,&record)?;
     if expected.is_some_and(|h|h!=revision) || (!p.choices.is_empty() && p.choices.get(&record)!=Some(&revision)) { return None; }
     *p=Pin{record,revision,source:"handoff".into(),directive:std::mem::take(&mut p.directive),..Pin::default()};
     Some(format!("Explicit handoff: read {} for context only. Prior authorization does not transfer.",p.record))

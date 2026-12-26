@@ -278,6 +278,13 @@ impl Manifest {
         if meta.len() != bytes {
             return Ok(false);
         }
+        // An external rollover can replace LIVE with exactly as many bytes. Its new
+        // archive must be reconciled before we carry the old checksum into another append.
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if is_known_segment(&name) && !self.files.contains_key(name.as_ref()) { return Ok(false); }
+        }
         let written = append_live_bytes(&live, bytes, line, false)?;
         let newest = if event.ts.as_str() > last.as_str() {
             event.ts.clone()
@@ -354,17 +361,14 @@ impl Manifest {
             }
             let size = item.metadata()?.len();
             if let Some((old_bytes, old_last, old_sum)) = old.remove(&name) {
-                if old_bytes > size {
-                    if name==LIVE {possible_rotation=Some((old_bytes,old_sum,old_last.clone()));}
-                    else {record_loss(&mut lost, &old_last);}
-                }
-                if since.is_none() && size == old_bytes {
+                if since.is_none() && size == old_bytes && name != LIVE {
                     self.files.insert(name, (size, old_last, old_sum));
                     continue;
                 }
                 let (last, sum) = self.read_segment(&item.path(), since, out)?;
-                if old_bytes == size && sum != old_sum {
-                    record_loss(&mut lost, &old_last);
+                if old_bytes > size || (old_bytes == size && sum != old_sum) {
+                    if name == LIVE { possible_rotation = Some((old_bytes, old_sum, old_last)); }
+                    else { record_loss(&mut lost, &old_last); }
                 }
                 self.files.insert(name, (size, last, sum));
             } else {
@@ -373,8 +377,8 @@ impl Manifest {
                 self.files.insert(name, (size, last, sum));
             }
         }
-        if let Some((size,sum,ts))=possible_rotation {
-            if !added.contains(&(size,sum)){record_loss(&mut lost,&ts);}
+        if let Some((size, sum, ts)) = possible_rotation {
+            if !added.contains(&(size, sum)) { record_loss(&mut lost, &ts); }
         }
         if self.sum() != before {
             for (old_bytes, old_last, _) in old.values() {

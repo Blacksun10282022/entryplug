@@ -1,5 +1,5 @@
 plug index [--full] [--books]
-plug search <q...> [--mode lexical|vector|hybrid] [--scope tools|corpus|books|logs|memory|all] [--tool T] [--kind K] [--date-from D] [--date-to D] [--series S] [--view compact|spine] [-k N] [--per-doc N] [--history] [--no-stale] [--json]
+plug search <q...> [--mode lexical|vector|hybrid] [--scope tools|corpus|books|logs|memory|proposals|tools,logs|all] [--tool T] [--kind K] [--date-from D] [--date-to D] [--series S] [--view compact|spine] [-k N] [--per-doc N] [--history] [--no-stale] [--json]
 plug mcp
 plug status [--emit [pilot]] [--json]
 plug check [--quiet] [--no-expire] [--no-numbers] | plug check --contact claude-code|codex|antigravity

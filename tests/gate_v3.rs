@@ -752,3 +752,36 @@ fn telemetry_excludes_user_payloads_command_substrings_and_raw_search_queries() 
     assert!(obs["zero_hits"].as_u64().unwrap_or(0) >= 3, "unexpected zero_hits: {obs}");
     assert_no_leaks(&rev_text, forbidden, "review --json");
 }
+
+#[test]
+fn nested_edits_and_directory_moves_respect_the_project_boundary() {
+    let sb = Sandbox::git_committed("nested");
+    let root = sb.root_posix();
+    let nested = format!("{root}/self");
+    for (pilot, tool, cwd, command) in [
+        (Pilot::Codex, "shell", &root, "mv self/facts/ work/facts"),
+        (Pilot::ClaudeCode, "Bash", &root, "mv self work/old"),
+        (Pilot::Antigravity, "run_command", &root, "rm -r .kb"),
+        (Pilot::Codex, "shell", &nested, "echo text > RULES.md"),
+        (Pilot::ClaudeCode, "PowerShell", &nested, "Remove-Item -Recurse facts"),
+        (Pilot::Antigravity, "run_command", &nested, "echo text > ../.kb/hooks/stop"),
+        (Pilot::Codex, "shell", &nested, "echo text > $repo/.kb/hooks/stop"),
+        (Pilot::Codex, "shell", &nested, "apply_patch <<EOF\n*** Begin Patch\n*** Delete File: facts/new.md\n*** End Patch\nEOF"),
+    ] {
+        let payload = shell_payload(pilot, tool, command, cwd, "nested");
+        assert_denied(pilot, &sb.pretool(&payload), command);
+    }
+    if cfg!(windows) {
+        let mixed = shell_payload(Pilot::Codex, "shell", "rm -r .KB/HoOkS", &root, "win");
+        assert_denied(Pilot::Codex, &sb.pretool(&mixed), "mixed-case hooks");
+    }
+    let write = |cwd: &str, path: &str| sb.pretool(&json!({
+        "hook_event_name":"PreToolUse","cwd":cwd,"tool_name":"Write",
+        "tool_input":{"file_path":path,"content":"draft"}
+    }));
+    assert_denied(Pilot::ClaudeCode, &write(&nested, "style.md"), "nested file");
+    assert_denied(Pilot::ClaudeCode, &write(&nested, "../plug.yaml"), "relative parent");
+    assert_allowed(&write(&format!("{root}/work"), "plug.yaml"), "separate scratch file");
+    assert_allowed(&write(&nested, "records/test.md"), "nested record");
+    assert_allowed(&write(&root, "file:///長いパスの例.md"), "Unicode file URI");
+}

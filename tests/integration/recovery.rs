@@ -424,3 +424,62 @@ fn a_resolution_checks_author_candidates_revision_and_active_head_again() {
     assert!(r.accept(receipt(&informal),WEST));
     assert!(r.save("two").contains(WEST));
 }
+
+#[test]
+fn a_new_process_accepts_intact_rollover_and_still_detects_loss() {
+    // Simulate a crash between rename + append and manifest publication. An external
+    // rotator can also leave the replacement LIVE exactly as long as the old one.
+    for (same_size, append_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let r = Sandbox::new();
+        let kb = r.0.join(".kb");
+        r.log("telemetry.jsonl", &[event(8,"quote_pass"), event(0,"quote_pass")]);
+        assert_eq!(r.review()["coverage"]["complete"], true);
+        fs::rename(kb.join("telemetry.jsonl"), kb.join("telemetry.jsonl.1")).unwrap();
+        let replacement = [event(0,"quote_pass"), event(0,"quote_pass")];
+        r.log("telemetry.jsonl", &replacement[..if same_size {2} else {1}]);
+        if append_first {
+            r.call(&["gate","pretool"],json!({"tool_name":"Bash","tool_input":{"command":"pwd"}}));
+        }
+        for _ in 0..2 {
+            let after = r.review();
+            assert_eq!(after["coverage"]["complete"], true, "{after}");
+            assert_eq!(stats(&after)[2], if same_size {3} else {2});
+        }
+        fs::remove_file(kb.join("telemetry.jsonl.1")).unwrap();
+        let lost = r.review();
+        assert_eq!(lost["coverage"]["complete"], false);
+        assert_eq!(lost["coverage"]["lost_through"], event(0,"quote_pass")["ts"]);
+    }
+}
+
+#[test]
+fn nested_posttool_and_prompt_cooldowns_treat_topics_as_data() {
+    let r = Sandbox::new();
+    let path = r.0.join("plug.yaml");
+    let mut config = fs::read_to_string(&path).unwrap();
+    config.push_str("\nprompt_hints:\n  - {id: 'hi/../../other', pattern: 'ci/cd', hint: 'synthetic hint'}\n");
+    fs::write(path, config).unwrap();
+    r.call(&["index"],json!({}));
+    let topic = "ci/cd/../../../../sentinel";
+    let sentinel = r.0.join("sentinel");
+    fs::write(&sentinel, "unchanged").unwrap();
+    let mut edit = json!({"hook_event_name":"PreToolUse","session_id":"nested",
+        "cwd":r.0.join("self"), "tool_name":"Write","tool_input":{"file_path":"records/window-a.md"}});
+    assert!(r.call(&["gate","pretool"], edit.clone()).is_empty());
+    fs::write(r.0.join(A), format!("---\nkind: note\ntool: none\ntopic: {topic}\nsituation: sample\nverdict: test\n---\n")).unwrap();
+    edit["hook_event_name"]=json!("PostToolUse");
+    r.call(&["gate","posttool"], edit);
+    assert!(r.save("nested").contains(A));
+    let prompt = json!({"prompt":topic});
+    assert!(r.event("UserPromptSubmit","nested",prompt.clone()).contains("synthetic hint"));
+    assert!(!r.event("UserPromptSubmit","nested",prompt).contains("synthetic hint"));
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "unchanged");
+    for (kind,key) in [("hint","hi/../../other"),("pulse",topic)] {
+        let hash = hex::encode(Sha256::digest(key.as_bytes()));
+        assert!(r.0.join(format!(".kb/hooks/{kind}_{}", &hash[..16])).is_file());
+    }
+    let db=rusqlite::Connection::open(r.0.join(".kb/index.sqlite")).unwrap();
+    let pulse: (u64,u64) = db.query_row("SELECT sessions_since,fragments_since FROM topic_pulse WHERE topic=?",[topic],
+        |row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert_eq!(pulse,(1,1));
+}
