@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::domain::tokenize;
-use crate::store::{self, index, telemetry};
+use crate::store::{self, telemetry};
 use rusqlite::{params_from_iter, types::Value as SqlVal, Connection};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -22,31 +22,56 @@ pub struct SearchResult {
 
 fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_row("SELECT value FROM meta WHERE key='aliases'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
 
-// An index warning alone is insufficient for a revoked or deleted source. Virtual archive
-// entries are reconciled by the archive importer rather than the Markdown walker.
-fn inactive_files(cfg: &Config, con: &Connection) -> rusqlite::Result<HashSet<String>> {
-    let live: HashMap<_,_> = crate::config::walk(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
+// Check freshness and revocations in one walk. The index is never mutated during search.
+fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+    let mut live: HashMap<_,_> = crate::config::walk(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
     let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
     let mut rows = stmt.query([])?;
     let mut hidden = HashSet::new();
     while let Some(row) = rows.next()? {
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
-        if let Some(source) = live.get(&file) {
+        if let Some(source) = live.remove(&file) {
             if (source.mtime_ns,source.size)==info { continue; }
             let digest: String = row.get(3)?;
             if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) { continue; }
         }
         hidden.insert(file);
     }
-    Ok(hidden)
+    let changes = hidden.len() + live.len();
+    let stale = if store::SCHEMA_VERSION=="2" && !live.is_empty() { store::index::stale_lag(cfg) }
+        else if !store::is_v2_schema(con) { Some("older schema (needs rebuild)".into()) }
+        else { (changes>0).then(||format!("{changes} file(s) changed/removed since last index")) };
+    Ok((hidden,stale))
 }
 
-struct Visibility<'a> { cfg: &'a Config, hidden: HashSet<String> }
-impl Visibility<'_> {
+struct Visibility<'a> {
+    cfg: &'a Config, hidden: HashSet<String>, archive: Option<Connection>,
+    archive_stale: std::cell::Cell<bool>,
+}
+impl<'a> Visibility<'a> {
+    fn new(cfg: &'a Config, hidden: HashSet<String>, scope: &str) -> Self {
+        let archive = if matches!(scope,"logs"|"all"|"tools,logs") && !cfg.plug_off() && !cfg.is_excluded("archive-v3/messages.md") {
+            let path = cfg.kb_dir().join("archive-v3.sqlite");
+            if path.is_symlink() { None } else { store::open_ro(&path).ok().filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok()) }
+        } else { None };
+        Self { cfg, hidden, archive, archive_stale: std::cell::Cell::new(false) }
+    }
     fn allows(&self, file: &str) -> bool {
         (self.hidden.is_empty() || !self.hidden.contains(file)) &&
             (self.cfg.exclude_res.is_empty() || !self.cfg.is_excluded(file))
+    }
+    // Do this only for competitive candidates, before taking a slot. An archive deletion,
+    // role change or redaction must take effect even before a subsequent index refresh.
+    fn current(&self, file: &str, digest: &str) -> bool {
+        let Some(id) = file.strip_prefix("archive-v3/").and_then(|s|s.strip_suffix(".md")) else { return true; };
+        let ok = self.archive.as_ref().and_then(|db| {
+            let mut st = db.prepare_cached("SELECT at||' · '||pilot||' · '||role||' · '||kind||' ['||status||']'||char(10)||body
+                FROM messages WHERE id=? AND role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation') AND body<>''").ok()?;
+            st.query_row([id], |r| r.get::<_,String>(0)).ok()
+        }).is_some_and(|text| crate::util::sha1_hex(text.as_bytes())==digest);
+        if !ok { self.archive_stale.set(true); }
+        ok
     }
 }
 
@@ -74,9 +99,9 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
 
 fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &SearchOpts, is_books: bool, limit: usize) -> Result<Vec<SearchRow>, String> {
     let mut sql = if is_books {
-        format!("{COLUMNS}, '', '', '', '' FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
+        format!("{COLUMNS}, '', '', '', '', '' FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
     } else {
-        format!("{COLUMNS}{DECISION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN records r ON r.file = c.file WHERE fts MATCH ?")
+        format!("{COLUMNS}{DECISION}, CASE WHEN c.file LIKE 'archive-v3/%' THEN (SELECT sha1 FROM files WHERE file=c.file) ELSE '' END FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN records r ON r.file = c.file WHERE fts MATCH ?")
     };
     let mut vals: Vec<SqlVal> = vec![SqlVal::Text(fts_expr.into())];
     filters(&mut sql, &mut vals, opts, is_books);
@@ -85,8 +110,8 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
     vals.push(SqlVal::Integer(if access.hidden.is_empty() { limit as i64 } else { -1 }));
 
     let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
-    let rows = st.query_map(params_from_iter(vals), read_row).map_err(|e| format!("search query: {}", e))?
-        .filter_map(Result::ok).filter(|r| access.allows(&r.file)).take(limit).collect();
+    let rows = st.query_map(params_from_iter(vals), |r| Ok((read_row(r)?, r.get::<_,String>(17)?))).map_err(|e| format!("search query: {}", e))?
+        .filter_map(Result::ok).filter_map(|(r,digest)| (access.allows(&r.file) && access.current(&r.file,&digest)).then_some(r)).take(limit).collect();
     Ok(rows)
 }
 
@@ -97,12 +122,11 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     if opts.queries.len() > 32 || opts.queries.iter().any(|q| q.len() > 8192) { return Err("search supports up to 32 queries, each up to 8192 bytes".into()); }
     let (k, per_doc) = (opts.k.clamp(1, 60), opts.per_doc.clamp(1, 5));
     let lim = (k * 25).max(200);
-    let stale = (opts.check_stale && opts.scope != "books").then(|| index::stale_lag(cfg)).flatten();
     let state_con = (opts.scope != "books").then(|| store::open_ro(&cfg.index_path())).transpose()?;
-    let hidden = if let (Some(_),Some(con)) = (&stale,&state_con) {
-        inactive_files(cfg, con).map_err(|_| "cannot check current source permissions")?
-    } else { HashSet::new() };
-    let access = Visibility { cfg, hidden };
+    let (hidden, mut stale) = if let Some(con) = state_con.as_ref().filter(|_|opts.check_stale) {
+        source_state(cfg, con).map_err(|_| "cannot check current source permissions")?
+    } else { (HashSet::new(),None) };
+    let access = Visibility::new(cfg, hidden, &opts.scope);
     let aliases = state_con.as_ref().map(load_aliases).unwrap_or_else(|| store::open_ro(&cfg.index_path()).ok().map(|c| load_aliases(&c)).unwrap_or_default());
     let books_con = if opts.scope == "books" { Some(store::open_ro(&cfg.books_index_path())?) }
         else if opts.scope == "all" && cfg.books_index_path().is_file() { store::open_ro(&cfg.books_index_path()).ok() } else { None };
@@ -155,6 +179,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         telemetry::log_span(cfg, "search_call", &qd, "", "", None, Some(scope), Some(ms), Some(total));
         if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", "", None, Some(scope), Some(ms), Some(0)); }
     }
+    if access.archive_stale.get() && stale.is_none() { stale = Some("archive changed or unavailable".into()); }
     Ok(SearchResult { rows: merged, total, stale, view: opts.view.clone(), mode: mode.into(), fallback })
 }
 
