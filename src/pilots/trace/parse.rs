@@ -1,0 +1,184 @@
+use super::{safe_id, util, Archive, Cursor, Fallible};
+use chrono::{DateTime, Local, NaiveDateTime};
+use serde_json::Value;
+
+pub(super) struct Row {
+    pub text:String, pub role:&'static str, pub kind:&'static str, pub status:&'static str,
+    pub at:String, pub identity:String, pub new_turn:bool,
+}
+pub(super) fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
+fn flag(v:&Value,k:&str)->bool {v[k].as_bool()==Some(true)}
+fn date(ts:&str)->String {
+    if let Ok(d)=DateTime::parse_from_rfc3339(ts) { return d.with_timezone(&Local).format("%Y-%m-%dT%H:%M:%S%.3f").to_string() }
+    NaiveDateTime::parse_from_str(ts,"%Y-%m-%dT%H:%M:%S%.f").map(|d|d.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()).unwrap_or_default()
+}
+fn content(v:&Value)->String {
+    if let Some(s)=v.as_str(){return s.into()}
+    v.as_array().into_iter().flatten().filter_map(|b|{
+        if matches!(field(b,"type"),"text"|"input_text"|"output_text"|"Text"|"OutputText") {
+            b["text"].as_str()
+        } else {None}
+    }).collect::<Vec<_>>().join("\n")
+}
+fn tag<'a>(s:&'a str,name:&str)->Option<&'a str>{
+    s.split_once(&format!("<{name}>")).and_then(|(_,x)|x.split_once(&format!("</{name}>"))).map(|(t,_)|t.trim())
+}
+fn starts(s:&str,prefixes:&[&str])->bool {prefixes.iter().any(|p|s.starts_with(p))}
+
+pub(super) fn is_child(p:&Value)->bool{
+    p["source"].get("subagent").is_some() || matches!(field(p,"thread_source"),"subagent"|"sub_agent")
+        || flag(p,"isSidechain") || !field(p,"parent_conversation_id").is_empty()
+}
+pub(super) fn is_job(s:&str)->bool{
+    matches!(s,"exec"|"automation"|"scheduled"|"cron"|"background"|"subagent"|"agent"|"hook"|"scheduler")
+}
+
+type Piece=(&'static str,&'static str,String);
+fn realtime(text:&str)->Vec<Piece>{
+    // input is a synthesized delegation header, not an additional human turn.
+    let mut parts:Vec<Piece>=Vec::new();
+    for l in tag(text,"transcript_delta").unwrap_or_default().lines() {
+        let line=l.trim();
+        let who=line.split_once([':', '：']).map(|(w,b)|(w.trim().to_ascii_lowercase(),b.trim()));
+        match who {
+            Some((w,b)) if w=="user"=>parts.push(("user","prompt",b.into())),
+            Some((w,b)) if w=="assistant"=>parts.push(("assistant","unknown",b.into())),
+            Some((w,_)) if matches!(w.as_str(),"system"|"tool"|"developer")=>parts.push(("","","".into())),
+            _=>if let Some((_,_,body))=parts.last_mut(){body.push('\n');body.push_str(l);}
+        }
+    }
+    parts.retain(|(r,_,t)|!r.is_empty() && !t.is_empty());
+    if parts.is_empty() {
+        if let Some(input)=tag(text,"input") {parts.push(("automation","automation",input.into()))}
+    }
+    parts
+}
+
+fn prompt(text:&str,job:bool)->Vec<Piece>{
+    let s=text.trim();
+    if starts(s,&["# AGENTS.md instructions","<environment_context","<system-reminder","<local-command-","<bash-stdout",
+        "<bash-stderr","<user-prompt-submit-hook","<command-message","<command-name","<persisted-output",
+        "<available-deferred-tools","<skills_instructions","<permissions instructions","<turn_aborted",
+        "[SYSTEM NOTIFICATION","Stop hook feedback","[Request interrupted by user","This session is being continued from a previous conversation"]) {
+        return vec![]
+    }
+    if job || starts(s,&["<task-notification","<teammate-message","<subagent_notification","<agent_message","<scheduled",
+        "<automation","<cron","<hook_","You are a scheduled","This is an automated","Automation:","Automation ID:",
+        "[Scheduled","[Automated","Message Type: NEW_TASK","Message Type: MESSAGE","Message Type: FINAL_ANSWER",
+        "You are running in an automation","You are an automated","This is a scheduled","<system_notification"]) {
+        return vec![("automation","automation",s.into())]
+    }
+    if s.starts_with("<realtime_delegation>") {return realtime(s)}
+    if let Some(q)=tag(s,"send_user_message_question_reply").filter(|_|s.starts_with("<send_user_message_question_reply>")){
+        let mut out=Vec::new();
+        if let Ok(items)=serde_json::from_str::<Vec<Value>>(q){
+            for item in items {
+                out.push(("quote","quote",field(&item,"question").into()));
+                out.push(("user","annotation",field(&item,"answer").into()));
+            }
+        }
+        if out.is_empty() {out.push(("quote","quote",q.into()))}
+        return out
+    }
+    if starts(s,&["<quoted_text>","<quote>","<quoted_message>","<selected_text>","<user_selection>"]){
+        if let Some((q,a))=s.split_once("</").and_then(|(q,a)|a.split_once('>').map(|(_,a)|(q,a))){
+            return vec![("quote","quote",q.split_once('>').map_or(q,|(_,q)|q).into()),("user","annotation",a.trim().into())]
+        }
+        return vec![("quote","quote",s.into())]
+    }
+    if s.starts_with("> ") {
+        let mut quoted=Vec::new();
+        let mut lines=s.lines().peekable();
+        while let Some(line)=lines.next_if(|line|line.starts_with('>')) {quoted.push(line)}
+        return vec![("quote","quote",quoted.join("\n")),("user","annotation",lines.collect::<Vec<_>>().join("\n").trim().into())]
+    }
+    vec![("user","prompt",s.into())]
+}
+
+fn status(s:&str)->&'static str {
+    match s {
+        "interrupted"|"aborted"|"cancelled"|"failed"|"ERROR"|"CANCELLED"=>"interrupted",
+        "completed"|"complete"|"DONE"|"end_turn"|"stop_sequence"=>"complete",
+        "inProgress"|"in_progress"|"incomplete"|"partial"|"max_tokens"|"tool_use"|"RUNNING"=>"partial",
+        _=>"unknown"
+    }
+}
+
+pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,locator:&str)->Fallible<()>{
+    let p=v.get("payload").unwrap_or(v);
+    let ty=field(v,"type");
+    let mut job=c.automation;
+    let mut event=false;
+    let (who,text,phase,state,id)=match pilot {
+        "claude-code"=>{
+            if !matches!(ty,"user"|"assistant") || flag(v,"isCompactSummary") || flag(v,"isMeta") || flag(v,"isApiErrorMessage") || is_child(v) {return Ok(())}
+            let m=&v["message"];
+            job|=is_job(field(v,"userType")) || is_job(field(v,"entrypoint")) || is_job(field(v,"rowSource"));
+            let stop=field(m,"stop_reason");
+            let phase=match stop {"end_turn"|"stop_sequence"=>"final_answer","tool_use"=>"commentary",_=>""};
+            (ty,content(&m["content"]),phase,stop,field(v,"uuid"))
+        }
+        "antigravity"=>{
+            let role=match ty {"USER_INPUT"=>"user","PLANNER_RESPONSE"=>"assistant",_=>return Ok(())};
+            let mut t=content(&v["content"]);
+            if role=="user"{
+                if let Some(req)=tag(&t,"USER_REQUEST") {t=req.into()}
+                else if let Some((before,_))=t.split_once("<ADDITIONAL_METADATA>") {t=before.into()}
+                job|=!matches!(field(v,"source"),""|"USER_EXPLICIT"|"USER");
+            }
+            let tool=v["tool_calls"].as_array().is_some_and(|t|!t.is_empty());
+            let phase=if tool {"commentary"} else if field(v,"status")=="DONE" {"final_answer"} else {""};
+            (role,t,phase,field(v,"status"),field(v,"id"))
+        }
+        _=>{
+            if ty=="event_msg" {
+                match field(p,"type") {
+                    "task_started"|"turn_started"=>{
+                        c.turn=safe_id(field(p,"turn_id"));c.parent.clear();c.last.clear();c.pending.clear();return Ok(())
+                    }
+                    "turn_aborted"|"task_aborted"|"task_failed"=>return a.finish_turn(pilot,c,"interrupted"),
+                    "task_complete"|"turn_completed"=>return a.finish_turn(pilot,c,"complete"),
+                    "user_message"|"agent_message"=>event=true,
+                    _=>return Ok(())
+                }
+            }
+            if ty=="turn_context" {
+                let turn=safe_id(field(p,"turn_id"));
+                if !turn.is_empty() && turn!=c.turn {c.turn=turn;c.parent.clear();}
+                return Ok(())
+            }
+            if ty=="session_meta" {return Ok(())}
+            if !matches!(field(p,"type"),"message"|"user_message"|"agent_message"|"userMessage"|"agentMessage"|"") {return Ok(())}
+            let role=match field(p,"type") {"user_message"|"userMessage"=>"user","agent_message"|"agentMessage"=>"assistant",_=>field(p,"role")};
+            if !matches!(role,"user"|"assistant"){return Ok(())}
+            let text=content(p.get("content").or_else(||p.get("message")).unwrap_or(&p["text"]));
+            job|=is_job(field(p,"source")) || is_job(field(p,"origin")) || flag(p,"automated");
+            (role,text,field(p,"phase"),field(p,"status"),field(p,"id"))
+        }
+    };
+    if text.trim().is_empty() {return Ok(())}
+    let at=date(if pilot=="antigravity"{field(v,"created_at")}else{field(v,"timestamp")});
+    if pilot=="codex" {
+        // Event mirrors are not an independent speaker turn. Equal consecutive real
+        // prompts retain their own IDs, even within the same millisecond.
+        let signature=util::sha256_hex(format!("{who}\0{text}").as_bytes());
+        if c.last==signature && (event != (c.pending=="event")) {
+            c.last.clear();c.pending.clear();return Ok(())
+        }
+        c.last=signature;c.pending=if event {"event".into()}else{String::new()};
+    }
+    let pieces=if who=="user" {prompt(&text,job)} else {
+        let kind=match phase {"final_answer"|"finalAnswer"|"final"=>"final","commentary"|"progress"=>"progress",_=>"unknown"};
+        vec![("assistant",kind,text)]
+    };
+    let key=if !id.is_empty(){id.to_string()}else if let Some(i)=v["step_index"].as_u64(){format!("step-{i}")}
+        else {format!("{}:{}:{}",at,c.line,util::sha256_hex(pieces.first().map_or("",|p|&p.2).as_bytes()))};
+    for (i,(role,kind,text)) in pieces.into_iter().enumerate() {
+        let st=if role!="assistant" {"complete"} else if who=="user" {"unknown"}
+            else if kind=="progress" && status(state)!="interrupted" {"partial"}
+            else if kind=="final" && state.is_empty() {"complete"} else {status(state)};
+        let new_turn=pilot!="codex" || c.turn.is_empty() || c.turn==c.parent;
+        a.insert(pilot,c,&Row{text,role,kind,status:st,identity:format!("{key}:{i}"),at:at.clone(),new_turn},locator)?;
+    }
+    Ok(())
+}
