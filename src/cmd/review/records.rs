@@ -277,7 +277,7 @@ impl EffectiveRecord {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct RecordStats {
+pub(in crate::cmd) struct RecordStats {
     pub active_records: usize,
     pub superseded_records: usize,
     pub active_amendments: usize,
@@ -320,7 +320,7 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
+            p.symlink_metadata().is_ok_and(|m| m.is_file())
                 && p.extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))

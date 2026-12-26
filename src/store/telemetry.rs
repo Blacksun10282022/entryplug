@@ -36,11 +36,11 @@ pub fn record_blind_commitment(cfg: &Config, rel: &str, text: &str, verdict: &st
 
 // Journal fields are an allowlist. Values can originate in untrusted hook JSON or an
 // old journal segment. In particular, never format arbitrary command or query text here.
-fn safe_event(s:&str)->&str{
+pub(crate) fn safe_event(s:&str)->&str{
     match s {"gate_allow"|"gate_deny"|"search_call"|"zero_hit"|"quote_pass"|"quote_reject"|"review_done"=>s,_=>"other"}
 }
-fn safe_pilot(s:&str)->&str{match s{"codex"|"antigravity"|"claude-code"=>s,_=>""}}
-fn safe_rule(s:&str)->&str{
+pub(crate) fn safe_pilot(s:&str)->&str{match s{"codex"|"antigravity"|"claude-code"=>s,_=>""}}
+pub(crate) fn safe_rule(s:&str)->&str{
     match s {"berserk_lock"|"sortie_lock"|"sortie_except"|"allow"|"quote_verify"|"tools"|"corpus"|"logs"|"books"|"all"|"memory"=>s,_=>""}
 }
 fn safe_class(s:&str)->&str{
