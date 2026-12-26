@@ -272,7 +272,10 @@ fn collect_dir(dir: &Path, recursive: bool, exts: &[&str], out: &mut Vec<(PathBu
     }
 }
 
-pub fn walk(cfg: &Config) -> Vec<WalkFile> {
+pub fn walk(cfg:&Config)->Vec<WalkFile> {walk_scoped(cfg,None)}
+// None is the complete check inventory, including historical proposals and checks.
+pub(crate) fn walk_scoped(cfg:&Config, scope:Option<&str>) -> Vec<WalkFile> {
+    let wants=|area:&str|scope.is_none_or(|s|s=="all" || s.split(',').any(|a|a==area));
     let (mut out, mut buf) = (Vec::new(), Vec::new());
     let push_one = |out: &mut Vec<WalkFile>, p: PathBuf, area: &str, sub: &str, tool: &str| {
         if let Ok(m) = std::fs::metadata(&p) { if m.is_file() { let rel = cfg.rel(&p); if !cfg.is_excluded(&rel) { let (mtime_ns, size) = meta_stat(&m); out.push(WalkFile { path: p, rel, area: area.into(), sub: sub.into(), tool: tool.into(), mtime_ns, size }); } } }
@@ -285,23 +288,26 @@ pub fn walk(cfg: &Config) -> Vec<WalkFile> {
         }
     };
     let sdir = cfg.self_dir();
-    push_one(&mut out, sdir.join("RULES.md"), "rules", "", ""); push_one(&mut out, sdir.join("style.md"), "style", "", "");
-    for (d, rec, a, sk) in [(sdir.join("facts"), true, "facts", None), (cfg.memory_dir(), true, "memory", Some("MEMORY.md")), (cfg.records_dir(), false, "record", None)] { collect_dir(&d, rec, &["md"], &mut buf); push_buf(&mut out, &mut buf, a, "", "", sk); }
-    for sub in ["pending", "rejected", "applied"] { collect_dir(&cfg.proposals_dir().join(sub), false, &["md"], &mut buf); push_buf(&mut out, &mut buf, "proposal", sub, "", None); }
-    for t in &cfg.tools {
+    if wants("tools") {push_one(&mut out, sdir.join("RULES.md"), "rules", "", ""); push_one(&mut out, sdir.join("style.md"), "style", "", "");}
+    for (d, rec, a, sk) in [(sdir.join("facts"), true, "facts", None), (cfg.memory_dir(), true, "memory", Some("MEMORY.md")), (cfg.records_dir(), false, "record", None)] {
+        if !wants("tools") && !(a=="memory" && wants("memory")) {continue;}
+        collect_dir(&d, rec, &["md"], &mut buf); push_buf(&mut out, &mut buf, a, "", "", sk); }
+    for sub in ["pending", "rejected", "applied"].into_iter().filter(|s|wants("proposals") && (*s=="pending" || scope.is_none())) { collect_dir(&cfg.proposals_dir().join(sub), false, &["md"], &mut buf); push_buf(&mut out, &mut buf, "proposal", sub, "", None); }
+    for t in cfg.tools.iter().filter(|_|wants("tools")) {
         push_one(&mut out, t.dir.join("SKILL.md"), "manual", "skill", &t.name); push_one(&mut out, t.dir.join("READING.md"), "reading", "", &t.name);
         for (sd, rec, a, sub, exts, sk) in [("dict", false, "dict", "", &["md"][..], None), ("playbooks", false, "playbook", "", &["md"][..], Some("INDEX.md")), ("materials", true, "material", "materials", &["md"][..], None), ("kit", true, "material", "kit", &["md"][..], None), ("checks", false, "checks", "", &["py"][..], None)] {
+            if a=="checks" && scope.is_some() {continue;}
             collect_dir(&t.dir.join(sd), rec, exts, &mut buf); push_buf(&mut out, &mut buf, a, sub, &t.name, sk);
         }
     }
-    for c in &cfg.corpus { collect_dir(&cfg.root.join(&c.path), true, &["md", "txt"], &mut buf); push_buf(&mut out, &mut buf, "corpus", &c.sub, &c.tool, None); }
-    if let Some(ldir) = cfg.logs_dir() {
+    for c in cfg.corpus.iter().filter(|_|wants("corpus")) { collect_dir(&cfg.root.join(&c.path), true, &["md", "txt"], &mut buf); push_buf(&mut out, &mut buf, "corpus", &c.sub, &c.tool, None); }
+    if let Some(ldir) = wants("logs").then(||cfg.logs_dir()).flatten() {
         // The same virtual logs/ path can refer to a different mounted source.
         let mount=util::sha256_hex(util::posix_str(&ldir).as_bytes());
         collect_dir(&ldir, false, &["md"], &mut buf);
         for (p, mtime_ns, size) in buf.drain(..) {
             if let Some(rel) = p.file_name().and_then(|s| s.to_str()).filter(|n| n.len() == 13 && n.as_bytes()[4] == b'-' && n.as_bytes()[7] == b'-').map(|n| format!("logs/{}", n)) {
-                if cfg.is_excluded(&rel) || cfg.is_excluded(&cfg.rel(&p)){continue;}
+                if !cfg.exclude_res.is_empty() && (cfg.is_excluded(&rel) || cfg.is_excluded(&cfg.rel(&p))) {continue;}
                 out.push(WalkFile { path: p, rel, area: "log".into(), sub: mount.clone(), tool: String::new(), mtime_ns, size });
             }
         }
