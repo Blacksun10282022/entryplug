@@ -1,163 +1,94 @@
 [English](README.md) | 简体中文
 
-# entryplug · 插入栓
+# Entry Plug 3.0 · 插入栓
 
-## 大白话
+上次为什么选这条路，最后怎么做的，后来有没有验证？Entry Plug 让 Claude Code、Codex 和 Antigravity 在本机查阅同一套判断记录。Rust 命令 `plug` 负责索引 Markdown，通过 MCP 提供检索和会话回看，还能在项目里安装受保护文件与外发命令的检查钩子。
 
-EntryPlug 是给 AI 编码 agent（Claude Code、Codex 与 Antigravity）加装的一层治理底座：一个纯 Rust 单文件命令行（`plug`）加一个只读 MCP 服务器（零 Python 或运行时依赖）。你把自己的规则、事实与过往判断写进个人仓库，agent 通过 MCP 检索并据此工作；EntryPlug 的职责是防止 agent 擅自改写它们，也防止它不问一声就以你的名义往外发东西。
+公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。使用它的客户端叫**驾驶员**，可复用的说明书和配套资料叫**装备**。默认检索在本机运行，无需 Python、模型权重或在线账户。
 
-两条边界由代码强制执行，不靠提示词：
+## 五分钟上手
 
-- **受保护文件。** 跨三驾驶员统一的 `PreToolUse` 工作区暴走锁、Claude Code 的 `permissions.deny` 与 Git `pre-commit` 钩子三层共同拦截对规则、事实、`plug.yaml` 及已登记装备的编辑与提交。agent 只能写一份 Unified Diff 改装申请，只有主人能批准落地。
-- **对外动作。** 同一个 `PreToolUse` 钩子（`plug gate pretool`）拦截常见对外写命令（`git push`、`gh`、HTTP POST、邮件、发布与发送类工具），已在 Claude Code、Codex 与 Antigravity 实机验证。它是绊线，不是沙箱：名单之外的代码仍可访问网络。
-- **可观测性。** 每次门禁拦截、检索与引文核验都写入按日轮转的本地日志；`plug review --otel` 可导出兼容 OpenTelemetry 的 OTLP/JSON 会话追踪，并汇总拦截率、检索延迟与引用核验率。
+先在引擎仓库运行 `cargo build --release --locked`。依赖已缓存时可以加 `--offline`。将 `target/release` 加到 PATH，然后转到引擎仓库外、由你管理的目录，运行下面几条命令。
 
-实测数据（详见[怎么衡量](#怎么衡量)）：单文件 release 二进制 **3.15 MiB**（生产 Rust 代码 **3,700 行**）；公开 50 题黄金集 recall@10 为 **0.98**（零外部中文分词器）；封锁、并发热索引与防泄露棘轮在 `cargo test --offline` 中全部通过。私有盲测中，带 EntryPlug 的回答在四个不同模型上各自 6/6 全胜（单一评委、作者自选题，局限见下文）。
-
-本文其余部分沿用项目自己的词表：agent 叫**驾驶员**，个人规则与记录叫**素体**，专用工具叫**装备**，两条封锁叫**暴走封锁**和**出击封锁**。
-
----
-
-entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出发工作，却从不改写它。三种文件形状，一个只读的搜索接口，两道由机器强制执行的封锁，一个自检。它不做判断，不做编排，也不会自己学习。随附一件孙子示例装备，所以自动化验收测试和一个可复现的基准测试都能在五分钟内跑完。另附一份纯英文示例内容仓 `example-en/`（一位工程负责人的素体，加一件评审技术与供应商决策的装备 `adr`）：机器认的每个章节名和标记都有中英两种写法，用哪种都行，也可以混用（D103，对照表在 `docs/SHAPES.md`）。这是我自己在用的东西。它不是一个通用产品。
-
-*entryplug 是任何驾驶员（Claude Code、Codex 或 Antigravity）插入某个人的**素体**（规则、记录、记忆、事实）、用那个人的**装备**（工具）作战时所插的那根插栓。主人从不驾驶；驾驶员从不改素体。这个模式叫**素体与装备**。*
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
-  <img src="docs/architecture-zh-light.svg" width="100%" alt="架构：驾驶员（Claude Code、Codex 或 Antigravity）向纯 Rust 单文件机器查询；机器提供只读 MCP 搜索，读取素体（规则、记录、记忆、事实）和装备（说明书与字典）。直接改受保护文件会被暴走封锁（PreToolUse 工作区锁 + deny + pre-commit）拦下。记录和 Unified Diff 改装申请交给主人，只有主人批准并写入。任何对外的动作都会被出击封锁（plug gate pretool）拦下。">
-</picture>
-
-有三样东西被衡量，用三种不同的方法，从不并成一个数：
-
-- 检索跑在一个**公开黄金集**上，50 个用例，谁都能重跑：recall@10 是 0.98（中文 0.96，英文 1.00）。
-- 用 `cargo test --locked --offline` 验证封锁、并发、会话恢复和隐私检查。实际安装的驾驶员分别跑 `plug check --contact <pilot>`。
-- 一个**私有盲测**跑在主人自己的处境上，以哈希登记：盲选在全部六个处境都选了带装备的那份，对四个不同的驾驶员各自如此（95% 区间 0.61 到 1.00）。
-
-## 它做什么（全都在机器里；内容从不在这儿）
-
-| 命令 | 作用 |
-|---|---|
-| `plug index [--full] [--books]` | 用 rayon 并行遍历内容仓，校验形状，以纯 CJK 二元组 + 小写 ASCII 写入 Schema v2 `.kb/state.sqlite`（无内容双列 FTS5，标题 20× 权重）与可选冷库 `.kb/books.sqlite`；生成受上限约束（<=50 KB）的 Active-Heads `index.md`、各装备 `playbooks/INDEX.md`，并镜像说明书到驾驶员 skills 目录 |
-| `plug search` / MCP `search` | 严格只读（`SQLITE_OPEN_READ_ONLY`）：多查询轮转合并、别名展开，支持 `tools` / `corpus` / `books` / `logs` / `memory` / `all` 范围，默认只返 Active Heads（`--history` 含历史被取代记录），支持 `--view compact\|spine` 及日期/系列/装备过滤。**不做重排**；MCP 永不写盘，索引过期时在结果首行显式告警 |
-| `plug status [--emit] [--json]` | 开机自检（7 层：索引、素体、AT-Field、暴走封锁、出击封锁及精确 matcher 审计、Worktree 相对 `HEAD` 漂移、装备舱）外加 `.plug-off`、`Records due` 与 `Review due` 提示行。仅索引层不可用时以非零退出 |
-| `plug check [--no-numbers] [--no-expire]` | 检查格式、引文、规则编号、地图页和已追踪且未改动的装备检查脚本。加 `--no-numbers` 保留数字页和握手记录，加 `--no-expire` 保留过期待批提案。单独运行 `plug check --contact <pilot>` 会写入该端四步检查结果。 |
-| `plug handoff <receipt> <relative-record-path>` | 在接收方的会话中确认接手哪条记录。凭条只能用一次，先前的授权留在原会话。 |
-| `plug apply <proposal>` | 仅限主人的改装审批：校验 `base` 短哈希，支持 ```diff Unified Diff（新增文件用 `base: new` 全文或 `retire` 退役），引入新 ERROR 或提交失败自动完整回滚，`--only` 原子提交并重建索引；修改 `plug.yaml` 时自动同步已装驾驶员配置 |
-| `plug gate <subcommand>` | 内置原生钩子（`pretool` / `posttool` / `prompt` / `precommit` / `precompact` / `stop`）：三驾驶员统一工作区暴走锁 + 出击封锁、并发 WAL 单文件热索引 + 盲测承诺 + 快速引文核验、跨驾驶员 `prompt_hints` 与 `topic_pulse` |
-| `plug trace sync` | 从 Claude Code / Codex / Antigravity 的 JSONL 会话日志按字节偏移增量抽取对话（按仓名过滤，脱敏密钥/私钥/密码/卡号/证件号，超长粘贴分流到 `粘贴/`），落盘 `logs/` 并供 `scope=logs` 检索 |
-| `plug review [--since] [--topic] [--json] [--otel]` | 汇总到期决策、`topic_pulse` 热点主题与 Loop B 可观测指标（门禁拦截率与 P95 延迟、检索 P50/P95 与零命中率、实时引用核验率、按驾驶员分组），生成供主人复盘的摘要；`--otel` 导出按会话 `traceId` 串联的 OpenTelemetry OTLP/JSON spans（`--mark-reviewed` 重置计数，绝不自动改写规则或记忆） |
-| `plug eval` / `plug hash` | 黄金集 recall@10（支持 YAML 与 Markdown 表，中文召回为零即 ERROR）与本地 git blob 8 位短哈希 |
-| `plug init --pilot claude-code\|codex\|antigravity\|both\|all` | 幂等装配 `pre-commit`、Claude `.claude/settings.json` + `.mcp.json`、Codex `.codex/hooks.json` + `.codex/config.toml`、Antigravity `.agents/plugins/entryplug/`、内嵌地图模板（仅缺失时写入）、说明书镜像及 `work/` / `workshop/` |
-
-两条禁令由内置原生钩子（`plug gate`）强制执行，不是靠提示词。
-
-**暴走封锁**（不要改规则或装备，不要造新装备；改成写一条 Unified Diff 改装申请）由三层共同守门：三驾驶员统一的 `PreToolUse` 工作区暴走锁（`plug gate pretool`，覆盖文件编辑工具、shell 写命令与 `.kb/hooks/**`）、Claude Code 的 `permissions.deny`，以及 git `pre-commit` 钩子（`plug gate precommit`）。它的保护策略读自 `git show HEAD:plug.yaml`，所以在工作区把 `unprotected:` 放宽、又不把这份配置暂存，什么也换不来（2026-09-07 审计 X-01）；HEAD 里没有 `plug.yaml` 时它退回工作区并在 stderr 上明说。硬不等于密不透风：`--no-verify` 和 `KB_APPROVE=1` 是两个有记录在案的绕过方式，都会留下痕迹，也都归主人用。
-
-**出击封锁**（不以主人的名义送出任何东西；先问）运行在同一个 `plug gate pretool` 钩子里，一份 Claude Code、Codex 和 Antigravity 共用的名单。它是常见对外写命令的绊线，不是沙箱：读放行（不带写方法的 curl/wget、WebFetch、读邮件），名单上的写形式拒绝（带写方法或上传参数的 curl/wget、PowerShell 的 -Method Post/-Body、Python 的 requests.post/httpx/smtplib、ssh/scp/sendmail、git push、gh、Artifact、MCP 的 send/reply/forward/submit/pay/publish），名单外的它看不见：任意代码的网络写入、浏览器点击（2026-09-07 审计 X-02）。一条规则可以带 `except`：整条命令从第一个字符到最后一个字符都匹配它，这条规则才让路（闸自己加首尾锚，前后带不了别的东西），每次这样放行在遥测里记成 `sortie_except`（D102）。决定是一个退出码为 0 的进程在 stdout 上打出的一行 JSON（Claude/Codex 用 `hookSpecificOutput.permissionDecision: "deny"`，Antigravity 用 `{"decision": "deny", "reason": …}`；D65、D88）。Codex 自己的 `approval_policy` 和 `sandbox_mode` 叠在上面当第二层；`plug check --contact codex` 会把两者都打出来。Antigravity 的 shell 工具（`run_command`、`send_command_input`、`manage_task(send_input)`）与 MCP 调用（`call_mcp_tool` / `mcp_*`）由 `src/pilots/mod.rs` 统一归一。此外 Claude Code 与 Codex 还有压缩固定项（`plug gate precompact`）和每会话一次的 Stop 钩子记录提醒（`plug gate stop`）。
-
-## 为什么会有它
-
-一个同类的、被广泛使用的工具，13,000 星，对每一个中文查询都悄无声息地什么都不返回，持续了三个半月。这就是为什么在这里中文召回为零是一个 ERROR，而不是警告，也是为什么 `plug eval` 一看到就以非零退出。
-
-2026-09-02 的一次全面复查，找出八个缺陷，绿的测试套件和绿的验收脚本都放它们过去了。每一个都在封锁真正的强度上。出击封锁从没看见过 PowerShell 工具。pre-commit 在 git 默认的 `quotePath` 下读不出中文文件名，于是把那些文件悄悄地留在了没保护的状态。两个环境变量能改掉 pre-commit 检查的对象。每个修复都带着一个在旧代码上会失败的测试落地（D65 到 D72），每个都在第二天用两个驾驶员的实机会话重新验证过。
-
-接着机器是被砍，不是被养大。开机面板离开了模型的上下文，去了主人的屏幕。pre-commit 被削到只做拒绝、别的都不做。索引学会了在读取时自己重建。记录提醒被改成一次会话只提醒一遍（D73 到 D79）。
-
-2026-09-07 一次外部审计以只读的方式读了两个仓，找出两条绕过封锁的路。pre-commit 的保护策略取自工作区，于是一行没有提交的 `unprotected:` 就能替一次并不包含这行的提交解开保护路径。而出击封锁是一份命令拼法的名单：一个普通的 `requests.post(...)` 写在钩子确实匹配到的 Bash 调用里，它从来没看见。两条都在当天修掉，各配一个在旧代码上会失败的测试，测试从 127 个变成 134 个。审计自带的修复计划大半没有采纳：主键、迁移作业、交叉矩阵、签认流程，这些是给多人产品做的，而这是一个人自己用的工具。除了那两个洞，审计值钱的地方是措辞：这份 README 里有几处说法比代码更满，现在改成代码真正做到的样子。
-
-有一次一个盲评委仅凭文件名就写出了一份完整、笃定的判定，因为它的读文件工具被拒了。有一条规则就是从这来的：一份判定必须引用两处你能在正文里找到的具体内容，否则作废（`docs/BENCH.md`）。
-
-## 五分钟
-
-```
-git clone https://github.com/Blacksun10282022/entryplug.git && cd entryplug
-cargo build --release       # 产出单文件 target/release/plug(.exe)，约 3 MB，零运行时依赖
-plug --root example-tool index --full
-plug --root example-tool status
-plug --root example-tool search 诡道
-plug --root example-tool check
-plug --root example-tool eval bench/public/goldset-sunzi.yaml
-cargo test --offline        # C0-C4 验收、v2 门禁/并发/Diff、LOC 与防泄露棘轮测试
+```sh
+plug init my-base
+cd my-base
+plug index
+plug search deployment --view spine
+plug doctor
 ```
 
-`plug search` 默认覆盖字典、打法和记录；语料要加 `--scope corpus`（MCP 上是 `scope=corpus`）。没有命中时，末行是 `showing 0/0`；没有索引时它会明说，并以 1 退出。
+`my-base` 必须为空或尚未创建。打开检索结果对应的 Markdown，核对虚构的部署判断。新建工作区不会安装钩子或导入会话，第一次诊断可能提示钩子缺失、归档覆盖未知。
 
-上面跑的是示例上的机器。要让它从你自己的判断出发工作，就造你自己的素体（下一节）。集成模板在 `pilots/claude-code/`、`pilots/codex/` 和 `pilots/antigravity/`，原生闸门在 `src/gates/mod.rs`，形状在 `docs/SHAPES.md`，一路上做过的每个决定在 `docs/DECISIONS.md`。
+[3.0 操作指南](docs/V3.md) 介绍如何接入客户端、核对权限、同步本地会话、启用可选的语义检索和回滚版本。
 
 ## 造你自己的素体
 
-entryplug 是机器：克隆一次就好，你自己的东西不要放进去。你的素体是另一个属于你自己的 git 仓，结构照 `example-tool/`。**在那个仓里工作**：Claude Code、Codex 或 Antigravity 要在那里打开，不要在 `entryplug/` 里打开，因为 deny 规则只约束项目根就是内容仓的会话，而 Antigravity 只会从它启动的位置往上找插件。
+在安装钩子前修改 `plug.yaml` 和初始规则，替换演示文件，检查 `.gitignore` 和准备提交的内容。凭据不要写进笔记、判断记录或 Git。
 
-```
-mkdir my-unit && cd my-unit && git init
-cp <entryplug>/example-tool/plug.yaml .     # 然后把 tools: 改成 []、设好 language:，outbound: 那段保留
-mkdir -p self/facts self/records proposals/pending
-# 写好 self/RULES.md、self/style.md 和 self/facts/ 里的一个文件（见下），然后：
-git add -A && git commit -m "Base: first rules"
-plug init --pilot claude-code               # 或 codex、antigravity、both（前两个）、all：装上两道封锁
-git add -A && git commit -m "plug init"
-plug index && plug status                   # 面板最后一行应是 SYNC RATE 100.0%
-plug check --contact claude-code            # 四步全 OK
-claude                                      # 或 codex，或在这个文件夹上开 agy / Antigravity app；永远从这里启动
-```
+| 位置 | 放什么 |
+|---|---|
+| `self/RULES.md` 和 `self/style.md` | 希望长期执行的规则和表达偏好 |
+| `self/facts/` | 有来源、可核对的事实。初始配置将此目录排除在检索之外。 |
+| `self/records/` | 每条判断或笔记一个文件，标明日期，引用相关证据 |
+| `self/memory/` | 共享记忆正文。可以先用 `plug memory --compare <目录>` 核对客户端副本。 |
+| `tools/` | 登记过的装备说明书和配套资料 |
+| `proposals/pending/` | 等主人审阅的受保护文件修改提案 |
+| `work/` 和 `workshop/` | 交付件和草稿，默认不进索引 |
+| `.kb/` | 私有的本机状态。其中可能保留唯一的归档副本或复盘历史。 |
 
-顺序要紧。`plug.yaml` 定好、第一批规则写好，都要在 `plug init` **之前**。装上之后，`self/RULES.md`、`self/facts/`、`plug.yaml` 和登记在里面的每件装备就锁上了：驾驶员改不了，碰到它们的提交会被拒。从那以后，改动就是驾驶员写进 `proposals/pending/` 的改装申请，由你用 `plug apply` 批准（见[主人的两行命令](#主人的两行命令)）。复制来的 `outbound:` 那段要留着：没有它，出击封锁就没有东西可拦。
+给素体单独建立 Git 仓库。初始规则核对并提交后，用 `plug init --pilot codex --print` 预览配置，再用 `plug init --pilot codex` 安装。检查生成的文件，在客户端确认项目信任。另两个客户端分别用 `claude-code` 和 `antigravity`。在素体目录打开对应客户端，运行 `plug status`，并按实际安装的驾驶员分别运行 `plug check --contact codex` 等接触检查。
 
-### 里面放什么
+### 权限边界
 
-- **`self/RULES.md`**：五到十个你反复要做的决定。分两层比较好用，跟示例一样：底线（撞上就停，驾驶员指出冲突，不能不同意）和判断规则（驾驶员可以不同意，但要说出是哪条、为什么，最后你定）。一行一条：`- J1 · 陈述 [YYYY-MM · 来源]`。文件开头是 `model: … reviewed: YYYY-MM-DD`，结尾是一个 `## 已退役` 段，规则退役时挪到这里，不删。机器按原样读三个标记：`复核 YYYY-MM`（到期复核）、段标题里的 `到期 YYYY-MM-DD`（整段作废）、段标题里的 `退役`（已退役）；英文素体对应写 `review by YYYY-MM`、`expires YYYY-MM-DD`、`## Retired`。完整格式在 `docs/SHAPES.md`。
-- **`self/facts/`**：关于你处境的、能核实的事（日期、数字、约束），每条带来源。不放看法。
-- **`self/style.md`**：回答该是什么样：语言、长短、哪些不要。
-- **`self/records/`**：先空着。飞行记录由驾驶员在你干活时写，新规则从这里长出来。
-- **`tools/`**：第一天不要造装备。同一类问题反复出现了，再照 `example-tool/tools/sunzi/` 的样子在 `workshop/` 里造一件，然后用改装申请登记。
+- 工具调用前检查可识别的编辑和命令行写入。提交前钩子检查暂存内容，优先采用已经提交的保护策略。Claude Code 另有拒绝规则。改动受保护区域需要[主人审阅提案](#主人的两行命令)。
+- 外发检查覆盖 `outbound` 配置命中的命令。浏览器点击、未知工具和任意程序可能绕过检查。即使钩子放行，代主人对外操作仍需批准。
+- `exclude` 限制检索可见性。文件保护、Git 忽略、会话采集和客户端访问权限分别管理。
+- `.plug-off` 会停用素体检索，并放宽外发检查、提醒和会话绑定。工作树保护与提交前检查继续生效。
+- 装备默认只镜像到项目内。显式使用 `--link-skills` 还会在用户主目录下创建副本。遇到内容冲突，保留个人文件供人工核对。
 
-### 让驾驶员帮你搭
+## 找回判断和依据
 
-多数人会让驾驶员来动手。在新建的空文件夹里做，在 `plug init` 之前做，规则要是你自己的：
-
-```
-在这个文件夹里搭一个 entryplug 内容仓，以 <entryplug>/docs/SHAPES.md 和 <entryplug>/example-tool/
-为参照。从示例复制 plug.yaml，把 tools 设成 []、language 设成中文，outbound 那段保留。建
-self/RULES.md，只要文件头和两层、不要规则，再建 self/style.md、self/facts/、self/records/。然后一次
-问我一个问题，问我反复要做的决定，把我的回答用我的原话写成规则。不要自己编规则。提交前先给我看
-RULES.md。不要跑 plug init。
+```sh
+plug search "rollout" "rollback" --scope tools,logs --per-doc 1 -k 6
+plug search deployment --history --view spine --json
+plug search deployment --scope proposals
+plug review --since 7d --topic deployment --json
 ```
 
-模型自己写出来的素体装的是模型的判断，不是你的；封锁只保护你放进去的东西。
+默认使用词法检索，在 `tools` 范围内找当前有效的记录、说明书和共享资料。其他范围包括 `memory`、`corpus`、`books`、`logs` 和 `all`。根据文件和行号回查原文。索引过期时运行 `plug index`，需要重建单独配置的书库时加 `--books`。
 
-### 机器变了之后，更新一个已装好的仓
+- `supersedes` 取代指定旧记录。加 `--history` 可以查回旧判断。
+- `extends` 把另一条独立判断关联到旧记录。它有自己的选择、结果和期限。
+- `amends` 明确修订原判断，复盘和到期提醒会采用修订信息。早期复盘还会把 `extends` 当成修订，升级后请复核提醒。程序不会改写原始记录。
 
-`plug init` 是幂等的，但它只在地图（`CLAUDE.md` / `AGENTS.md` / `GEMINI.md`）缺失时才写，因为它们是留着装好之后给人改的。值得知道的后果：这里改正了一个模板，早先装好的仓仍留着旧文字。生成的文件（钩子、deny 规则、`.mcp.json`、说明书镜像）会因重跑 `plug init` 而刷新；地图不会。所以升级机器之后，按你用的驾驶员重跑 `plug init`（三个都用就是 `--pilot all`），再把你的地图和 `pilots/claude-code/CLAUDE.md`、`pilots/codex/AGENTS.md`、`pilots/antigravity/GEMINI.md` 做 diff，把变了的部分抄过去。`plug check` 会机械地抓出那一条会误导驾驶员认识自己边界的过期说法（代码 `map_claim`）；其余的都靠 diff。
+可选语义检索依靠本地 ONNX 编码器和独立缓存。`--mode hybrid` 合并词法与语义候选，`--mode vector` 请求语义近邻。请看返回的 `mode` 和 `fallback`，核对实际生效的模式。[离线配置说明](docs/V3.md#optional-offline-semantic-search)
 
-## 会话续接和复盘覆盖范围
+## 会话续接和复盘
 
-确认新建记录后，程序把该版本关联到当前对话。补写其他旧记录不会改变关联。Codex 和 Claude Code 在压缩后再次核对。Antigravity 每次调用前按当前对话标识核对，同一父对话下的不同会话各自独立。只有单轮标识、记录不存在或版本变化时，沿用客户端摘要及当前请求。旧共享文件不参与续接，之前的授权不会随交接转移。
+先用 `plug trace sync --dry-run` 预览，再用 `plug trace sync` 将符合项目范围、经过遮蔽的可见消息写入 `.kb/archive-v3.sqlite`。用 `plug catchup` 按轮次回看，用 `plug index` 更新索引后再按 `--scope logs` 搜索。已有的逐日 Markdown 仍可作为只读来源。遮蔽后的归档仍应按敏感资料保管。
 
-在接手窗口说「接手 Codex 的兰花步道项目」，也可以省略来源，说「接手兰花步道」。程序会在现有记录中按作者、主题或文件名里的完整词组核对。只有一条符合条件且未被取代时，直接关联到当前会话。遇到别称或多个分支，接手窗口会结合记录和流水核对，仍有歧义时简短问一次。确认后由接手窗口完成关联。程序会再次检查路径、来源和候选版本。说「取消接手」即可解除。
+MCP 提供 `search` 和 `catchup` 两个读取工具，都不会启动同步或安装。回看短答时可能附上此前的问题，缺少最终回答时标为未知。在接收窗口可以说「接手 Orchid Trail」或「取消接手」。之前的批准只对原会话有效。
 
-也可以单独发 `@pin self/records/<文件名>.md` 或 `@pin clear`。交接的记录优先于新建记录。普通新建记录要经过同一次写入前后的配对事件才会自动关联。连续 30 天不用的关联会过期。
+`plug review` 显示实际观测与覆盖范围，无法计算的比例会留空。复盘完成后才用 `--mark-reviewed` 标记。`plug doctor --html report.html` 在新文件中生成仅含计数和检查结果的离线报告。配置检查和客户端实测需要分开核实。
 
-`plug review --since 7d` 从七天前的本地零点开始统计。文字和 JSON 报告都会给出保留区间、已知缺口、损坏行和最近复盘时间。覆盖不完整时，计数仅代表实际读到的事件。当前日志沿用 `telemetry.jsonl`，同时读取旧版 `.1` 及按日归档的文件。跨日或写满 5 MiB 时分段，保留今天和前 30 个日期，合计上限 100 MiB。最近一次复盘完成时间另存于 `last-review.json`。只有 `--mark-reviewed` 会登记新的完成时间。
+## 怎么衡量
 
-## 开机面板
+依赖已缓存时运行 `cargo test --locked --offline`。测试覆盖英文示例、中文召回、索引、恢复、权限、并发、遥测隐私和源码预算。需要单独验证词法检索时，给 `example-tool/` 的临时副本建索引，再从引擎仓库运行 `plug --root <副本目录> eval bench/public/goldset-sunzi.yaml`。
 
-`plug status` 是开机自检。它是一块由实测事实组成的面板：索引是真的被查询、被计时的。它从不是规则，也从不是搜索结果。
+参阅[文件格式](docs/SHAPES.md)、[设计决策](docs/DECISIONS.md)、[版本记录](STATUS.md)和[合成示例](#插上插栓和不插的区别)。每个客户端的信任状态和真实归档覆盖需要在安装环境中核验。
 
-![boot panel](docs/boot-panel.svg)
+## 主人的两行命令
 
-上面这块面板是孙子示例装备出厂时、`plug init` 之前的样子。自检发现索引、素体、工作区和装备舱是健康的（`[OK]`），封锁还没装（`[NG]`），并写明了该跑什么（`plug init --pilot all`）。面板报告的是它真正查到的东西：在内容仓里 `plug init` 会装上暴走封锁，出击封锁则在每个驾驶员信任了钩子之后各自变绿。在这些封锁装好之前报橙色，正是自检在起作用。
+驾驶员可以准备提案并预览差异。批准或拒绝由主人决定。支持本地命令的客户端可由主人用 `!` 开头执行，`--owner` 只供这类主人亲自输入的命令使用。
 
-`plug init` 会把这块面板接到 SessionStart。手动接就是：
-
-```json
-{ "hooks": { "SessionStart": [ { "matcher": "startup|resume|clear",
-  "hooks": [ { "type": "command",
-    "command": "\"<path-to-plug>\" --root \"<content-repo>\" status --emit", "timeout": 30 } ] } ] } }
 ```
-
-`--emit` 把面板显示在主人的屏幕上（`systemMessage`），只把一行判定作为 `additionalContext` 递给驾驶员（D74）。`AGENTS.md` 则叫 Codex 式的驾驶员一上来先跑 `plug status`。Antigravity 的 SessionStart 有它自己的格式，所以它的插件调用 `status --emit antigravity`：判定那一行作为注入的系统消息交给驾驶员；面板放在这条消息的 `renderInfo.markdown` 里，但 App 和 `agy` 都不显示（它们的界面不显示注入的系统消息），所以在这一侧主人想看面板就自己跑 `plug status`（D89）。
-
-记录可以带 `due: YYYY-MM-DD`，写明这条判断哪天结算。从那天起，面板多出一行 `[--] Records due`，报最早到期的那条和另有几条；这一行也随判定一起递给驾驶员，直到 `outcome` 填上。它是主人的待办，不是哪一层坏了：不计入同步率，也从不让判定变橙（D86）。
+in a terminal:  plug apply proposals/pending/<file>.md
+                plug apply proposals/pending/<file>.md --reject "reason"
+from the chat:  ! plug apply proposals/pending/<file>.md --owner
+                ! plug apply proposals/pending/<file>.md --reject "reason" --owner
+look first (anyone, anywhere):  plug apply proposals/pending/<file>.md --dry-run
+```
 
 ## 插上插栓和不插的区别
 
@@ -228,93 +159,8 @@ RULES.md。不要跑 plug init。
 
 </details>
 
-## 怎么衡量
-
-三样东西，三种方法，从不并成一个数。
-
-| 指标 | 结果 | 复现 | 截至 |
-|---|---|---|---|
-| C0–C4 验收、v2 门禁/并发、英文示例与架构棘轮 | 25/25 条 Rust 测试全通过，0 警告 | `cargo test --offline` | 2026-12-18 |
-| 单文件体积 / 生产代码行数 | 3.15 MiB（`<=4.0 MB`）· 3,700 行（`<=3,700`） | `cargo build --release --offline` | 2026-12-18 |
-| 黄金集 recall@10 | 0.98（中文 0.96，英文 1.00），n=50 | `plug --root example-tool eval bench/public/goldset-sunzi.yaml` | 2026-12-05 |
-
-`tests/integration.rs` 将公开黄金集召回率压在 0.96 下限并断言中文召回永不为零，另把英文示例 `example-en/` 原样跑一遍，再在副本里按英文章节名和标记逐个弄坏一次；`tests/ratchets_and_noleak.rs` 限制原模块合计不超过 3,400 行，计入会话续接、日志归档及两者共用的原子写入后总计不超过 3,700 行，并检查禁用符号与公仓防泄露规则，并守住英文 README 与 `example-en/` 零汉字。
-
-私有盲测跑在主人自己的处境上，那些处境从不进这个仓；只有一个登记过的用例文件哈希、以及随后的一个比例连同它的区间可以公布（`bench/registry.md`）。下面这些行，是盲选在全部六个处境都选了带装备那份的行：
-
-| 装备 | 驾驶员 | 评委 | 盲选 | 95% 区间 |
-|---|---|---|---|---|
-| A，一份阅读说明书 | Fable 5.1 | Fable 5.1 | 6/6 | 0.61 到 1.00 |
-| A | Opus 5 | Fable 5.1 | 6/6 | 0.61 到 1.00 |
-| A | GPT-5.6 | Fable 5.1 | 6/6 | 0.61 到 1.00 |
-| A | GPT-6-astra | Fable 5.1 | 6/6 | 0.61 到 1.00 |
-| B，一份筛选说明书 | Fable 5.1 | Fable 5.1 | 6/6 | 0.61 到 1.00 |
-| B | GPT-6-astra | Fable 5.1 | 6/6 | 0.61 到 1.00 |
-| B | Opus 5 | GPT-5.6 | 6/6 | 0.61 到 1.00 |
-| B | GPT-5.6 | GPT-6-astra（读主人所引材料）| 6/6 | 0.61 到 1.00 |
-
-那个 `6/6` 要按它数的东西读：一个指名的评委在一轮里选中带装备的对子数，六个处境由说明书作者本人挑选、并在各版之间反复使用。在那个会去读主人所引材料的更严评委下，说明书 A 的最新版在三个驾驶员上过线、在第四个上没过；而每一行标着 2026-09-05 的登记，都是跑完之后补写的，不是跑之前登记的。这两点写在 `bench/registry.md` 里，通过线写在 `docs/BENCH.md` 里。
-
-其余每一行，包括那个会去读主人所引材料、并把自己打不开的事实扣分的评委，都在 `bench/registry.md` 里。这里不公布任何 LLM 评委给出的质量分：离开这个仓的，只是一个登记过的比例连同它的区间，从不是评委的某个数，也从不是一个总分。按每份回答计量，带装备那份的成本是裸模型的 3 到 17 倍；逐例成本表留在内容仓的 workshop 里。
-
-## 主人的两行命令
-
-驾驶员可以写一条改装申请；只有主人能批准。每个提案文件末尾都带着同一段，驾驶员会把它贴进回复里：
-
-```
-in a terminal:  plug apply proposals/pending/<file>.md
-                plug apply proposals/pending/<file>.md --reject "reason"
-from the chat:  ! plug apply proposals/pending/<file>.md --owner
-                ! plug apply proposals/pending/<file>.md --reject "reason" --owner
-look first (anyone, anywhere):  plug apply proposals/pending/<file>.md --dry-run
-```
-
-为什么两种形式：在 Claude Code 或 Codex 里，`!` 前缀会在主人自己的会话里跑这条命令，但那个会话就是驾驶员运行的同一个环境，所以 `plug apply` 分不清一次主人的敲键和一次 agent 的工具调用，于是撞上 agent 标记就拒绝。所以聊天里的那种形式带 `--owner`（`PLUG_OWNER=1` 也行）；在真正的终端里没有任何标记，也不需要任何 flag。`--dry-run` 对任何人、任何地方都开放。一个驾驶员传 `--owner`，恰恰就是手动设 `KB_APPROVE` 那种被打破的承诺，而且和那一个一样，真正的兜底是 pre-commit。守门逻辑在 `src/cmd/apply.rs`。
-
-## 两张卡片
-
-### 在内容仓里，不插插栓
-
-有些日子素体无关紧要，你就想要单纯的模型。要么在仓根放一个叫 **`.plug-off`** 的文件，要么直接说一声（“不用素体” 或 “leave the Base out of this one”）。
-
-- 会关掉的：出击封锁、压缩固定项、Stop 钩子记录提醒，全部直接放行。不查素体，没有打法目录，不催记录。
-- **不会**关掉的：暴走封锁（`PreToolUse` 工作区锁、deny 规则和 pre-commit）。不管插栓在不在，受保护的文件仍然受保护。`.plug-off` 不会让任何人能改 `self/RULES.md`。
-- `plug status` 会报告它在不在，所以你永远不用猜自己在哪个模式。删掉这个文件就重新插上。
-
-### 在内容仓之外，带着插栓
-
-你想在完全另一个地方工作时用上某一件装备，另一个项目、或一个临时目录。
-
-```
-plug --root <content-repo> init --pilot claude-code --link-skills
-```
-
-那会把每个 `tools/*/SKILL.md` 复制进用户级的 skills 目录（`~/.claude/skills/<equipment>/`，Codex 是 `~/.agents/skills/<equipment>/`，Antigravity 是 `~/.gemini/config/skills/<equipment>/`；在 plug.yaml 里用 `pilots.<name>.user_skills` 覆盖），并把内容仓的绝对路径盖进去。这是一个手动触发，它不注册任何用户级 MCP 服务器：在内容仓之外，你拿到的是说明书，不是素体。
-
-- 产物默认去 `<content-repo>/work/<equipment>/`。如果想在你工作的地方留一份，就写那份副本，并在里面记下主副本的路径。
-- 素体在外面不加载，说明书也这么讲：装备会如实说明这一点，而不是去编主人的规则。
-- 你不想让模型自己去够的装备，就在它 SKILL.md 的 frontmatter 里加 `disable-model-invocation: true`；这会一路带进用户级副本，也带进 Codex 的 `openai.yaml`；Antigravity 自己就读这一行（主人用 `/<equipment>` 叫它）。
-
-## 布局
-
-```
-src/          main · config · util · domain/ (shapes · tokenize · entries · diff · quotes)
-              · store/ (sqlite schema v2 · index · search · telemetry)
-              · pilots/ (claude-code · codex · antigravity · trace) · gates/ · cmd/
-pilots/       内嵌模板 CLAUDE.md · AGENTS.md · GEMINI.md · Codex openai.yaml
-example-tool/ 孙子示例内容仓（语料公版，其余 CC0）；也是零依赖 CJK 二元切分 + 英文检索召回 0.98 的测试夹具
-example-en/   纯英文示例内容仓：一位工程负责人的素体 + 装备 adr（CC0），英文版 README 的五分钟走的是它
-tests/        integration.rs（C0-C4 与 v2 验收、英文示例逐别名验证）· ratchets_and_noleak.rs（代码红线、防泄露、英文面零汉字）
-bench/        基准输入格式 · 公开迷你黄金集 · 私有盲测登记册
-docs/         DECISIONS · SHAPES · BENCH
-```
-
-依赖：零运行时依赖——单个静态编译 Rust 二进制（`plug` / `plug.exe`，内置 SQLite 3 + FTS5）加 PATH 上的 `git`。源码构建需 Rust 工具链（`cargo build --release`）。
-
-## 它不做什么
-
-不训练模型，不用 LLM 给判断打分，不给总分；没有 agent 运行时、规则引擎或匹配器；入库时不做 LLM 抽取；没有定时任务，没有无人值守的 LLM 任务；没有插件市场，没有多用户，没有云同步，没有网页查看器。
+这个例子使用[公开的孙子示例](example-tool/)，用于说明读取资料后判断会如何变化。
 
 ## 许可与立场
 
-机器是 MIT，示例内容是 CC0。**开源，但不接受贡献**（SQLite 的说法）：带复现步骤的 bug 报告欢迎，功能请求不欢迎，fork 随意，没有路线图。只有自动化验收测试完整通过时才打标签；最后一次验证在 `STATUS.md`。
+引擎采用 MIT 许可，示例内容采用 CC0。欢迎附有复现步骤的故障报告。允许自行分叉，项目不征集补丁或功能请求。

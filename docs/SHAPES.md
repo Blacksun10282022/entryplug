@@ -59,8 +59,11 @@ Observation lines (the `- ` lines under `## 观察` or `## Observations`):
 | kind | no (v2) | `decision` (default when `tool` is set) or `note` (auto-inferred when `tool` is absent or `none`; notes only need `situation`, `title`, or body and are excluded from sync-rate and 30-day outcome warnings) |
 | tool · by · situation · verdict | yes for `decision` | by = pilot · model · date; written before the owner sees it (`PostToolUse` records a pre-reveal hash in `.kb/blind.jsonl`) |
 | chosen · outcome | filled in later | chosen = what the owner picked; it counts as agreement when it equals the verdict, opens with an assent word (`同意` / `按它` / `agree` / `followed` / `as recommended`), or opens with the same option letter as the verdict. outcome may say `它对` / `我对` / `说不清`, or `it was right` / `I was right` / `unclear`; the last such marker in the text is the one counted |
-| due | no | calendar day this judgment is settled, `YYYY-MM-DD`; from that day `plug status` shows one informational line and `plug check` a `due` WARNING until `outcome` is filled |
-| supersedes · extends · topic · date | no (v2) | `supersedes` links to an older record (hidden by default Active-Heads search, visible with `--history` and `--view spine`); `topic` feeds `topic_pulse` and `plug review` |
+| due | no | ISO day (`YYYY-MM-DD`) for a decision or note. Status, review and doctor use explicit due dates and apply implicit `outcome_days` reminders only to decisions. |
+| supersedes | no (v2) | A unique earlier record or list of records to replace. `--history` includes older heads. `--view spine` controls presentation. |
+| extends | no (v2) | A link to a separate judgment. Choices, outcomes and deadlines remain independent. |
+| amends | no | Explicitly revises an earlier entry for review and reminders. See [the upgrade note](V3.md#read-decisions-and-their-sources). |
+| topic · date | no (v2) | `topic` feeds topic activity and review. Use ISO dates. |
 
 Three fixed body sections (for `decision` records): `依据` / `Basis` (any R-id it names must exist; citing `records/…` counts as citing a record, and `无类似记录` / `no similar record` says there is none; `(src: doc#seq "sentence")` or `^pNNNN` counts as a quote) · `最强反证` / `Strongest counter` · `什么会改判` / `What would change this`. A disagreement is `verdict != chosen`, computed when asked and never stored.
 
@@ -148,7 +151,7 @@ Deny rules and pre-commit only ever cover `self/` and the equipment registered i
 
 ## plug.yaml
 
-`machine` (pins the machine version) · `shape_version` (1 or 2) · `self` · `proposals` · `index` (default `.kb/state.sqlite`) · `books_index` (default `.kb/books.sqlite`) · `index_md` · `numbers` · `hooks` · `pin` · `memory` (default `self/memory`) · `logs` (optional multi-pilot transcript dir) · `language` · `tools[{name, path, depends, ttl_days, unreviewed, outcome_days}]` · `pilots{name: {skills, user_skills}}` · `outbound[{tool, match, except}]` · `protected` / `unprotected` · `protect` · `exclude` · `corpus[{path, tool, sub}]` · `books` · `aliases` (YAML/TSV/Markdown alias files or inline map) · `prompt_hints[{id, pattern, hint, cooldown_hours}]` · `outcome_days` · `review_interval_days` · `topic_pulse_sessions` · `topic_pulse_fragments`. The only place in a content repo where a path may appear.
+`machine` (pins the machine version) · `shape_version` (1 or 2) · `self` · `proposals` · `index` (default `.kb/state.sqlite`) · `books_index` (default `.kb/books.sqlite`) · `index_md` · `numbers` · `hooks` · `pin` · `memory` (default `self/memory`) · `logs` (optional legacy daily export directory and Stop-hook sync opt-in) · `language` · `tools[{name, path, depends, ttl_days, unreviewed, outcome_days}]` · `pilots{name: {skills, user_skills}}` · `outbound[{tool, match, except}]` · `protected` / `unprotected` · `protect` · `exclude` · `corpus[{path, tool, sub}]` · `books` · `aliases` (YAML/TSV/Markdown alias files or inline map) · `prompt_hints[{id, pattern, hint, cooldown_hours}]` · `outcome_days` · `review_interval_days` · `topic_pulse_sessions` · `topic_pulse_fragments`. The only place in a content repo where a path may appear.
 
 Two defaults are Chinese: when plug.yaml does not set them, `numbers` is `self/数字.md` and `language` is `中文`. An English Base sets both, as `example-en/plug.yaml` does (`numbers: self/numbers.md`, `language: English`).
 
