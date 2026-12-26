@@ -2414,8 +2414,13 @@ fn bound_review_keeps_short_withdrawal_and_blocks_other_retrieval(){
     let path=s.rollout();
     append(&path,&[start("first"),response("q","user","Brookglow agreed"),response("a","assistant","classifiedpeer")]);
     s.sync();
-    let open=||serde_json::from_str::<Value>(&s.run(&["handoff","open","--topic","brookglow","--focus","release"])).unwrap();
+    let focus="核查范围".repeat(60);
+    let too_long=format!("{focus}外");
+    let rejected=s.command(&["handoff","open","--topic","brookglow","--focus",&too_long]).output().unwrap();
+    assert!(!rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains("240 characters"));
+    let open=||serde_json::from_str::<Value>(&s.run(&["handoff","open","--topic","brookglow","--focus",&focus])).unwrap();
     let original=open();
+    assert_eq!(original["focus"],focus);
     let id=original["ticket"].as_str().unwrap();
     let mut waiting=s.command(&["handoff","compare",id]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(250));

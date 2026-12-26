@@ -51,7 +51,8 @@ fn open(cfg:&Config,args:&[String])->Result<Value,String>{
             _=>return Err("unknown review option".into()),
         }
     }
-    if focus.is_empty() || focus.len()>240 || !query["topic"].is_string(){return Err("specify --focus and --topic".into());}
+    if focus.is_empty() || !query["topic"].is_string(){return Err("specify --focus and --topic".into());}
+    if focus.chars().count()>240{return Err("--focus must be at most 240 characters".into());}
     if let Some(s)=query["since"].as_str(){query["since"]=super::catchup::bound(s,true)?.into();}
     // Bind both reads to the same IDs and content. Do not write any transcript copy.
     let full=super::catchup::filtered(cfg,&query,true)?;
