@@ -357,44 +357,86 @@ fn physical_archive_exclusion_revokes_a_custom_cache_root_before_reindexing() {
     assert!(Fixture::ok(catchup()).contains("physicalarchiveentry"),"native history is preserved");
 }
 
+// Block the peer after it accepts a query. The next MCP request then queues
+// while the worker is busy, independent of the test driver's scheduling.
+fn queued_worker_test(expire: bool) {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    if f.python.is_none() { return; }
+    let peer = PEER.replace("q = json.loads(line)", r#"q = json.loads(line)
+    if q['kind'] == 'query':
+        import time
+        with pathlib.Path('received').open('a') as log:
+            log.write(json.dumps(q['texts']) + '\n')
+        if q['texts'] == ['slow']:
+            pathlib.Path('inflight').touch()
+            end = time.monotonic() + 20
+            while not pathlib.Path('resume').exists():
+                assert time.monotonic() < end
+                time.sleep(.01)"#);
+    fs::write(f.dir.join("encoder.py"), peer).unwrap();
+    let starts = || fs::read_to_string(f.dir.join("starts")).unwrap().lines().count();
+    f.run(&["vectors", "build"]);
+    assert_eq!(starts(), 1);
+
+    let mut cmd = f.command();
+    cmd.env_remove("PLUG_TEST_IDLE_MS");
+    if expire { cmd.env("PLUG_TEST_IDLE_MS", "1600"); }
+    let mut server = cmd.arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut send = |id: u64, mode: &str, query: &str| {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search","arguments":{"mode":mode,"query":query,"format":"json"}}});
+        writeln!(server.stdin.as_mut().unwrap(), "{req}").unwrap();
+    };
+    let mut receive = |id: u64, mode: &str| {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        let result: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["mode"], mode, "{result}");
+    };
+
+    send(1, "vector", "slow");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !f.dir.join("inflight").exists() {
+        assert!(Instant::now() < deadline, "encoder did not receive the first query");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let next = if expire { "lexical" } else { "vector" };
+    send(2, next, "wave");
+    // Only the expiry arm uses a short clock. It has a lower bound for
+    // in-flight work, never an upper bound on two full MCP searches.
+    if expire { std::thread::sleep(Duration::from_millis(2200)); }
+    fs::write(f.dir.join("resume"), "").unwrap();
+    receive(1, "vector");
+    receive(2, next);
+    assert_eq!(starts(), 2);
+    if expire {
+        for id in 3..=7 {
+            std::thread::sleep(Duration::from_millis(400));
+            send(id, "lexical", "wave");
+            receive(id, "lexical");
+        }
+        assert_eq!(starts(), 2);
+        send(8, "vector", "wave");
+        receive(8, "vector");
+        assert_eq!(starts(), 3);
+    }
+    drop(server.stdin.take());
+    assert!(server.wait().unwrap().success());
+    let requests = fs::read_to_string(f.dir.join("received")).unwrap();
+    assert_eq!(requests.lines().collect::<Vec<_>>(), [r#"["slow"]"#, r#"["wave"]"#]);
+    assert_eq!(output.read_line(&mut String::new()).unwrap(), 0, "unexpected extra reply");
+}
+
+#[test]
+fn queued_vector_queries_reuse_worker_and_arrive_once() {
+    queued_worker_test(false);
+}
+
 #[test]
 #[cfg(debug_assertions)]
 fn idle_worker_restarts_after_slow_response_even_with_lexical_activity() {
-    use std::time::Duration;
-    let f = Fixture::new();
-    if f.python.is_none() { return; }
-    let peer = PEER.replace("q = json.loads(line)", "q = json.loads(line)\n    if 'slow' in q['texts']: __import__('time').sleep(2.2)");
-    fs::write(f.dir.join("encoder.py"),peer).unwrap();
-    f.run(&["vectors","build"]);
-    let mut server = f.command().env("PLUG_TEST_IDLE_MS", "1600").arg("mcp")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut output = BufReader::new(server.stdout.take().unwrap());
-    let mut ask = |mode:&str, queries:&[&str]| {
-        // Queue the follow-up before waiting for the deliberately slow reply.
-        // Scheduling the test driver after a busy build must not consume the idle interval.
-        for (id,query) in queries.iter().enumerate() {
-            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search","arguments":{"mode":mode,"query":query,"format":"json"}}});
-            writeln!(server.stdin.as_mut().unwrap(),"{req}").unwrap();
-        }
-        for id in 0..queries.len() {
-            let mut line = String::new();
-            output.read_line(&mut line).unwrap();
-            let res:Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(res["id"],id);
-            let result:Value = serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(result["mode"],mode,"{result}");
-        }
-    };
-    let starts = || fs::read_to_string(f.dir.join("starts")).unwrap().lines().count();
-    ask("vector",&["slow","wave"]);
-    assert_eq!(starts(),2); // build and one MCP worker
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(400));
-        ask("lexical",&["wave"]);
-    }
-    assert_eq!(starts(),2);
-    ask("vector",&["wave"]);
-    assert_eq!(starts(),3);
-    drop(server.stdin.take());
-    assert!(server.wait().unwrap().success());
+    queued_worker_test(true);
 }

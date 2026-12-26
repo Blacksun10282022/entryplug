@@ -72,6 +72,19 @@ fn day(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
 }
 
+fn records_digest(cfg: &Config, cutoff: &str, topic: Option<&str>) -> super::ReviewDigest {
+    build_digest(
+        cfg,
+        cutoff.into(),
+        day(2026, 12, 26),
+        topic,
+        false,
+        Coverage::default(),
+        None,
+        &[],
+    )
+}
+
 fn mk_event(
     ts: &str,
     event: &str,
@@ -146,16 +159,7 @@ fn explicit_due_notes_included_and_implicit_notes_never_nagged() {
     );
 
     let cfg = repo.cfg();
-    let digest = build_digest(
-        &cfg,
-        "2026-12-19".into(),
-        day(2026, 12, 26),
-        None,
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let digest = records_digest(&cfg, "2026-12-19", None);
 
     assert_eq!(digest.overdue_decisions.len(), 4, "{:?}", digest.overdue_decisions);
     assert!(digest.overdue_decisions[0].contains("2026-10-01-explicit-no-default.md (due 2026-12-10)"));
@@ -196,16 +200,7 @@ fn topic_filter_runs_before_recent_limit_and_sets_accurate_total() {
     }
 
     let cfg = repo.cfg();
-    let filtered = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        Some("alpha"),
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let filtered = records_digest(&cfg, "2026-12-01", Some("alpha"));
     assert_eq!(filtered.records_total, 5);
     assert_eq!(filtered.recent_records.len(), 5);
     assert!(filtered
@@ -213,16 +208,7 @@ fn topic_filter_runs_before_recent_limit_and_sets_accurate_total() {
         .iter()
         .all(|r| r.file.contains("target-")));
 
-    let all = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        None,
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let all = records_digest(&cfg, "2026-12-01", None);
     assert_eq!(all.records_total, 130);
     assert_eq!(all.recent_records.len(), 120);
 }
@@ -314,16 +300,7 @@ fn superseded_records_and_amendments_resolve_cleanly() {
     );
 
     let cfg = repo.cfg();
-    let digest = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        None,
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let digest = records_digest(&cfg, "2026-12-01", None);
 
     // Overdue must contain ONLY D5 (due 2026-12-05), D3 (due 2026-12-12), and D4 follow-up (due 2026-12-18).
     assert_eq!(digest.overdue_decisions.len(), 3, "{:?}", digest.overdue_decisions);
@@ -345,16 +322,7 @@ fn superseded_records_and_amendments_resolve_cleanly() {
     assert_eq!(digest.evidence.active_amendments, 3);
 
     // Amendment inherits parent topic `queue` when querying `--topic queue`.
-    let q_digest = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        Some("queue"),
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let q_digest = records_digest(&cfg, "2026-12-01", Some("queue"));
     assert!(q_digest
         .recent_records
         .iter()
@@ -417,16 +385,7 @@ fn topic_precision_rejects_substrings_paths_and_mismatched_explicit_topics() {
     let cfg = repo.cfg();
 
     // 1. --topic H3 matches contract-check (including overdue!) and CJK log line, rejects H30 and billing.
-    let h3 = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        Some("H3"),
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let h3 = records_digest(&cfg, "2026-12-01", Some("H3"));
     assert_eq!(h3.recent_records.len(), 1);
     assert!(h3.recent_records[0].file.ends_with("contract-check.md"));
     assert_eq!(h3.overdue_decisions.len(), 1);
@@ -435,47 +394,20 @@ fn topic_precision_rejects_substrings_paths_and_mismatched_explicit_topics() {
     assert_eq!(h3.log_days_matching, vec!["2026-12-25.md (1 mentions)".to_string()]);
 
     // 2. --topic ai rejects email/wait/maintain/daily, matches ai-policy only.
-    let ai = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        Some("ai"),
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let ai = records_digest(&cfg, "2026-12-01", Some("ai"));
     assert_eq!(ai.recent_records.len(), 1);
     assert!(ai.recent_records[0].file.ends_with("ai-policy.md"));
     assert!(ai.memory_matches.is_empty());
     assert!(ai.log_days_matching.is_empty());
 
     // 3. --topic "Orchid Trail" matches orchid-trail-east, rejects orchid-trailers.
-    let ot = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        Some("Orchid Trail"),
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let ot = records_digest(&cfg, "2026-12-01", Some("Orchid Trail"));
     assert_eq!(ot.recent_records.len(), 1);
     assert!(ot.recent_records[0].file.ends_with("orchid-trail-east.md"));
 
     // 4. --topic records and --topic review do NOT falsely match path prefixes or temp parent dirs.
     for noise in ["records", "self", "review"] {
-        let res = build_digest(
-            &cfg,
-            "2026-12-01".into(),
-            day(2026, 12, 26),
-            Some(noise),
-            false,
-            Coverage::default(),
-            None,
-            &[],
-        );
+        let res = records_digest(&cfg, "2026-12-01", Some(noise));
         assert!(res.recent_records.is_empty(), "false match for {}", noise);
         assert!(res.memory_matches.is_empty(), "memory false match for {}", noise);
     }
@@ -540,16 +472,7 @@ fn machine_only_evidence_counts_choices_expirations_and_duplicates() {
     );
 
     let cfg = repo.cfg();
-    let digest = build_digest(
-        &cfg,
-        "2026-12-01".into(),
-        day(2026, 12, 26),
-        None,
-        false,
-        Coverage::default(),
-        None,
-        &[],
-    );
+    let digest = records_digest(&cfg, "2026-12-01", None);
     let ev = &digest.evidence;
     assert_eq!(ev.unresolved_active_choices, 2);
     assert_eq!(ev.expired_rules, 1);
