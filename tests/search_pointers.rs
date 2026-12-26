@@ -84,12 +84,27 @@ fn direct_predecessors_survive_every_projection() {
     assert!(!fs::read_to_string(base.join("index.md")).unwrap().contains(retired));
     // A pre-upgrade schema-3 cache has no explicit status projection yet.
     let db=rusqlite::Connection::open(base.join(".kb/state.sqlite")).unwrap();
-    db.execute_batch("DELETE FROM edges WHERE kind='status';UPDATE meta SET value='old' WHERE key='projection_policy'").unwrap();
+    db.execute_batch("DROP INDEX idx_edges_status; DELETE FROM edges WHERE kind='status';UPDATE meta SET value='old' WHERE key='projection_policy'").unwrap();
     drop(db);
     let outdated:Value=serde_json::from_str(&f.run(&["search","retirenow","--json"])).unwrap();
     assert!(outdated["stale"].is_string() && outdated["rows"].as_array().unwrap().is_empty());
     f.run(&["index"]);
     f.check_self_retired("lexical");
+    // Existing schema-3 stores may already contain valid status edges. Reading
+    // one does not migrate it. A normal refresh adds the index without a rebuild.
+    let db=rusqlite::Connection::open(base.join(".kb/state.sqlite")).unwrap();
+    let query=["search","retirenow","--history","--json"];
+    let expected=f.run(&query);
+    db.execute_batch("DROP INDEX idx_edges_status").unwrap();
+    let count=||db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_edges_status'",[],|r|r.get::<_,usize>(0)).unwrap();
+    assert_eq!(f.run(&query),expected);
+    assert_eq!(count(),0);
+    for _ in 0..2 {
+        f.run(&["index"]);
+        assert_eq!(count(),1);
+        assert_eq!(f.run(&query),expected);
+    }
+    drop(db);
     f.check("lexical");
     assert!(f.run(&["search","olderbody"]).contains("showing 0/0"));
     for view in ["compact","spine"] {

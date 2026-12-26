@@ -36,8 +36,7 @@ pub fn open_ro(path: &Path) -> Result<Connection, String> {
 }
 
 pub fn is_v2_schema(con: &Connection) -> bool {
-    con.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get::<_, String>(0))
-        .map(|v| v == SCHEMA_VERSION).unwrap_or(false)
+    con.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get::<_, String>(0)).is_ok_and(|v| v == SCHEMA_VERSION)
 }
 
 pub fn create_chunk_indexes(con: &Connection) -> Result<(), String> {
@@ -67,6 +66,7 @@ pub fn init_schema(con: &Connection, include_state_tables: bool, with_indexes: b
              CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
              CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
+             CREATE INDEX IF NOT EXISTS idx_edges_status ON edges(src) WHERE kind='status';
              CREATE TABLE IF NOT EXISTS topic_pulse (topic TEXT PRIMARY KEY, sessions_since INTEGER NOT NULL, fragments_since INTEGER NOT NULL, last_seen TEXT NOT NULL, last_reviewed TEXT NOT NULL);",
         ).map_err(|e| format!("init state tables: {}", e))?;
     }
