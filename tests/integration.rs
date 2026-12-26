@@ -650,7 +650,8 @@ fn v2_observability_metrics_and_otel_export() {
     let oj: Value = serde_json::from_slice(&otel.stdout).expect("otel json");
     let spans = oj["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().expect("otel spans");
     assert!(spans.len() >= 8, "expected >=8 otel spans, got {}", spans.len());
-    let claude_traces: Vec<&str> = spans.iter().filter(|s| s["attributes"].as_array().unwrap().iter().any(|a| a["key"] == "entryplug.session_id" && a["value"]["stringValue"] == "sess-claude-1")).filter_map(|s| s["traceId"].as_str()).collect();
+    assert!(!oj.to_string().contains("sess-claude-1") && !oj.to_string().contains("ZZZ不存在") && !oj.to_string().contains("git push"));
+    let claude_traces: Vec<&str> = spans.iter().filter(|s| s["attributes"].as_array().unwrap().iter().any(|a| a["key"] == "entryplug.pilot" && a["value"]["stringValue"] == "claude-code")).filter_map(|s| s["traceId"].as_str()).collect();
     assert!(claude_traces.len() == 3 && claude_traces.iter().all(|t| *t == claude_traces[0] && t.len() == 32), "same session must share 32-hex traceId: {:?}", claude_traces);
     assert!(spans.iter().any(|s| s["name"] == "entryplug.gate_deny" && s["status"]["code"] == 2));
     assert!(spans.iter().any(|s| s["name"] == "entryplug.gate_allow" && s["status"]["code"] == 1));
@@ -733,7 +734,7 @@ fn outbound_except_stands_down_only_for_the_whole_command() {
     let tel = fs::read_to_string(root.join(".kb/telemetry.jsonl")).unwrap();
     let excepted: Vec<Value> = tel.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["rule"] == "sortie_except").collect();
     assert_eq!(excepted.len(), passes.len() + 1, "one sortie_except line per excepted pass");
-    assert!(excepted.iter().all(|e| e["event"] == "gate_allow") && excepted.iter().any(|e| e["detail"].as_str().unwrap_or("").starts_with("run_command: curl.exe -sS -X POST")));
+    assert!(excepted.iter().all(|e| e["event"] == "gate_allow") && excepted.iter().all(|e| !e.to_string().contains("curl.exe") && !e.to_string().contains("POST")));
 
     // 3. A pattern that is only a prefix exempts nothing (the gate anchors both ends); neither does one that does not compile on its own.
     for bad in [r#"(?i:curl(?:\.exe)?) -sS -X POST "http://\$env:ANTIGRAVITY_LS_ADDRESS/"#, r"curl\.exe)|(.*", "("] {

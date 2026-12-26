@@ -152,7 +152,7 @@ impl Config {
     pub fn logs_dir(&self) -> Option<PathBuf> { self.logs_rel.as_ref().map(|r| util::resolve_existing_or_lexical(&self.root.join(r))) }
     pub fn plug_off(&self) -> bool { self.root.join(".plug-off").exists() }
     pub fn shape_ok(&self) -> bool { SUPPORTED_SHAPES.contains(&self.shape_version) }
-    pub fn machine_ok(&self) -> bool { let p = self.machine_pin.split_whitespace().last().unwrap_or(""); p.is_empty() || p == util::VERSION || p == "0.1.0" }
+    pub fn machine_ok(&self) -> bool { let p = self.machine_pin.split_whitespace().last().unwrap_or(""); p.is_empty() || p == util::VERSION || matches!(p, "0.1.0" | "0.2.0") }
     pub fn rel(&self, p: &Path) -> String {
         if let Ok(r) = p.strip_prefix(&self.root) { return util::posix_str(r); }
         let abs = util::resolve_existing_or_lexical(p);
@@ -270,6 +270,7 @@ pub fn walk(cfg: &Config) -> Vec<WalkFile> {
         collect_dir(&ldir, false, &["md"], &mut buf);
         for (p, mtime_ns, size) in buf.drain(..) {
             if let Some(rel) = p.file_name().and_then(|s| s.to_str()).filter(|n| n.len() == 13 && n.as_bytes()[4] == b'-' && n.as_bytes()[7] == b'-').map(|n| format!("logs/{}", n)) {
+                if cfg.is_excluded(&rel){continue;}
                 out.push(WalkFile { path: p, rel, area: "log".into(), sub: "logs".into(), tool: String::new(), mtime_ns, size });
             }
         }

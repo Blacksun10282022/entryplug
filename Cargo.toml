@@ -1,6 +1,6 @@
 [package]
 name = "entryplug"
-version = "0.2.0"
+version = "3.0.0"
 edition = "2021"
 description = "Entry Plug (plug): single-binary local cognitive kernel — Markdown+Git truth, SQLite WAL projection, read-only MCP, cross-pilot gates & trace."
 license = "MIT"

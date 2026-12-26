@@ -7,7 +7,7 @@ pub mod runtime;
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 pub fn open_rw(path: &Path) -> Result<Connection, String> {
     if let Some(p) = path.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
@@ -49,6 +49,8 @@ pub fn init_schema(con: &Connection, include_state_tables: bool, with_indexes: b
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS files (file TEXT PRIMARY KEY, sha1 TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, area TEXT NOT NULL, sub TEXT NOT NULL, tool TEXT NOT NULL, doc TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS chunks (rowid INTEGER PRIMARY KEY, id TEXT NOT NULL, doc TEXT NOT NULL, title TEXT NOT NULL, file TEXT NOT NULL, lstart INTEGER NOT NULL, lend INTEGER NOT NULL, pos TEXT NOT NULL, scope TEXT NOT NULL, tool TEXT NOT NULL, kind TEXT NOT NULL, date TEXT NOT NULL, series TEXT NOT NULL, excerpt TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS passage_text (rowid INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS chunks_passage_delete AFTER DELETE ON chunks BEGIN DELETE FROM passage_text WHERE rowid=old.rowid; END;
          CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title_tokens, tokens, content='', contentless_delete=1, tokenize='unicode61');",
     ).map_err(|e| format!("init schema: {}", e))?;
     if include_state_tables {

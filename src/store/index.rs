@@ -1,3 +1,4 @@
+mod history;
 use crate::config::{self, Config, WalkFile};
 use crate::domain::{entries, quotes, shapes, tokenize};
 use crate::store;
@@ -11,7 +12,7 @@ use std::path::Path;
 const INDEX_MD_CAP: usize = 36_000;
 
 #[derive(Debug, Clone)]
-pub struct ChunkRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: usize, pub lend: usize, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub title_tokens: String, pub tokens: String }
+pub struct ChunkRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: usize, pub lend: usize, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub passage: String, pub excerpt: String, pub title_tokens: String, pub tokens: String }
 #[derive(Debug, Clone)]
 pub struct RecordRow { pub file: String, pub doc: String, pub kind: String, pub tool: String, pub by: String, pub situation: String, pub verdict: String, pub chosen: String, pub outcome: String, pub due: String, pub supersedes: String, pub topic: String, pub date: String, pub has_four: i64, pub cites_record: i64, pub rule_refs: String, pub quote_all: i64 }
 #[derive(Debug, Clone)]
@@ -29,7 +30,7 @@ fn infer_date(rel: &str) -> String {
 }
 #[allow(clippy::too_many_arguments)]
 fn push_chunk(out: &mut Vec<ChunkRow>, id: String, doc: &str, title: &str, file: &str, lstart: usize, lend: usize, pos: String, scope: &str, tool: &str, kind: &str, date: &str, series: &str, excerpt: String, title_tokens: String, tokens: String) {
-    out.push(ChunkRow { id, doc: doc.into(), title: title.into(), file: file.into(), lstart, lend: lend.max(lstart), pos, scope: scope.into(), tool: tool.into(), kind: kind.into(), date: date.into(), series: series.into(), excerpt, title_tokens, tokens });
+    out.push(ChunkRow { id, doc: doc.into(), title: title.into(), file: file.into(), lstart, lend: lend.max(lstart), pos, scope: scope.into(), tool: tool.into(), kind: kind.into(), date: date.into(), series: series.into(), passage: excerpt.clone(), excerpt, title_tokens, tokens });
 }
 #[allow(clippy::too_many_arguments)]
 fn chunk_lines(text: &str, base: usize, doc: &str, title: &str, file: &str, scope: &str, tool: &str, kind: &str, date: &str, series: &str, title_tok: &str, out: &mut Vec<ChunkRow>) {
@@ -39,6 +40,7 @@ fn chunk_lines(text: &str, base: usize, doc: &str, title: &str, file: &str, scop
         if !tr.is_empty() {
             idx += 1;
             push_chunk(out, format!("{}#{}", doc, idx), doc, title, file, s, e, String::new(), scope, tool, kind, date, series, compact_excerpt(tr), if idx == 1 { title_tok.into() } else { String::new() }, tokenize::tokenize_text(tr));
+            out.last_mut().unwrap().passage=tr.into();
         }
         c.clear();
     };
@@ -62,12 +64,15 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
         let ttok = tokenize::tokenize_text(&if wf.area == "book" { format!("{} {} {} {}", d.title, stem, d.series, d.speaker) } else { format!("{} {} {}", d.title, d.series, d.speaker) });
         if d.units.len() > 1 {
             let (mut cur, mut ls, mut le, mut fpos, mut seq) = (String::new(), 0, 0, String::new(), 0usize);
+            let mut used = HashSet::new();
             let mut flush = |c: &mut String, fp: &mut String, ls: usize, le: usize| {
                 let t = c.trim();
                 if !t.is_empty() {
                     seq += 1;
-                    let id = format!("{}#{}", d.id, if fp.is_empty() { seq.to_string() } else { fp.clone() });
+                    let mut id = format!("{}#{}", d.id, if fp.is_empty() { seq.to_string() } else { fp.clone() });
+                    while !used.insert(id.clone()) { id.push_str(&format!("~{seq}")); }
                     push_chunk(&mut chunks, id, &d.id, &d.title, &wf.rel, ls, le, fp.clone(), scope, &wf.tool, &d.kind, &d.date, &d.series, compact_excerpt(t), if seq == 1 { ttok.clone() } else { String::new() }, tokenize::tokenize_text(t));
+                    chunks.last_mut().unwrap().passage=t.into();
                 }
                 c.clear(); fp.clear();
             };
@@ -83,15 +88,7 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
         return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: wf.tool.clone(), doc: d.id, chunks, record, edges });
     }
     if wf.area == "log" {
-        let (date, ls) = (infer_date(&wf.rel), text.lines().collect::<Vec<_>>());
-        let title = format!("流水 {}", date);
-        for (i, (h, st, bls)) in shapes::section_blocks(&ls).into_iter().enumerate() {
-            let b = bls.join("\n");
-            if !b.trim().is_empty() || !h.is_empty() {
-                let tt = tokenize::tokenize_text(&if i == 0 { format!("{} {}", title, h) } else { h.clone() });
-                chunk_lines(&b, st + 1, &stem, &title, &wf.rel, "logs", "", "log", &date, &h, &tt, &mut chunks);
-            }
-        }
+        chunks=history::legacy(wf, &text, &infer_date(&wf.rel));
         return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: String::new(), doc: stem, chunks, record, edges });
     }
 
@@ -127,17 +124,39 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
     }
     let (fm_lines, body_ls, mut seq) = (text.lines().count().saturating_sub(p.body.lines().count()), p.body.lines().collect::<Vec<_>>(), 0usize);
     let scope = if wf.area == "proposal" { "proposals" } else { "tools" };
-    let htt = tokenize::tokenize_text(&format!("{} {} {} {} {}", title, shapes::fm_list(&p.fm, "aliases").join(" "), fm_sit, shapes::fm_str(&p.fm, "verdict"), topic));
+    let header = format!("{} {} {} {} {} {} {}", title, shapes::fm_list(&p.fm, "aliases").join(" "), fm_sit,
+        shapes::fm_str(&p.fm, "verdict"), topic, shapes::fm_str(&p.fm, "chosen"), shapes::fm_str(&p.fm, "outcome"));
+    let htt = tokenize::tokenize_text(&header);
+    if let Some(r)=&record {
+        if !r.chosen.trim().is_empty() || !r.outcome.trim().is_empty() {
+            let passage=format!("chosen {}\noutcome {}", r.chosen, r.outcome);
+            push_chunk(&mut chunks,format!("{doc}#choice"),&doc,&title,&wf.rel,1,fm_lines.max(1),"chosen/outcome".into(),scope,&tool,&kind,&date,&topic,compact_excerpt(&passage),htt.clone(),tokenize::tokenize_text(&passage));
+            chunks.last_mut().unwrap().passage=passage;
+        }
+    }
     for (h, sb, ls) in shapes::section_blocks(&body_ls) {
         if wf.area == "proposal" && !matches!(shapes::canon_heading(h.split(['（', '(']).next().unwrap_or(&h).trim()), "为什么" | "最强反证") { continue; }
         let bs = ls.join("\n"); let tr = bs.trim();
         if tr.is_empty() && h.is_empty() { continue; }
-        seq += 1;
-        let lstart = fm_lines + sb + 1;
-        let ex = if h.is_empty() { tr.into() } else { format!("{} · {}", h, tr) };
-        push_chunk(&mut chunks, format!("{}#{}", doc, seq), &doc, &title, &wf.rel, lstart, lstart + ls.len().saturating_sub(1), h.clone(), scope, &tool, &kind, &date, &topic, compact_excerpt(&ex), if seq == 1 { htt.clone() } else { String::new() }, tokenize::tokenize_text(&format!("{}\n{}", h, tr)));
+        let mut lstart=fm_lines+sb+1;
+        let mut tail=bs.as_str();
+        loop {
+            let cut=tail.char_indices().nth(640).map_or(tail.len(), |(i,_)|i);
+            let piece=&tail[..cut];
+            let passage=if h.is_empty(){piece.to_string()}else{format!("{h}\n{piece}")};
+            seq+=1;
+            push_chunk(&mut chunks,format!("{doc}#{seq}"),&doc,&title,&wf.rel,lstart,lstart+piece.lines().count().saturating_sub(1),h.clone(),scope,&tool,&kind,&date,&topic,compact_excerpt(&passage),if seq==1 {htt.clone()}else{String::new()},tokenize::tokenize_text(&passage));
+            chunks.last_mut().unwrap().passage=if seq==1 {format!("{}\n{}",header.trim(),passage)}else{passage};
+            if cut==tail.len(){break;}
+            let next=piece.char_indices().rev().nth(63).unwrap().0;
+            lstart+=piece[..next].matches('\n').count();
+            tail=&tail[next..];
+        }
     }
-    if chunks.is_empty() && wf.area != "proposal" { push_chunk(&mut chunks, format!("{}#1", doc), &doc, &title, &wf.rel, 1, text.lines().count().max(1), String::new(), scope, &tool, &kind, &date, &topic, compact_excerpt(&title), htt.clone(), htt); }
+    if seq==0 && wf.area!="proposal" {
+        push_chunk(&mut chunks,format!("{doc}#1"),&doc,&title,&wf.rel,1,text.lines().count().max(1),String::new(),scope,&tool,&kind,&date,&topic,compact_excerpt(&title),htt.clone(),htt);
+        chunks.last_mut().unwrap().passage=header;
+    }
     Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool, doc, chunks, record, edges })
 }
 
@@ -160,9 +179,12 @@ fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<
         params![pf.file, pf.sha1, pf.mtime_ns, pf.size, pf.area, pf.sub, pf.tool, pf.doc]).map_err(|e| e.to_string())?;
     let mut ic = con.prepare_cached("INSERT INTO chunks(id, doc, title, file, lstart, lend, pos, scope, tool, kind, date, series, excerpt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)").map_err(|e| e.to_string())?;
     let mut ifts = con.prepare_cached("INSERT INTO fts(rowid, title_tokens, tokens) VALUES(?1, ?2, ?3)").map_err(|e| e.to_string())?;
+    let mut ip=con.prepare_cached("INSERT INTO passage_text(rowid,body) VALUES(?1,?2)").map_err(|e|e.to_string())?;
     for c in &pf.chunks {
         ic.execute(params![c.id, c.doc, c.title, c.file, c.lstart as i64, c.lend as i64, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt]).map_err(|e| e.to_string())?;
-        ifts.execute(params![con.last_insert_rowid(), c.title_tokens, c.tokens]).map_err(|e| e.to_string())?;
+        let rowid=con.last_insert_rowid();
+        ip.execute(params![rowid,c.passage]).map_err(|e|e.to_string())?;
+        ifts.execute(params![rowid, c.title_tokens, c.tokens]).map_err(|e| e.to_string())?;
     }
     if st_tbl {
         if let Some(r) = &pf.record {
@@ -209,22 +231,24 @@ fn dedup_corpus(files: Vec<WalkFile>) -> Vec<WalkFile> {
     files.into_iter().enumerate().filter_map(|(i, f)| keep[i].then_some(f)).collect()
 }
 
-fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSet<String>, st_tbl: bool, full: bool, saved_pulse: Vec<store::telemetry::TopicPulseRow>) -> Result<(Connection, usize, usize, usize, usize, usize), String> {
-    let need_full = full || !db_path.exists() || !store::open_ro(db_path).map(|c| store::is_v2_schema(&c)).unwrap_or(false);
-    if need_full && db_path.exists() {
-        let _ = fs::remove_file(db_path);
-        let _ = fs::remove_file(db_path.with_extension("sqlite-wal"));
-        let _ = fs::remove_file(db_path.with_extension("sqlite-shm"));
-    }
+fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSet<String>, st_tbl: bool, full: bool) -> Result<(Connection, usize, usize, usize, usize, usize), String> {
+    // Rebuild only derived tables inside one transaction. A parse failure, out-of-space
+    // error or reader on the previous generation cannot destroy the user's pulse ledger.
     let mut con = store::open_rw(db_path)?;
-    if need_full { let _ = con.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"); }
-    store::init_schema(&con, st_tbl, !need_full)?;
-    for tp in saved_pulse {
-        let _ = con.execute("INSERT OR IGNORE INTO topic_pulse(topic, sessions_since, fragments_since, last_seen, last_reviewed) VALUES(?1,?2,?3,?4,?5)",
-            params![tp.topic, tp.sessions_since, tp.fragments_since, tp.last_seen, tp.last_reviewed]);
+    let tx=con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    let initialized:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let version=if initialized {
+        tx.query_row("SELECT value FROM meta WHERE key='schema_version'",[],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?
+    }else{String::new()};
+    if initialized && !matches!(version.as_str(),"1"|"2"|store::SCHEMA_VERSION){return Err("unknown index schema; refusing to downgrade".into());}
+    let need_full=full || version!=store::SCHEMA_VERSION;
+    if need_full {
+        tx.execute_batch("DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS passage_text;
+            DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS edges; DROP TABLE IF EXISTS records; DROP TABLE IF EXISTS meta;").map_err(|e|e.to_string())?;
     }
+    store::init_schema(&tx,st_tbl,!need_full)?;
     let existing: HashMap<String, (i64, i64)> = if need_full { HashMap::new() } else {
-        let mut st = con.prepare("SELECT file, mtime_ns, size FROM files").map_err(|e| e.to_string())?;
+        let mut st = tx.prepare("SELECT file, mtime_ns, size FROM files WHERE area!='archive'").map_err(|e| e.to_string())?;
         let r = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
         r
     };
@@ -233,20 +257,14 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     let (mut to_parse, mut skipped) = (Vec::new(), 0);
     for wf in files { if existing.get(&wf.rel) == Some(&(wf.mtime_ns, wf.size)) { skipped += 1; } else { to_parse.push(wf); } }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)).build().map_err(|e| e.to_string())?;
-    let prepared: Vec<PreparedFile> = pool.install(|| to_parse.par_iter().filter_map(|wf| prepare_file(cfg, wf, rule_ids)).collect());
-
-    let tx = con.transaction().map_err(|e| e.to_string())?;
+    let prepared=pool.install(|| to_parse.par_iter().map(|wf|prepare_file(cfg,wf,rule_ids).ok_or_else(||format!("unreadable input: {}",wf.rel))).collect::<Result<Vec<_>,_>>())?;
     for rel in &removed { delete_file_rows(&tx, rel, st_tbl)?; }
     for pf in &prepared { if !need_full { delete_file_rows(&tx, &pf.file, st_tbl)?; } insert_prepared(&tx, pf, st_tbl)?; }
-    if st_tbl { resolve_supersedes(&tx)?; }
+    let (added,expired)=if st_tbl { resolve_supersedes(&tx)?; history::project(cfg,&tx)? }else{(0,0)};
     if need_full { store::create_chunk_indexes(&tx)?; }
     let (docs, chunks) = update_meta_counts(&tx)?;
     tx.commit().map_err(|e| e.to_string())?;
-    if need_full {
-        let _ = con.execute("INSERT INTO fts(fts) VALUES('optimize')", []);
-        let _ = con.execute_batch("VACUUM; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-    }
-    Ok((con, prepared.len(), skipped, removed.len(), docs, chunks))
+    Ok((con,prepared.len()+added,skipped,removed.len()+expired,docs,chunks))
 }
 
 fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
@@ -255,9 +273,8 @@ fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
 
 pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<BuildStats, String> {
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} (supported: {:?})", cfg.shape_version, config::SUPPORTED_SHAPES)); }
-    let saved_pulse = if (full || !cfg.index_path().exists()) && cfg.index_path().exists() { store::telemetry::list_topic_pulse(cfg) } else { Vec::new() };
     let rule_ids = fs::read_to_string(cfg.self_dir().join("RULES.md")).map(|t| shapes::parse_rules(&t).ids).unwrap_or_default();
-    let (con, indexed, skipped, removed, total_docs, total_chunks) = sync_db(cfg, &cfg.index_path(), walk_indexable(cfg), &rule_ids, true, full, saved_pulse)?;
+    let (con, indexed, skipped, removed, total_docs, total_chunks) = sync_db(cfg, &cfg.index_path(), walk_indexable(cfg), &rule_ids, true, full)?;
 
     let mut amap = tokenize::load_standalone_aliases(cfg);
     for t in &cfg.tools {
@@ -273,7 +290,7 @@ pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<Build
     let aj: BTreeMap<String, Vec<String>> = amap.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
     con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('aliases', ?1)", [serde_json::to_string(&aj).unwrap_or_else(|_| "{}".into())]).map_err(|e| e.to_string())?;
     let (bi, bc) = if !cfg.books.is_empty() && (include_books_full || !cfg.books_index_path().exists() || !full) {
-        let (_, i, _, _, _, c) = sync_db(cfg, &cfg.books_index_path(), config::walk_books(cfg), &HashSet::new(), false, include_books_full, Vec::new())?; (i, c)
+        let (_, i, _, _, _, c) = sync_db(cfg, &cfg.books_index_path(), config::walk_books(cfg), &HashSet::new(), false, include_books_full)?; (i, c)
     } else { (0, 0) };
     write_index_md(cfg, &con)?; write_playbooks_indices(cfg)?; mirror_skills(cfg)?;
     Ok(BuildStats { indexed_files: indexed, skipped_files: skipped, removed_files: removed, total_docs, total_chunks, books_indexed: bi, books_chunks: bc })
@@ -293,10 +310,11 @@ pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
             let rids = fs::read_to_string(cfg.self_dir().join("RULES.md")).map(|t| shapes::parse_rules(&t).ids).unwrap_or_default();
             if let Some(pf) = prepare_file(cfg, &WalkFile { path, rel: rel.into(), area, sub, tool, mtime_ns, size }, &rids) {
                 insert_prepared(&tx, &pf, true)?;
-                if pf.record.is_some() { resolve_supersedes(&tx)?; }
+            } else { return Err("record unreadable; previous generation preserved".into());
             }
         }
     }
+    if rel.starts_with("self/records/"){resolve_supersedes(&tx)?;}
     let _ = update_meta_counts(&tx)?; tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -308,11 +326,19 @@ fn write_index_md(cfg: &Config, con: &Connection) -> Result<(), String> {
         if !force && used + l.len() + 1 > INDEX_MD_CAP { return false; }
         used += l.len() + 1; lines.push(l); true
     };
-    let mut st = con.prepare("SELECT f.area, f.file, COALESCE(c.title, f.doc), COALESCE(c.kind, f.area) FROM files f LEFT JOIN chunks c ON c.file = f.file AND c.rowid = (SELECT MIN(rowid) FROM chunks WHERE file = f.file) WHERE f.area IN ('dict','playbook','manual','memory') ORDER BY f.area, f.file").map_err(|e| e.to_string())?;
+    let mut st = con.prepare("SELECT f.area, f.file, COALESCE(c.title, f.doc), COALESCE(c.kind, f.area) FROM files f LEFT JOIN chunks c ON c.file = f.file AND c.rowid = (SELECT MIN(rowid) FROM chunks WHERE file = f.file) WHERE f.area IN ('dict','playbook','manual','memory') AND COALESCE(c.kind,'') NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending') ORDER BY f.area, f.file").map_err(|e| e.to_string())?;
     let rows: Vec<(String, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
     if !rows.is_empty() {
         push("## Knowledge & Equipment".into(), true);
-        for (a, f, t, k) in rows { if !push(format!("- [{}]({}) `{}`", t, f, k), a != "memory") { break; } }
+        let mut remaining=rows.len();
+        let mut bytes=0;
+        for (a, f, t, k) in rows {
+            let row=format!("- [{}]({}) `{}`", t,f,k);
+            bytes+=row.len()+1;
+            if (a=="memory" && bytes>INDEX_MD_CAP/2) || !push(row,false) {break;}
+            remaining-=1;
+        }
+        if remaining>0 {push(format!("_+{remaining} available via plug search._"),true);}
         push(String::new(), true);
     }
     let mut rst = con.prepare("SELECT file, date, tool, kind, situation, verdict FROM records WHERE superseded_by = '' ORDER BY date DESC, file DESC").map_err(|e| e.to_string())?;
@@ -379,8 +405,8 @@ pub fn mirror_skills(cfg: &Config) -> Result<Vec<String>, String> {
 
 pub fn stale_lag(cfg: &Config) -> Option<String> {
     let con = store::open_ro(&cfg.index_path()).ok()?;
-    if !store::is_v2_schema(&con) { return Some("schema v1 (needs rebuild)".into()); }
-    let mut st = con.prepare("SELECT file, mtime_ns, size, sha1 FROM files").ok()?;
+    if !store::is_v2_schema(&con) { return Some("older schema (needs rebuild)".into()); }
+    let mut st = con.prepare("SELECT file, mtime_ns, size, sha1 FROM files WHERE area!='archive'").ok()?;
     let idx: HashMap<String, (i64, i64, String)> = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).ok()?.filter_map(Result::ok).collect();
     let live = walk_indexable(cfg);
     let seen: HashSet<&str> = live.iter().map(|w| w.rel.as_str()).collect();

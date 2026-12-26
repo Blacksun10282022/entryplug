@@ -34,11 +34,25 @@ pub fn record_blind_commitment(cfg: &Config, rel: &str, text: &str, verdict: &st
     if let (Ok(line), Ok(mut fh)) = (serde_json::to_string(&entry), OpenOptions::new().create(true).append(true).open(&p)) { let _ = writeln!(fh, "{}", line); }
 }
 
-pub fn log_span(cfg: &Config, event: &str, detail: &str, pilot: &str, topic: &str, session_id: Option<&str>, rule: Option<&str>, latency_ms: Option<f64>, hits: Option<usize>) {
+// Journal fields are an allowlist. Values can originate in untrusted hook JSON or an
+// old journal segment. In particular, never format arbitrary command or query text here.
+fn safe_event(s:&str)->&str{
+    match s {"gate_allow"|"gate_deny"|"search_call"|"zero_hit"|"quote_pass"|"quote_reject"|"review_done"=>s,_=>"other"}
+}
+fn safe_pilot(s:&str)->&str{match s{"codex"|"antigravity"|"claude-code"=>s,_=>""}}
+fn safe_rule(s:&str)->&str{
+    match s {"berserk_lock"|"sortie_lock"|"sortie_except"|"allow"|"quote_verify"|"tools"|"corpus"|"logs"|"books"|"all"|"memory"=>s,_=>""}
+}
+fn safe_class(s:&str)->&str{
+    match s {"read"|"edit"|"shell"|"outbound"|"protected"|"write"|"redirect"|"patch"|"command"|"run_command"|"Bash"|"Edit"|"Write"|"apply_patch"|"shell_command"=>s,_=>""}
+}
+fn session_token(s:&str)->String{util::sha256_hex(s.as_bytes())[..32].into()}
+
+pub fn log_span(cfg: &Config, event: &str, detail: &str, pilot: &str, _topic: &str, session_id: Option<&str>, rule: Option<&str>, latency_ms: Option<f64>, hits: Option<usize>) {
     // `plug check --contact` probes the gates on purpose; counting them as denials buried the real ones (44 of 48 on 2026-11-25).
     if std::env::var("PLUG_PROBE").ok().as_deref() == Some("1") { return; }
 
-    let ev = TelemetryEvent { ts: util::now_iso(), event: event.into(), detail: detail.chars().take(240).collect(), pilot: pilot.into(), topic: topic.into(), session_id: session_id.filter(|s| !s.is_empty()).map(String::from), rule: rule.filter(|s| !s.is_empty()).map(String::from), latency_ms: latency_ms.map(|v| (v * 100.0).round() / 100.0), hits };
+    let ev = TelemetryEvent { ts: util::now_iso(), event: safe_event(event).into(), detail: if matches!(event,"gate_allow"|"gate_deny"){safe_class(detail).into()}else{String::new()}, pilot: safe_pilot(pilot).into(), topic:String::new(), session_id: session_id.filter(|s|!s.is_empty()).map(session_token), rule: rule.map(safe_rule).filter(|s|!s.is_empty()).map(str::to_owned), latency_ms: latency_ms.map(|v| (v * 100.0).round() / 100.0), hits };
     if let Err(e) = store::journal::append(cfg,&ev) { eprintln!("telemetry: {e}"); }
 }
 
@@ -52,13 +66,13 @@ pub fn percentile(vals: &[f64], p: f64) -> Option<f64> {
 pub fn export_otel_json(events: &[TelemetryEvent]) -> Value {
     let spans: Vec<Value> = events.iter().enumerate().map(|(i, e)| {
         let start_ns = NaiveDateTime::parse_from_str(&e.ts, "%Y-%m-%dT%H:%M:%S").ok().and_then(|dt| Local.from_local_datetime(&dt).earliest()).and_then(|dt| dt.timestamp_nanos_opt()).unwrap_or(0).max(0) as u64;
-        let end_ns = start_ns + (e.latency_ms.unwrap_or(0.0).max(0.0) * 1_000_000.0) as u64;
-        let trace_id = util::sha256_hex(e.session_id.as_deref().unwrap_or_else(|| &e.ts[..10.min(e.ts.len())]).as_bytes())[..32].to_string();
+        let end_ns = start_ns.saturating_add((e.latency_ms.unwrap_or(0.0).max(0.0) * 1_000_000.0) as u64);
+        let trace_id = util::sha256_hex(e.session_id.as_deref().unwrap_or_else(|| e.ts.get(..10).unwrap_or("")).as_bytes())[..32].to_string();
         let span_id = util::sha256_hex(format!("{}:{}:{}", e.ts, e.event, i).as_bytes())[..16].to_string();
-        let mut attrs: Vec<Value> = [("entryplug.pilot", e.pilot.as_str()), ("entryplug.topic", e.topic.as_str()), ("entryplug.detail", e.detail.as_str()), ("entryplug.session_id", e.session_id.as_deref().unwrap_or("")), ("entryplug.rule", e.rule.as_deref().unwrap_or(""))].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| json!({"key": k, "value": {"stringValue": v}})).collect();
+        let mut attrs: Vec<Value> = [("entryplug.pilot", safe_pilot(&e.pilot)), ("entryplug.rule", safe_rule(e.rule.as_deref().unwrap_or("")))].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| json!({"key": k, "value": {"stringValue": v}})).collect();
         if let Some(h) = e.hits { attrs.push(json!({"key": "entryplug.hits", "value": {"intValue": h.to_string()}})); }
         let code = if matches!(e.event.as_str(), "gate_deny" | "quote_reject") { 2 } else { 1 };
-        json!({"traceId": trace_id, "spanId": span_id, "name": format!("entryplug.{}", e.event), "kind": 1, "startTimeUnixNano": start_ns.to_string(), "endTimeUnixNano": end_ns.to_string(), "attributes": attrs, "status": {"code": code}})
+        json!({"traceId": trace_id, "spanId": span_id, "name": format!("entryplug.{}", safe_event(&e.event)), "kind": 1, "startTimeUnixNano": start_ns.to_string(), "endTimeUnixNano": end_ns.to_string(), "attributes": attrs, "status": {"code": code}})
     }).collect();
     json!({"resourceSpans": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "entryplug"}}, {"key": "service.version", "value": {"stringValue": util::VERSION}}]}, "scopeSpans": [{"scope": {"name": "entryplug.telemetry", "version": util::VERSION}, "spans": spans}]}]})
 }
