@@ -73,7 +73,7 @@ fn build(cfg: &Config, opts: &SearchOpts, encoder: &mut Encoder) -> Result<Stats
     let source = store::open_ro(&cfg.index_path()).map_err(|_| INDEX)?;
     source.execute_batch("BEGIN").map_err(|_| INDEX)?;
     if !store::is_v2_schema(&source) { return Err(INDEX); }
-    let access = Visibility::new(cfg, super::source_state(cfg, &source, &opts.scope).map_err(|_| INDEX)?.0, &opts.scope);
+    let access = Visibility::new(cfg, super::source_state(cfg, &source, &opts.scope).map_err(|_| INDEX)?.0, &opts.scope,opts.history);
     let mut cache = store::open_rw(&cache_path(cfg)?).map_err(|_| CACHE)?;
     cache.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS info (id INTEGER PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL);

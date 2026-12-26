@@ -70,7 +70,7 @@ Optional local semantic retrieval uses an external ONNX encoder and a separate c
 
 Run `plug trace sync --dry-run` before importing sessions. `plug trace sync` stores eligible, masked messages in `.kb/archive-v3.sqlite`. Use `plug catchup` to review recent turns and `plug index` to make the archive searchable through `--scope logs`. Older daily Markdown exports remain read-only inputs. Treat the archive as sensitive even after masking.
 
-MCP exposes `search` and `catchup`. Neither tool starts a sync or installs anything. A short choice can include its preceding question. A missing final reply remains unknown. For a conversation handoff, say `take over Orchid Trail` or `cancel handoff`. A prior approval stays with its original conversation.
+MCP exposes `search`, `catchup` and `memory`. These tools do not start a sync or install anything. See the [disposable tour and continuity guide](docs/CONTINUITY.md). A short choice can include its preceding question. A missing final reply remains unknown. For a conversation handoff, say `take over Orchid Trail` or `cancel handoff`. A prior approval stays with its original conversation.
 
 `plug review` reports observed activity and coverage. A missing rate means the available events cannot support it. Use `--mark-reviewed` only after completing a review. `plug doctor --html report.html` creates a new, offline report of counts and check results. Check configuration and a real client session separately.
 

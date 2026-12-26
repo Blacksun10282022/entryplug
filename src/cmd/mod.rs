@@ -9,3 +9,4 @@ pub mod catchup;
 pub mod memory;
 pub mod starter;
 pub mod doctor;
+pub mod handoff;

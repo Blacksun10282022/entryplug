@@ -8,10 +8,10 @@ plug init <empty-directory> | plug init [--pilot claude-code|codex|antigravity|b
 plug eval [--scope <scope>] [-k N] <goldset>
 plug hash <file>
 plug trace sync [--pilot <p>] [--dry-run] | plug trace backfill --from <absolute-project-root> [--dry-run]
-plug review [--since 7d|30d|2w] [--topic <t>] [--json] [--otel] [--full] [--mark-reviewed]
-plug handoff <receipt> <relative-record-path>
+plug review [--since 7d|30d|2w] [--topic <t>] [--json] [--otel] [--full] [--mark-reviewed] | --recheck FILE --context LABEL
 plug gate <pretool|posttool|prompt|precommit|precompact|stop>
-plug catchup [--pilot <p>] [--session <s>] [--before <timestamp>] [--id <id>] [-k N] [--full] [--json]
-plug memory [--compare <local-directory>] [--details] [--pointers] [--json]
+plug catchup [--pilot <p1,p2>] [--topic TEXT] [--since 2h|ISO] [--blind] [--session <s>] [--before <timestamp>] [--id <id>] [-k N] [--full] [--json]
+plug memory [--compare <local-directory> --details | --pointers | --resolve KEY [--expect SHA256] | --classify TEXT] [--json]
 plug vectors build [--scope tools|logs|memory|corpus|tools,logs|all] [--history] [--python EXE --encoder FILE --model ONNX --tokenizer JSON --device auto|cpu|cuda --prefix e5|none --batch-size N]
 plug doctor [--json | --html <new-file>]
+plug handoff <receipt> <relative-record-path> | open --topic TEXT --focus TEXT [--pilot P1,P2] [--session ID] [--since 2h] [--before ISO] [--artifact RELATIVE_FILE] | compare TICKET < judgment.txt

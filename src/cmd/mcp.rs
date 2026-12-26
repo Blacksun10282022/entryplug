@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 fn tool_schema() -> Value {
     json!({
         "name": "search",
-        "description": "Search active sources. When offered and needed, repeat once with view=more and the same arguments. Keep both sets. Repeating unchanged calls adds no evidence. Check original lines and choices. A file end can amend a decision or be unrelated. Verify the subject. Set history=true for historical evidence only.",
+        "description": "Search active sources. When offered and needed, repeat once with view=more and the same arguments. Keep both sets. Repeating unchanged calls adds no evidence. Check original lines and choices. For decisions use the project identifier with kind=record. File ends and possible revisions can be unrelated. Verify subject, date and scope. Check shared memory before relying on client hints. If both lexical passes lack evidence and local vectors are configured, try vector mode with compact and more. Check the active source before answering. Set history=true for historical evidence only.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -34,8 +34,26 @@ pub fn handle_message(cfg: &Config, msg: &Value) -> (Option<Value>, Option<Value
         "initialize" => (Some(json!({"protocolVersion": p.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "entryplug", "version": util::VERSION}})), None),
         x if x.starts_with("notifications/") => (None, None),
         "ping" => (Some(json!({})), None),
-        "tools/list" => (Some(json!({"tools": [tool_schema(), super::catchup::schema()]})), None),
+        "tools/list" if super::handoff::bound().is_some() => (Some(json!({"tools":[{
+            "name":"catchup","description":"Read only the assigned owner brief for independent review.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]})),None),
+        "tools/call" if super::handoff::bound().is_some() => {
+            let result=if p["name"]=="catchup" && (p["arguments"].is_null() || p["arguments"].as_object().is_some_and(|a|a.is_empty())){
+                crate::config::load(&cfg.root).and_then(|c|super::handoff::brief(&c,&super::handoff::bound().unwrap_or_default()))
+            }else{Err("independent review permits only the assigned brief".into())};
+            let (text,error)=match result{Ok(v)=>(v.to_string(),false),Err(e)=>(e,true)};
+            (Some(json!({"content":[{"type":"text","text":text}],"isError":error})),None)
+        }
+        "tools/list" => (Some(json!({"tools": [tool_schema(), super::catchup::schema(),
+            {"name":"memory","description":"Refresh a known shared Markdown key relative to project memory. Treat native memory as a hint. Discard stale copies on change or withdrawal.",
+             "inputSchema":{"type":"object","properties":{"key":{"type":"string"},"expect":{"type":"string"}},"required":["key"]}}]})), None),
         "tools/call" => {
+            if p["name"]=="memory" {
+                let a=&p["arguments"];
+                let result=crate::config::load(&cfg.root).and_then(|cfg|super::memory::resolve(&cfg,a["key"].as_str().ok_or("missing key")?,a["expect"].as_str()));
+                let (text,error)=match result {Ok(v)=>(v.to_string(),false),Err(e)=>(e,true)};
+                return (Some(json!({"content":[{"type":"text","text":text}],"isError":error})),None);
+            }
             if p["name"]=="catchup" {
                 let (text,error)=match crate::config::load(&cfg.root).and_then(|fresh|super::catchup::get(&fresh,&p["arguments"])){
                     Ok(v)=>(v.to_string(),false), Err(e)=>(e,true)
@@ -43,7 +61,7 @@ pub fn handle_message(cfg: &Config, msg: &Value) -> (Option<Value>, Option<Value
                 return (Some(json!({"content":[{"type":"text","text":text}],"isError":error})),None);
             }
             if p.get("name").and_then(|v| v.as_str()) != Some("search") {
-                return (None, Some(json!({"code": -32602, "message": "unknown tool; supported: search, catchup"})));
+                return (None, Some(json!({"code": -32602, "message": "unknown tool; supported: search, catchup, memory"})));
             }
             let a = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if a.get("scope").is_some_and(|s|s.as_str().is_none_or(|name|!search::SCOPES.contains(&name))) {

@@ -15,7 +15,7 @@ pub const BAD_SCOPE: &str = "unknown scope, expected tools, corpus, books, logs,
 pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: Option<String>, pub kind: Option<String>, pub date_from: Option<String>, pub date_to: Option<String>, pub series: Option<String>, pub history: bool, pub view: String, pub k: usize, pub per_doc: usize, pub check_stale: bool, pub record_telemetry: bool, pub mode: String }
 impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
 #[derive(Debug, Clone, Serialize)]
-pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str>, #[serde(skip_serializing_if="Option::is_none")] pub preview: Option<evidence::Preview>, #[serde(skip_serializing_if="Option::is_none")] pub document_end: Option<evidence::Preview> }
+pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str>, #[serde(skip_serializing_if="Option::is_none")] pub preview: Option<evidence::Preview>, #[serde(skip_serializing_if="Option::is_none")] pub document_end: Option<evidence::Preview>, #[serde(skip_serializing_if="Vec::is_empty")] pub amendments: Vec<evidence::Preview> }
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
@@ -63,17 +63,17 @@ fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>,scope:
 }
 
 struct Visibility<'a> {
-    cfg: &'a Config, visible: HashSet<String>, archive: Option<Connection>,
+    history:bool, cfg: &'a Config, visible: HashSet<String>, archive: Option<Connection>,
     archive_stale: std::cell::Cell<bool>,
     spills: std::cell::RefCell<HashMap<String,bool>>,
 }
 impl<'a> Visibility<'a> {
-    fn new(cfg: &'a Config, visible: HashSet<String>, scope: &str) -> Self {
+    fn new(cfg: &'a Config, visible: HashSet<String>, scope: &str,history:bool) -> Self {
         let archive = if matches!(scope,"logs"|"all"|"tools,logs") {
             cfg.readable_archive().ok().and_then(|p| store::open_ro(&p).ok())
                 .filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok())
         } else { None };
-        Self { cfg, visible, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
+        Self { cfg,history, visible, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
     }
     fn allows(&self, file: &str) -> bool {
         (self.visible.contains(file) || self.archive.is_some() && file.starts_with("archive-v3/") && file.ends_with(".md")) &&
@@ -82,6 +82,15 @@ impl<'a> Visibility<'a> {
     // Do this only for competitive candidates, before taking a slot. An archive deletion,
     // role change or redaction must take effect even before a subsequent index refresh.
     fn current(&self, file: &str, digest: &str, pos: &str) -> bool {
+        if file.strip_prefix(self.cfg.memory_rel.trim_end_matches(['/', '\\'])).is_some_and(|tail|tail.starts_with('/')){
+            if let Some(&ok)=self.spills.borrow().get(file){return ok;}
+            let data=store::index::plain_path(&self.cfg.root,file).then(||std::fs::read_to_string(self.cfg.root.join(file)).ok()).flatten();
+            let fresh=data.as_ref().is_some_and(|s|crate::util::sha1_hex(s.as_bytes())==digest);
+            if !fresh{self.archive_stale.set(true);}
+            let ok=fresh && (self.history || data.as_deref().is_some_and(crate::cmd::memory::active));
+            self.spills.borrow_mut().insert(file.into(),ok);
+            return ok;
+        }
         if file.starts_with("logs/") && pos.starts_with("logs/粘贴/") {
             if let Some(&ok) = self.spills.borrow().get(pos) { return ok; }
             let ok = store::index::spill(self.cfg,pos).is_some();
@@ -121,7 +130,7 @@ const DECISION: &str = ", COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALES
 const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension, COALESCE(r.superseded_by,'') AS replaced_by, r.retired AS retired";
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
     Ok(SearchRow {
-        preview:None, document_end:None, id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
+        preview:None, document_end:None, amendments:Vec::new(), id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
         pos: r.get(6)?, scope: r.get(7)?, tool: r.get(8)?, kind: r.get(9)?, date: r.get(10)?, series: r.get(11)?,
         excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?, chosen: r.get(16)?,
         extends: r.get("direct_extension")?, superseded_by: r.get("replaced_by")?, record_status: r.get::<_,Option<bool>>("retired")?.map(|retired| if retired {"superseded"} else {"visible"}),
@@ -132,7 +141,7 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
     let mut sql = if is_books {
         format!("{COLUMNS}, '', '', '', '', '', '' AS direct_extension, '' AS replaced_by, NULL AS retired FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
     } else {
-        format!("{COLUMNS}{DECISION}, CASE WHEN c.file LIKE 'archive-v3/%' THEN (SELECT sha1 FROM files WHERE file=c.file) ELSE '' END, {EXTENSION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN {} r ON r.file = c.file WHERE fts MATCH ?",store::RECORDS)
+        format!("{COLUMNS}{DECISION}, CASE WHEN c.file LIKE 'archive-v3/%' OR c.kind LIKE 'memory%' THEN (SELECT sha1 FROM files WHERE file=c.file) ELSE '' END, {EXTENSION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN {} r ON r.file = c.file WHERE fts MATCH ?",store::RECORDS)
     };
     let mut vals: Vec<SqlVal> = vec![SqlVal::Text(fts_expr.into())];
     filters(&mut sql, &mut vals, opts, is_books);
@@ -153,8 +162,12 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
             if hits.len()==limit {return Ok(hits);}
         }
         if scanned<limit || cap<0 {return Ok(hits);}
-        cap=-1;
+        cap = -1;
     }
+}
+
+fn fts_and(expr:&str)->String{
+    expr.replace("\" (", "\" AND (").replace(") \"", ") AND \"").replace(") (", ") AND (")
 }
 
 pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
@@ -187,8 +200,8 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     if let Some(reason)=book_warning {
         stale=Some(format!("{}books: {reason}",stale.map(|s|format!("{s}, ")).unwrap_or_default()));
     }
-    let access=Visibility::new(cfg,visible,&opts.scope);
-    let books_access=Visibility::new(cfg,book_visible,"books");
+    let access=Visibility::new(cfg,visible,&opts.scope,opts.history);
+    let books_access=Visibility::new(cfg,book_visible,"books",opts.history);
     let aliases = state_con.as_ref().map(load_aliases).unwrap_or_else(|| store::open_ro(&cfg.index_path()).ok().map(|c| load_aliases(&c)).unwrap_or_default());
 
     let mut fallback = None;
@@ -205,12 +218,13 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     }
     let mode = if fallback.is_some() { "lexical" } else { &opts.mode };
     let mut lists = Vec::new();
+    let mut displaced=None;
     for (i, raw_q) in opts.queries.iter().enumerate() {
         if mode == "vector" { lists.push(std::mem::take(&mut dense[i])); continue; }
         let mut hits = Vec::new();
         if let (Some(p_expr), fb) = tokenize::build_fts_queries(raw_q, &aliases) {
             // FTS5 requires explicit AND next to parenthesized alias groups.
-            let p_expr = p_expr.replace("\" (", "\" AND (").replace(") \"", ") AND \"").replace(") (", ") AND (");
+            let p_expr = fts_and(&p_expr);
             for (con_opt, is_b) in [(&state_con, false), (&books_con, true)] {
                 if let Some(con) = con_opt {
                     let visibility=if is_b {&books_access} else {&access};
@@ -221,6 +235,27 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
             }
         }
         if mode == "hybrid" { hits = vectors::fuse(raw_q, hits, std::mem::take(&mut dense[i])); }
+        // Always apply the original visibility, date, tool and retirement filters.
+        // For a bare identifier buried under progress notes, protect one slot only.
+        if matches!(opts.scope.as_str(),"tools"|"tools,logs"|"all") && opts.kind.is_none() && !opts.history {
+            let intent=evidence::decision_subject(raw_q);
+            let crowded=opts.queries.len()==1 && k>=4 && hits.len()>=k && raw_q.split_whitespace().count()==1
+                && raw_q.chars().all(|c|c.is_alphanumeric() || c=='-') && raw_q.chars().count()>=3 && !["进展","进度","情况","最近","动态"].iter().any(|t|raw_q.contains(t))
+                && hits.iter().take(k).all(|h|h.kind=="note");
+            if intent.is_some() || crowded {
+                if let (Some(con), (Some(expr),_))=(&state_con,tokenize::build_fts_queries(intent.unwrap_or(raw_q),&aliases)){
+                    let filter=SearchOpts{kind:Some("record".into()),..opts.clone()};
+                    let mut records=run_single_db(&access,con,&fts_and(&expr),&filter,false,lim)?;
+                    records.sort_by_key(|r|r.chosen.trim().is_empty());
+                    if intent.is_some() { records.extend(hits); hits=records; }
+                    else if let Some(best)=records.into_iter().next(){
+                        if hits.iter().take(k).map(|r|&r.doc).collect::<HashSet<_>>().len()==k {
+                            displaced=Some(hits[k-1].doc.clone());hits.insert(k-1,best);
+                        }
+                    }
+                }
+            }
+        }
         lists.push(hits);
     }
 
@@ -252,7 +287,11 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     }
     if more {
         let anchor=opts.date_to.as_deref().and_then(crate::domain::shapes::parse_day).unwrap_or_else(||chrono::Local::now().date_naive());
+        let held=displaced.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
         merged=evidence::additional(additional,anchor,k);
+        if let Some(row)=held{
+            merged.retain(|t|t.1.doc!=row.1.doc);merged.insert(0,row);merged.truncate(k);
+        }
     }
     let mut endings=HashSet::new();
     let mut merged: Vec<_>=merged.into_iter().map(|(qi,hit)| {
@@ -279,7 +318,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         telemetry::log_span(cfg, "search_call", &qd, "", "", None, Some(scope), Some(ms), Some(total));
         if total == 0 { telemetry::log_span(cfg, "zero_hit", &qd, "", "", None, Some(scope), Some(ms), Some(0)); }
     }
-    if access.archive_stale.get() && stale.is_none() { stale = Some("archive changed or unavailable".into()); }
+    if access.archive_stale.get() && stale.is_none() { stale = Some("archive or memory changed or unavailable".into()); }
     if stale.is_some() {next_view=None;}
     if !opts.check_stale {stale=None;}
     let semantic_limits=(mode!="lexical" && opts.scope=="all").then_some("books, proposals and facts are lexical only");
@@ -322,6 +361,10 @@ pub fn format_rows(res: &SearchResult) -> String {
         let mut line = format!("{} · {} · {}#L{}-L{}{} · {} · {}", r.id, if r.title.is_empty() { &r.doc } else { &r.title }, r.file, r.lstart, r.lend, pos, r.kind, r.excerpt);
         if let Some(p)=&r.preview {
             if let Some(context)=&p.previous { line.push_str(&format!(" | … #L{} · {}",p.line-1,context)); }
+            line.push_str(&format!(" | {} #L{} · {}",p.kind,p.line,p.text));
+        }
+        for p in &r.amendments {
+            if let Some(prev)=&p.previous{line.push_str(&format!(" | … #L{} · {}",p.line-1,prev));}
             line.push_str(&format!(" | {} #L{} · {}",p.kind,p.line,p.text));
         }
         if let Some(p)=&r.document_end { line.push_str(&format!(" | file end #L{} · {}",p.line,p.text)); }

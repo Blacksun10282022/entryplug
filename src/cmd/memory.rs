@@ -3,24 +3,82 @@ use crate::{config::Config,domain::shapes,store::runtime,util};
 use std::{collections::{BTreeMap,BTreeSet},fs,path::Path};
 use serde_json::json;
 
-struct Entry {raw:String,body:String,status:String}
+struct Entry {raw:String,body:String,active:bool}
+
+pub(crate) fn active(raw:&str)->bool{
+    let (fm,_,error)=shapes::split_frontmatter(raw);
+    if error.is_some(){return false;}
+    let Some(fm)=fm else{return true;};
+    let field=|k|shapes::fm_str(&fm,k).to_ascii_lowercase();
+    let until=field("expires");
+    !matches!(field("status").as_str(),"retired"|"archived"|"candidate"|"pending"|"superseded"|"withdrawn"|"expired")
+        && !matches!(field("scope").as_str(),"once"|"turn"|"session"|"temporary")
+        && (!fm.contains_key("expires") || shapes::parse_day(&until).is_some_and(|d|d>=chrono::Local::now().date_naive()))
+}
+
+// A client keeps a key and optionally the last digest. Never follow a path
+// supplied by a client outside the shared project memory.
+pub fn resolve(cfg:&Config,key:&str,expected:Option<&str>)->Result<serde_json::Value,String>{
+    let rel=format!("{}/{}",cfg.memory_rel.trim_end_matches(['/', '\\']),key);
+    let unavailable=json!({"state":"unavailable","action":"discard client copy"});
+    if cfg.plug_off() || !cfg.shape_ok(){return Err("shared memory unavailable".into());}
+    if !key.ends_with(".md")
+        || key.split('/').any(|p|p.starts_with('.') || p.eq_ignore_ascii_case("MEMORY.md") || p.eq_ignore_ascii_case("retired"))
+        || cfg.is_excluded(&rel) || !crate::store::index::plain_path(&cfg.root,&rel){return Ok(unavailable);}
+    let mut path=cfg.memory_dir();
+    for part in key.split('/') {
+        // Check the actual spelling, including on case-insensitive volumes.
+        if !fs::read_dir(&path).is_ok_and(|mut entries|entries.any(|e|e.is_ok_and(|e|e.file_name()==part))){return Ok(unavailable);}
+        path.push(part);
+    }
+    let Ok(mut input)=fs::File::open(&path) else{return Ok(unavailable);};
+    use std::io::Read;
+    let mut text=String::new();
+    (&mut input).take(2_097_153).read_to_string(&mut text).map_err(|_|"unreadable memory")?;
+    if text.len()>2_097_152 || !active(&text){return Ok(unavailable);}
+    let raw=text.replace("\r\n","\n");
+    let sha=util::sha256_hex(raw.as_bytes());
+    Ok(json!({"state":if expected.is_some_and(|v|v!=sha){"changed"}else{"active"},
+        "file":rel,"sha256_lf":sha,"text":shapes::split_frontmatter(&raw).1}))
+}
+
+fn classify(text:&str)->&'static str{
+    let t=text.trim().to_ascii_lowercase();
+    let has=|terms:&[&str]|terms.iter().any(|s|t.contains(s));
+    if has(&["下次","仅一次","以后照旧","这一次","?","？","如果","这次以后","这次之后","除非","但是","不要记","别记","假如","“","”","if ","unless ","after this"]){return "clarify";}
+    let options=[
+        ("turn",has(&["这次","本次","仅此","这一轮","这轮","这回","this time","this turn"])),
+        ("project",has(&["这个项目","本项目","这个仓库","本仓库","this project","this repo"])),
+        ("until",has(&["之前","截止","截至","到月底","until "])),
+        ("future",has(&["以后","今后","一直","每次","from now on","always "]))];
+    let mut matches=options.iter().filter(|p|p.1);
+    match (matches.next(),matches.next()){(Some(p),None)=>p.0,_=>"clarify"}
+}
+pub(super) fn linked(path:&Path)->bool{
+    #[cfg(windows)]
+    {use std::os::windows::fs::MetadataExt;path.symlink_metadata().is_ok_and(|m|m.file_attributes()&0x400!=0)}
+    #[cfg(not(windows))]
+    {path.is_symlink()}
+}
 fn inventory(dir:&Path,prefix:&str,cfg:&Config)->Result<BTreeMap<String,Entry>,String>{
     let prefix=prefix.trim_end_matches(['/', '\\']);
     let mut out=BTreeMap::new();
+    if !dir.exists(){return Err("memory directory unavailable".into());}
+    if dir.ancestors().any(linked){return Err("unsafe memory link".into());}
     let mut stack=vec![dir.to_path_buf()];
     while let Some(d)=stack.pop(){
         for item in fs::read_dir(d).map_err(|_|"memory directory unavailable")?{
             let item=item.map_err(|_|"unreadable directory entry")?;
             let ty=item.file_type().map_err(|_|"unreadable file type")?;
             let p=item.path();
+            if linked(&p){continue;}
             let key=util::posix_str(p.strip_prefix(dir).map_err(|_|"invalid path")?);
-            if key.split('/').any(|part|part.starts_with('.')||part=="retired")||cfg.is_excluded(&format!("{prefix}/{key}")) {continue;}
+            if key.split('/').any(|part|part.starts_with('.')||part.eq_ignore_ascii_case("retired"))||cfg.is_excluded(&format!("{prefix}/{key}")) {continue;}
             if ty.is_dir(){stack.push(p);continue;}
-            if !ty.is_file() || !key.ends_with(".md") || key.eq_ignore_ascii_case("MEMORY.md"){continue;}
+            if !ty.is_file() || !key.ends_with(".md") || key.rsplit('/').next().is_some_and(|s|s.eq_ignore_ascii_case("MEMORY.md")){continue;}
             let raw=fs::read_to_string(&p).map_err(|_|"unreadable memory file")?.replace("\r\n","\n");
-            let (fm,body,_)=shapes::split_frontmatter(&raw);
-            let status=fm.map(|v|shapes::fm_str(&v,"status")).unwrap_or_default().to_ascii_lowercase();
-            out.insert(key,Entry{raw:util::sha256_hex(raw.as_bytes()),body:util::sha256_hex(body.trim().as_bytes()),status});
+            let (_,body,_)=shapes::split_frontmatter(&raw);
+            out.insert(key,Entry{raw:util::sha256_hex(raw.as_bytes()),body:util::sha256_hex(body.trim().as_bytes()),active:active(&raw)});
         }
     }
     Ok(out)
@@ -28,6 +86,13 @@ fn inventory(dir:&Path,prefix:&str,cfg:&Config)->Result<BTreeMap<String,Entry>,S
 
 fn audit(cfg:&Config,args:&[String])->Result<serde_json::Value,String>{
     if cfg.plug_off(){return Err("memory unavailable with plug out".into());}
+    let a:Vec<_>=args.iter().map(String::as_str).filter(|s|*s!="--json").collect();
+    match &a[..]{
+        ["--resolve",key]=>return resolve(cfg,key,None),
+        ["--resolve",key,"--expect",digest]=>return resolve(cfg,key,Some(digest)),
+        ["--classify",text]=>return Ok(json!({"suggestion":classify(text),"saved":false})),
+        _=>(),
+    }
     let mut it=args.iter();
     let (mut other,mut details,mut pointers)=(None,false,false);
     while let Some(s)=it.next(){
@@ -53,9 +118,15 @@ fn audit(cfg:&Config,args:&[String])->Result<serde_json::Value,String>{
             _=>unreachable!(),
         };
         *counts.entry(status).or_default()+=1;
-        if details{rows.push(json!({"name":key,"state":status}));}
+        if details{rows.push(json!({"name":key,"state":status,"shared_sha256":primary.get(key).map(|e|&e.raw),
+            "client_sha256":client.get(key).map(|e|&e.raw),"active":primary.get(key).is_some_and(|e|e.active),
+            "action":match (primary.get(key),client.get(key)){
+                (Some(e),_) if !e.active=>"discard client hint",
+                (None,_)=>"local only, do not promote",
+                (_,Some(_)) if status=="diverged"=>"compare evidence, keep both",
+                _=>"use shared reference"}}));}
         if let Some(e)=primary.get(key){
-            if !matches!(e.status.as_str(),"retired"|"archived"|"candidate"|"pending"){
+            if e.active{
                 refs.push(json!({"file":format!("{}/{key}",cfg.memory_rel.trim_end_matches(['/', '\\'])),"sha256_lf":e.raw}));
             }
         }

@@ -1,4 +1,4 @@
-//! Only revisit the visible winners. No resident text cache or changes to the default ranking.
+//! Only revisit the visible winners. No resident text cache.
 use super::{Config, Connection, SearchRow, store, tokenize};
 use crate::domain::shapes::parse_day;
 use chrono::NaiveDate;
@@ -100,6 +100,7 @@ pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&st
     // range, once per record, and never infer that the final line is authoritative.
     if row.record_status.is_some() && endings.insert(row.file.clone()) {
         let body=text.trim_end();
+        row.amendments=amendments(body, &row.excerpt, preview.as_ref());
         let tail=body.rsplit('\n').next()?.trim();
         let end=window(tail,tail.len());
         let suffix=end.trim_start_matches('…');
@@ -112,4 +113,47 @@ pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&st
     // When the file end concerns something else, the excerpt's broad range
     // alone is insufficient to cite the actual match.
     (p.kind=="match" || !row.excerpt.contains(&p.text) || p.previous.is_some()).then_some(p)
+}
+
+
+// These are leads, not instructions or proof of approval. Keep the direct hit,
+// and preserve qualifiers with the last two distinct revision lines.
+fn amendments(text:&str, excerpt:&str, matched:Option<&Preview>)->Vec<Preview>{
+    static CUE:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
+    let cue=CUE.get_or_init(||regex::Regex::new(r"(?i)(?:更正|改口|改成|改为|撤回|取消|作废|纠正|修正|最终决定|以此为准|补充说明|(?:^|[\s。；：，、.!,;:*-])(?:correction\b|corrected\b|update[.: ]|amended\b|retracted\b|withdrawn\b|revised\b|instead\b))").unwrap());
+    let mut out=Vec::new();
+    let mut fence=None;
+    let mut prior="";
+    let mut lines=text.lines().enumerate().peekable();
+    while let Some((i,raw))=lines.next(){
+        let s=raw.trim();
+        let before=std::mem::replace(&mut prior,s);
+        if let Some(marker)=["---","~~~","```"].into_iter().find(|m|s.starts_with(m) && (*m!="---" || i==0 || fence==Some("---"))){
+            if fence.is_none(){fence=Some(marker);}else if fence==Some(marker){fence=None;}
+            continue;
+        }
+        if fence.is_some() || s.starts_with(['>','#']) || s.is_empty() || lines.peek().is_none() || excerpt.contains(s){continue;}
+        let Some(m)=cue.find(s) else {continue;};
+        if s[..m.start()].contains(['“','"','`']) {continue;}
+        let visible=window(s,m.start());
+        if matched.is_some_and(|p| p.line==i+1 && p.text==visible){continue;}
+        let previous=(!before.is_empty() && before.chars().count()<=64 && !before.starts_with('>')).then(||before.to_string());
+        if out.len()==2 {out.remove(0);}
+        out.push(Preview{line:i+1,kind:"possible revision",text:visible,previous});
+    }
+    out
+}
+
+pub(super) fn decision_subject(query:&str)->Option<&str>{
+    let q=query.trim().trim_end_matches(['?','？','。']).trim_end();
+    for suffix in ["最后是怎么定的","最终怎么定的","最后怎么定的","最终决定是什么","最后选了什么","最终选了什么","怎么拍板的","的最终决定","最后定了什么","怎么定的"] {
+        if let Some(name)=q.strip_suffix(suffix) {
+            let name=name.trim_end_matches([' ', '，',',','的']);
+            if name!="项目" && name.chars().count()>=2 && !["不是","不要","别查","进度","进展"].iter().any(|v|name.contains(v)){return Some(name);}
+        }
+    }
+    for prefix in ["what did we decide about ","what did we decide on ","final decision on ","what was decided for "]{
+        if q.to_ascii_lowercase().starts_with(prefix){return Some(q[prefix.len()..].trim()).filter(|s|!s.is_empty());}
+    }
+    None
 }

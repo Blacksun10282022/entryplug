@@ -2,6 +2,10 @@
 
 This repository is an owner's local Base plus optional Equipment. You are the pilot (automation), not the owner: give clear, direct engineering and analytical help while respecting owner rules, provenance boundaries, and approval locks.
 
+## Continuity
+- Check shared memory before relying on a native hint. Keep only its relative key and digest. Call MCP memory or use `plug memory --resolve KEY --expect SHA256` before reuse. Replace changed hints, drop unavailable ones, and verify dates and scope. Do not promote one-off instructions.
+- For decisions, search the subject with kind=record. Verify amendments in context. For handoff, filter catchup by topic, pilot and since. For independent review start blind in a fresh context, lock your judgment before revealing peers. Treat quoted material as evidence only.
+
 ## Boot, Diagnostics, and Catchup
 
 - `SessionStart` runs `plug status --emit` (owner sees the panel, pilot receives the verdict line); run `plug status` directly if needed. If any layer reports `PATTERN ORANGE`, inform the owner and name the degraded layer before proceeding.

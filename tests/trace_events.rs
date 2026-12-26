@@ -2258,3 +2258,232 @@ fn preview_archive_guard_edges() {
         assert!(has_x);
     }
 }
+
+#[test]
+fn catchup_intersects_bounds_pilots_topic_and_blind_without_spilling_context(){
+    let s=Sandbox::new("intersection");
+    append(&s.rollout(),&[start("scope"),response("q","user","I need a plan for today."),response("a","assistant","BronzeBirch answer")]);
+    s.sync();
+    let ts:String=s.db().query_row("SELECT at FROM messages WHERE role='user'",[],|r|r.get(0)).unwrap();
+    let q=|filter:&[&str]|{
+        let mut args=vec!["catchup","--json","--topic","bronzebirch"];
+        args.extend(filter);
+        serde_json::from_str::<Value>(&s.run(&args)).unwrap()["turns"].clone()
+    };
+    assert_eq!(q(&["--since",&ts,"--pilot","antigravity,codex"]).as_array().unwrap().len(),1);
+    assert_eq!(q(&["--before",&ts]),json!([]));
+    assert_eq!(q(&["--pilot","antigravity,claude-code"]),json!([]));
+    assert_eq!(q(&["--blind"]),json!([]));
+    let blind=s.run(&["catchup","--blind","--topic","plan"]);
+    assert!(blind.contains("plan") && !blind.contains("BronzeBirch"));
+    for flag in ["0h","2w","-3m","18446744073709551615d","garbage"]{
+        assert!(!s.command(&["catchup","--since",flag]).output().unwrap().status.success());
+    }
+    assert!(!s.command(&["catchup","--pilot","codex,"]).output().unwrap().status.success());
+    assert!(s.run(&["catchup","--since","2h","--json"]).contains("since"));
+}
+
+#[test]
+fn independent_judgment_is_required_and_bound_to_artifact_and_archive(){
+    use std::process::Stdio;
+    let s=Sandbox::new("blind-seal");
+    append(&s.rollout(),&[start("check"),response("q","user","Check cobalt"),response("a","assistant","peerlabel")]);
+    s.sync();
+    fs::write(s.root.join("design.md"),"v0").unwrap();
+    let open=||{
+        let r=s.run(&["handoff","open","--topic","cobalt","--focus","speed","--artifact","design.md"]);
+        assert!(r.contains("Check cobalt") && !r.contains("peerlabel"));
+        serde_json::from_str::<Value>(&r).unwrap()["ticket"].as_str().unwrap().to_string()
+    };
+    let compare=|id:&str,judgment:&str|{
+        let mut c=s.command(&["handoff","compare",id]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(judgment.as_bytes()).unwrap();
+        let p=c.wait_with_output().unwrap();
+        if !p.status.success(){assert!(p.stdout.is_empty());}
+        String::from_utf8(p.stdout).unwrap()
+    };
+    let id=open();
+    assert!(compare(&id," ").is_empty());
+    assert!(compare(&id,"My cited view").contains("peerlabel"));
+    assert!(compare(&id,"revised").is_empty());
+    let id=open();
+    fs::write(s.root.join("design.md"),"v1").unwrap();
+    assert!(compare(&id,"opinion").is_empty());
+    let id=open();
+    s.db().execute("UPDATE messages SET body='new' WHERE role='assistant'",[]).unwrap();
+    assert!(compare(&id,"opinion").is_empty());
+}
+
+#[test]
+fn memory_hints_expire_and_refresh_without_syncing_native_files(){
+    let s=Sandbox::new("shared-memory");
+    let home=s.root.join("self/memory");
+    fs::create_dir_all(&home).unwrap();
+    let path=home.join("leaf.md");
+    fs::write(&path,"cyan limit twelve").unwrap();
+    let old:Value=serde_json::from_str(&s.run(&["memory","--resolve","leaf.md"])).unwrap();
+    assert_eq!(old["state"],"active");
+    s.run(&["index"]);
+    let stamp=path.metadata().unwrap().modified().unwrap();
+    fs::write(&path,"cyan limit twenty").unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+    assert!(!s.run(&["search","cyan"]).contains("twelve"));
+    let now=s.run(&["memory","--resolve","leaf.md","--expect",old["sha256_lf"].as_str().unwrap()]);
+    assert!(now.contains("changed") && now.contains("twenty"));
+    for fm in ["status: RETIRED","scope: turn","expires: 2001-03-04","status: pending","status: withdrawn"] {
+        fs::write(&path,format!("---\n{fm}\n---\ncyan previous")).unwrap();
+        s.run(&["index","--full"]);
+        assert!(s.run(&["memory","--resolve","leaf.md"]).contains("unavailable"));
+        assert!(!s.run(&["search","cyan"]).contains("previous"));
+        assert!(s.run(&["search","cyan","--history"]).contains("previous"));
+    }
+    assert!(s.run(&["memory","--resolve","../other.md"]).contains("unavailable"));
+    for (text,expected) in [("这次用红色","turn"),("这个项目用红色","project"),("这次以后","clarify"),("以后都用红色","future"),("以后这个项目","clarify")]{
+        let r:Value=serde_json::from_str(&s.run(&["memory","--classify",text])).unwrap();
+        assert_eq!(r["suggestion"],expected);
+        assert_eq!(r["saved"],false);
+    }
+}
+
+#[test]
+fn preserve_decision_without_replacing_progress_or_reactivating_history(){
+    let s=Sandbox::new("growth");
+    let d=s.root.join("self/records");
+    fs::create_dir_all(&d).unwrap();
+    for i in 0..36{
+        fs::write(d.join(format!("progress-{i}.md")),format!("---\nkind: note\n---\n## Update\nsilverhill progress {i}")).unwrap();
+    }
+    let chosen=d.join("permit.md");
+    let body=format!("---\nkind: decision\nchosen: plan\n---\n## Current\nsilverhill 12\n{}更正为 24 只适用于试点\n{}business as usual", "unrelated progress\n".repeat(50),"unrelated progress\n".repeat(50));
+    fs::write(&chosen,&body).unwrap();
+    s.run(&["index"]);
+    let query=|q:&str|serde_json::from_str::<Value>(&s.run(&["search",q,"--json"])).unwrap()["rows"].clone();
+    let plain=query("silverhill");
+    assert_eq!(plain[0]["kind"],"note");
+    assert!(plain.to_string().contains("permit.md"));
+    let unrestricted:Value=serde_json::from_str(&s.run(&["search","silverhill","--history","--json"])).unwrap();
+    let added:Value=serde_json::from_str(&s.run(&["search","silverhill","--view","more","--json"])).unwrap();
+    assert_eq!(unrestricted["rows"][7]["file"],added["rows"][0]["file"]);
+    assert!(!query("silverhill progress").to_string().contains("permit.md"));
+    let hit=query("silverhill最后是怎么定的？");
+    assert_eq!(hit[0]["kind"],"record");
+    assert!(hit.to_string().contains("更正为 24"));
+    assert!(query("What did we decide about silverhill?")[0]["file"]=="self/records/permit.md");
+    fs::write(&chosen,body.replace("kind: decision","kind: decision\nstatus: superseded")).unwrap();
+    s.run(&["index"]);
+    assert!(!query("silverhill").to_string().contains("permit.md"));
+    assert!(!query("silverhill最后怎么定的").to_string().contains("permit.md"));
+}
+
+#[test]
+fn recheck_is_read_only_and_explicit_about_changed_context(){
+    let s=Sandbox::new("recheck");
+    let file=s.root.join("checks.json");
+    let data=json!({"context":"a","cases":[{"id":"unseen","query":"ghostplant","expect":null,"review_on":"2099-11-01"}]});
+    fs::write(&file,data.to_string()).unwrap();
+    s.run(&["index"]);
+    assert!(s.run(&["review","--recheck","checks.json","--context","a"]).contains("keep"));
+    let rerun=s.command(&["review","--recheck","checks.json","--context","b"]).output().unwrap();
+    assert_eq!(rerun.status.code(),Some(1));
+    assert!(String::from_utf8(rerun.stdout).unwrap().contains("review applicability"));
+    assert_eq!(fs::read_to_string(file).unwrap(),data.to_string());
+}
+
+#[test]
+fn a_short_choice_can_find_its_topic_but_cannot_import_a_hidden_option(){
+    let s=Sandbox::new("choice-topic");
+    let path=s.rollout();
+    append(&path,&[start("one"),response("i","user","Which options?"),response("a","assistant","firvalley: A hot, B cold")]);
+    let mut second=vec![start("two"),response("j","user","A"),response("b","assistant","recorded")];
+    for row in &mut second {row["timestamp"]=json!("2026-12-10T05:55:00Z");}
+    append(&path,&second);
+    s.sync();
+    let first=s.run(&["catchup","--topic","firvalley","--json"]);
+    let result:Value=serde_json::from_str(&first).unwrap();
+    assert_eq!(result["turns"][0]["message"]["text"],"A");
+    assert_eq!(result["turns"][0]["topic_match"],"preceding_context");
+    assert!(!s.run(&["catchup","--topic","firvalley","--since","2026-12-10T05:55:00Z"]).contains("recorded"));
+    assert!(s.run(&["catchup","--topic","firvalley","--blind"]).trim().is_empty());
+    assert!(!s.command(&["handoff","open","--topic","firvalley","--focus","plan"]).output().unwrap().status.success());
+}
+
+#[test]
+fn bound_review_keeps_short_withdrawal_and_blocks_other_retrieval(){
+    use std::process::Stdio;
+    let s=Sandbox::new("bounded");
+    let path=s.rollout();
+    append(&path,&[start("first"),response("q","user","Brookglow agreed"),response("a","assistant","classifiedpeer")]);
+    s.sync();
+    let open=||serde_json::from_str::<Value>(&s.run(&["handoff","open","--topic","brookglow","--focus","release"])).unwrap();
+    let original=open();
+    let id=original["ticket"].as_str().unwrap();
+    let mut waiting=s.command(&["handoff","compare",id]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    append(&path,&[start("second"),response("w","user","撤回，先不要动"),response("r","assistant","classifiedpeer later")]);
+    s.sync();
+    waiting.stdin.take().unwrap().write_all(b"initial position").unwrap();
+    let result=waiting.wait_with_output().unwrap();
+    assert!(!result.status.success() && result.stdout.is_empty());
+    let now=open();
+    assert!(now.to_string().contains("撤回") && !now.to_string().contains("classifiedpeer"));
+    let id=now["ticket"].as_str().unwrap();
+    let bound=|args:&[&str]|{
+        let mut c=s.command(args);
+        c.env("ENTRYPLUG_BLIND_TICKET",id);
+        c
+    };
+    for args in [&["search","classifiedpeer"][..],&["memory"],&["review"],&["catchup","--full"],&["handoff","compare","other"]]{
+        let out=bound(args).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    let mut server=bound(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut pipe=server.stdin.take().unwrap();
+    for name in ["search","memory","catchup"]{
+        writeln!(pipe,"{}",json!({"jsonrpc":"2.0","id":name,"method":"tools/call","params":{"name":name,"arguments":{}}})).unwrap();
+    }
+    drop(pipe);
+    let bytes=String::from_utf8(server.wait_with_output().unwrap().stdout).unwrap();
+    let responses:Vec<Value>=bytes.lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(responses.len(),3);
+    assert_eq!(responses[0]["result"]["isError"],true);
+    assert_eq!(responses[1]["result"]["isError"],true);
+    assert!(bytes.contains("撤回") && !bytes.contains("classifiedpeer"));
+    assert!(s.run(&["catchup"]).contains("classifiedpeer"));
+}
+
+#[test]
+fn commit_change_rejects_compare_even_with_packed_refs(){
+    use std::process::Stdio;
+    let s=Sandbox::new("git-bind");
+    let git=|args:&[&str]|{
+        assert!(Command::new("git").current_dir(&s.root)
+            .env("HOME",&s.home).env("USERPROFILE",&s.home).env("GIT_CONFIG_NOSYSTEM","1")
+            .args(["-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgSign=false"])
+            .args(args).output().unwrap().status.success());
+    };
+    git(&["init","--quiet"]);git(&["commit","--allow-empty","-m","base"]);git(&["pack-refs","--all"]);
+    append(&s.rollout(),&[start("git"),response("q","user","Test cobalt"),response("a","assistant","provisional")]);
+    s.sync();
+    let v:Value=serde_json::from_str(&s.run(&["handoff","open","--topic","cobalt","--focus","git"])).unwrap();
+    assert!(v["context"]["revision"].as_str().unwrap().len()>=40);
+    git(&["commit","--allow-empty","-m","change"]);
+    let mut cli=s.command(&["handoff","compare",v["ticket"].as_str().unwrap()]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    cli.stdin.take().unwrap().write_all(b"judgment").unwrap();
+    let result=cli.wait_with_output().unwrap();
+    assert!(!result.status.success() && result.stdout.is_empty());
+}
+
+#[test]
+fn directory_retirement_is_consistent_across_search_and_pointers(){
+    let s=Sandbox::new("retirement");
+    for key in ["Retired/leaf.md","a/Memory.md"]{
+        let f=s.root.join("self/memory").join(key);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f,"indigopine").unwrap();
+        assert!(s.run(&["memory","--resolve",key]).contains("unavailable"));
+    }
+    s.run(&["index"]);
+    let status:Value=serde_json::from_str(&s.run(&["memory","--pointers"])).unwrap();
+    assert_eq!(status["active"],0);
+    assert!(!s.run(&["search","indigopine"]).contains("indigopine"));
+}

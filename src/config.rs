@@ -261,7 +261,7 @@ fn collect_dir(dir: &Path, recursive: bool, exts: &[&str], out: &mut Vec<(PathBu
         let p = ent.path();
         if ft.is_dir() {
             let ns = ent.file_name().to_string_lossy().to_string();
-            if recursive && !ns.starts_with('.') && ns != "retired" && ns != "__pycache__" { collect_dir(&p, true, exts, out); }
+            if recursive && !ns.starts_with('.') && !ns.eq_ignore_ascii_case("retired") && ns != "__pycache__" { collect_dir(&p, true, exts, out); }
         } else if ft.is_file() {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
             if exts.is_empty() || exts.iter().any(|e| ext.eq_ignore_ascii_case(e)) {

@@ -70,7 +70,7 @@ plug review --since 7d --topic deployment --json
 
 先用 `plug trace sync --dry-run` 预览，再用 `plug trace sync` 将符合项目范围、经过遮蔽的可见消息写入 `.kb/archive-v3.sqlite`。用 `plug catchup` 按轮次回看，用 `plug index` 更新索引后再按 `--scope logs` 搜索。已有的逐日 Markdown 仍可作为只读来源。遮蔽后的归档仍应按敏感资料保管。
 
-MCP 提供 `search` 和 `catchup` 两个读取工具，都不会启动同步或安装。回看短答时可能附上此前的问题，缺少最终回答时标为未知。在接收窗口可以说「接手 Orchid Trail」或「取消接手」。之前的批准只对原会话有效。
+MCP 提供 `search`、`catchup` 和 `memory` 三个读取工具，都不会启动同步或安装。用 `python -I -B extras/try_local.py <程序路径>` 在临时目录体验一次决定、更正、六向模拟交接、撤回和复原。详见[使用指南](docs/CONTINUITY.md)。回看短答时可能附上此前的问题，缺少最终回答时标为未知。在接收窗口可以说「接手 Orchid Trail」或「取消接手」。之前的批准只对原会话有效。
 
 `plug review` 显示实际观测与覆盖范围，无法计算的比例会留空。复盘完成后才用 `--mark-reviewed` 标记。`plug doctor --html report.html` 在新文件中生成仅含计数和检查结果的离线报告。配置检查和客户端实测需要分开核实。
 

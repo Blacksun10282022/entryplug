@@ -56,11 +56,23 @@ fn main() {
         _ => {
             let loaded = root_arg.as_deref().map_or_else(|| config::load_from_hint(None), |s| config::load(Path::new(s)));
             let cfg = match loaded { Ok(c) => c, Err(e) => { eprintln!("plug: {}", e); process::exit(1); } };
-            if cfg.plug_off() && matches!(verb,"catchup"|"memory"|"search"|"vectors"|"trace"|"review"|"eval") {
+            if cfg.plug_off() && matches!(verb,"handoff"|"catchup"|"memory"|"search"|"vectors"|"trace"|"review"|"eval") {
                 eprintln!("plug is out; local retrieval and capture are disabled");process::exit(1);
+            }
+            if let Some(ticket)=cmd::handoff::bound(){
+                match verb {
+                    "mcp"=>(),
+                    "status"=>{println!("Independent review. Only the assigned owner brief is available.");return;}
+                    "catchup" if rest.iter().all(|s|s=="--json")=>match cmd::handoff::brief(&cfg,&ticket){
+                        Ok(v)=>{println!("{v}");return;},Err(e)=>{eprintln!("{e}");process::exit(1);}
+                    },
+                    "handoff" if rest==["compare",&ticket]=>(),
+                    _=>{eprintln!("independent review only: use catchup or compare the assigned ticket");process::exit(1);}
+                }
             }
             match verb {
                 "doctor"=>cmd::doctor::run(&cfg,rest),
+                "handoff" if matches!(rest.first().map(String::as_str), Some("open"|"compare"))=>cmd::handoff::run(&cfg,rest),
                 "catchup"=>cmd::catchup::run(&cfg,rest),
                 "memory"=>cmd::memory::run(&cfg,rest),
                 "handoff" => gates::pin::resolve(&cfg,rest),
@@ -117,6 +129,7 @@ fn main() {
                         Err(e)=>{eprintln!("trace: {e}");1}
                     }
                 }
+                "review" if rest.first().is_some_and(|s|s=="--recheck")=>cmd::review::recheck::run(&cfg,&rest[1..]),
                 "review" => cmd::review::run(&cfg, flag_val(rest, &["--since"]).unwrap_or("7d"), flag_val(rest, &["--topic"]), rest.iter().any(|a| a == "--json"), rest.iter().any(|a| a == "--otel"), rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--mark-reviewed")),
                 other => { eprintln!("plug: unknown command '{}'", other); 1 }
             }
