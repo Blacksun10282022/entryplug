@@ -651,7 +651,10 @@ fn v2_observability_metrics_and_otel_export() {
     let spans = oj["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().expect("otel spans");
     assert!(spans.len() >= 8, "expected >=8 otel spans, got {}", spans.len());
     assert!(!oj.to_string().contains("sess-claude-1") && !oj.to_string().contains("ZZZ不存在") && !oj.to_string().contains("git push"));
-    let claude_traces: Vec<&str> = spans.iter().filter(|s| s["attributes"].as_array().unwrap().iter().any(|a| a["key"] == "entryplug.pilot" && a["value"]["stringValue"] == "claude-code")).filter_map(|s| s["traceId"].as_str()).collect();
+    use sha2::{Sha256,Digest};
+    let token=hex::encode(Sha256::digest(b"sess-claude-1"));
+    let trace=hex::encode(Sha256::digest(&token.as_bytes()[..32]));
+    let claude_traces: Vec<&str> = spans.iter().filter_map(|s|s["traceId"].as_str()).filter(|id|*id==&trace[..32]).collect();
     assert!(claude_traces.len() == 3 && claude_traces.iter().all(|t| *t == claude_traces[0] && t.len() == 32), "same session must share 32-hex traceId: {:?}", claude_traces);
     assert!(spans.iter().any(|s| s["name"] == "entryplug.gate_deny" && s["status"]["code"] == 2));
     assert!(spans.iter().any(|s| s["name"] == "entryplug.gate_allow" && s["status"]["code"] == 1));

@@ -56,6 +56,8 @@ fn main() {
             let loaded = root_arg.as_deref().map_or_else(|| config::load_from_hint(None), |s| config::load(Path::new(s)));
             let cfg = match loaded { Ok(c) => c, Err(e) => { eprintln!("plug: {}", e); process::exit(1); } };
             match verb {
+                "catchup"=>cmd::catchup::run(&cfg,rest),
+                "memory"=>cmd::memory::run(&cfg,rest),
                 "handoff" => gates::pin::resolve(&cfg,rest),
                 "index" => match store::index::build(&cfg, rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--books")) {
                     Ok(st) => { println!("indexed {} file(s) (skipped {}, removed {}) · total {} docs / {} chunks{}", st.indexed_files, st.skipped_files, st.removed_files, st.total_docs, st.total_chunks, if st.books_chunks > 0 { format!(" · books {} ({} chunks)", st.books_indexed, st.books_chunks) } else { String::new() }); 0 }
@@ -98,10 +100,21 @@ fn main() {
                     Some(p) => cmd::eval::run(&cfg, Path::new(p), flag_val(rest, &["-k", "--k"]).and_then(|s| s.parse().ok()).unwrap_or(10), flag_val(rest, &["--scope"])),
                     None => { eprintln!("usage: plug eval [--scope <scope>] [-k N] <goldset>"); 1 }
                 },
-                "trace" => match pilots::trace::sync(&cfg, flag_val(rest, &["--pilot"]).unwrap_or("all"), rest.iter().any(|a| a == "--dry-run")) {
-                    Ok(st) => { println!("trace sync: scanned {} file(s), {} turns across {} day(s), masked {} secret(s)", st.files_scanned, st.turns_written, st.days_touched, st.masked_hits); 0 }
-                    Err(e) => { eprintln!("trace: {}", e); 1 }
-                },
+                "trace" => {
+                    let dry=rest.iter().any(|a|a=="--dry-run");
+                    let res=match rest.first().map(|s|s.as_str()){
+                        Some("sync")|None=>pilots::trace::sync(&cfg,flag_val(rest,&["--pilot"]).unwrap_or("all"),dry),
+                        Some("backfill")=>match flag_val(rest,&["--from"]).map(Path::new){
+                            Some(origin) if origin.is_absolute() && origin.is_dir()=>pilots::trace::backfill(&cfg,origin,dry),
+                            _=>Err("backfill requires --from <existing absolute project directory>".into()),
+                        },
+                        _=>Err("expected sync or backfill".into()),
+                    };
+                    match res{
+                        Ok(st)=>{println!("trace {}{}: scanned {} file(s), {} turns across {} day(s), masked {} secret(s)",rest.first().map_or("sync",String::as_str),if dry{" (dry run)"}else{""},st.files_scanned,st.turns_written,st.days_touched,st.masked_hits);0}
+                        Err(e)=>{eprintln!("trace: {e}");1}
+                    }
+                }
                 "review" => cmd::review::run(&cfg, flag_val(rest, &["--since"]).unwrap_or("7d"), flag_val(rest, &["--topic"]), rest.iter().any(|a| a == "--json"), rest.iter().any(|a| a == "--otel"), rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--mark-reviewed")),
                 other => { eprintln!("plug: unknown command '{}'", other); 1 }
             }

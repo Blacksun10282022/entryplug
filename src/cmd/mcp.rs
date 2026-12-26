@@ -34,10 +34,16 @@ pub fn handle_message(cfg: &Config, msg: &Value) -> (Option<Value>, Option<Value
         "initialize" => (Some(json!({"protocolVersion": p.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "entryplug", "version": util::VERSION}})), None),
         x if x.starts_with("notifications/") => (None, None),
         "ping" => (Some(json!({})), None),
-        "tools/list" => (Some(json!({"tools": [tool_schema()]})), None),
+        "tools/list" => (Some(json!({"tools": [tool_schema(), super::catchup::schema()]})), None),
         "tools/call" => {
+            if p["name"]=="catchup" {
+                let (text,error)=match crate::config::load(&cfg.root).and_then(|fresh|super::catchup::get(&fresh,&p["arguments"])){
+                    Ok(v)=>(v.to_string(),false), Err(e)=>(e,true)
+                };
+                return (Some(json!({"content":[{"type":"text","text":text}],"isError":error})),None);
+            }
             if p.get("name").and_then(|v| v.as_str()) != Some("search") {
-                return (None, Some(json!({"code": -32602, "message": "there is only one tool: search"})));
+                return (None, Some(json!({"code": -32602, "message": "unknown tool; supported: search, catchup"})));
             }
             let a = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let queries: Vec<String> = match a.get("query") {

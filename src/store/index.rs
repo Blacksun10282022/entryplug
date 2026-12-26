@@ -267,7 +267,7 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     Ok((con,prepared.len()+added,skipped,removed.len()+expired,docs,chunks))
 }
 
-fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
+pub(super) fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
     dedup_corpus(config::walk(cfg).into_iter().filter(|f| f.area != "checks" && (f.area != "proposal" || f.sub == "pending")).collect())
 }
 
@@ -314,7 +314,7 @@ pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
             }
         }
     }
-    if rel.starts_with("self/records/"){resolve_supersedes(&tx)?;}
+    if rel.starts_with(&format!("{}/records/",cfg.self_rel)){resolve_supersedes(&tx)?;}
     let _ = update_meta_counts(&tx)?; tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
 }

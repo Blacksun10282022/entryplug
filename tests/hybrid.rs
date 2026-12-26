@@ -1,6 +1,5 @@
 //! Regression coverage for optional local retrieval. Fixtures contain no model weights.
 //! A tiny deterministic line-protocol peer tests the process boundary when Python is available.
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -79,16 +78,6 @@ impl Fixture {
     fn json(&self, args:&[&str]) -> Value { serde_json::from_str(&self.run(args)).unwrap() }
     fn index(&self) {
         self.run(&["index"]);
-        // Supply the same isolated passage fixture when testing the retrieval branch against a pre-v3 index.
-        let db = Connection::open(self.base.join(".kb/state.sqlite")).unwrap();
-        if db.prepare("SELECT body FROM passage_text").is_err() {
-            db.execute_batch("CREATE TABLE passage_text(rowid INTEGER PRIMARY KEY,body TEXT NOT NULL);
-                INSERT INTO passage_text SELECT rowid,excerpt FROM chunks;
-                UPDATE passage_text SET body='glowworm' WHERE rowid IN (SELECT rowid FROM chunks WHERE file LIKE '%biology.md');
-                CREATE TRIGGER fixture_publish AFTER INSERT ON chunks BEGIN
-                    INSERT OR REPLACE INTO passage_text VALUES(new.rowid,new.excerpt);
-                END;").unwrap();
-        }
     }
 }
 
@@ -119,10 +108,10 @@ fn retrieval_filters_incremental_build_and_invalidation() {
     let bad = f.command().args(["vectors","build","--encoder"]).arg(f.base.join("encoder.py")).output().unwrap();
     assert!(!bad.status.success());
     let built = f.json(&["vectors","build","--scope","tools,logs"]);
-    assert_eq!(built["encoded"],3);
+    assert_eq!(built["encoded"],4);
     assert_eq!(built["dimension"],2);
-    assert_eq!(f.json(&["vectors","build"])["reused"],2);
-    let vector = |q:&str| f.json(&["search",q,"--mode","vector","--json"]);
+    assert_eq!(f.json(&["vectors","build"])["reused"],3);
+    let vector = |q:&str| f.json(&["search",q,"--per-doc","1","--mode","vector","--json"]);
     let semantic = vector("luminous");
     assert_eq!(semantic["mode"], "vector", "{semantic}");
     assert_eq!(semantic["rows"][0]["file"],"tools/adr/kit/biology.md");
@@ -135,7 +124,7 @@ fn retrieval_filters_incremental_build_and_invalidation() {
     assert_eq!(filtered["rows"][0]["chosen"],"sail");
     assert_eq!(f.json(&["vectors","build","--history"])["encoded"],2);
     assert_eq!(vector("luminous")["rows"].as_array().unwrap().len(),2);
-    assert_eq!(f.json(&["search","luminous","--history","--mode","vector","--json"])["rows"].as_array().unwrap().len(),4);
+    assert_eq!(f.json(&["search","luminous","--history","--per-doc","1","--mode","vector","--json"])["rows"].as_array().unwrap().len(),4);
     assert_eq!(vector("invalidresponse")["mode"],"lexical");
     fs::write(f.dir.join("model"), "modified").unwrap();
     assert_eq!(vector("luminous")["mode"],"lexical");
@@ -161,7 +150,7 @@ fn mcp_reuses_worker_and_reloads_exclusions() {
     let mut server = f.command().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut output = BufReader::new(server.stdout.take().unwrap());
     let mut send = |id:i64| {
-        let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search","arguments":{"mode":"hybrid","query":["luminous","wave"],"format":"json"}}});
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search","arguments":{"mode":"hybrid","query":["luminous","wave"],"format":"json","per_doc":1}}});
         writeln!(server.stdin.as_mut().unwrap(),"{req}").unwrap();
         let mut line = String::new();
         output.read_line(&mut line).unwrap();

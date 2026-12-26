@@ -5,3 +5,5 @@ pub mod init;
 pub mod mcp;
 pub mod review;
 pub mod status;
+pub mod catchup;
+pub mod memory;
