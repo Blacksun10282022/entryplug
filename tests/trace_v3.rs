@@ -161,3 +161,39 @@ fn database_only_threads_are_read_only_and_attributed(){
     assert_eq!(bodies(&lab.db()),["question","answer"]);
     assert_eq!(lab.health()["pilots"][1]["database_sessions"],1);
 }
+
+#[test]
+fn relay_and_scheduled_answers_do_not_become_owner_finals(){
+    let lab=Lab::new("timers");
+    let slug=lab.root.to_string_lossy().replace(['\\','/',':'],"-");
+    let cl=lab.home.join(".claude/projects").join(slug).join("alpha.jsonl");
+    let mut rows=Vec::new();
+    for (i,text) in ["Another Claude session sent a message:\n<agent-message>hello</agent-message>",
+                   "[scheduled job · 08:00] automatic", "[定时检查 · 08:00] polling", "[check · 一次性 · 12:00] poll",
+                   "[night 巡检] status", "the owner asks about timers"].iter().enumerate(){
+        rows.push(json!({"type":"user","uuid":format!("q{i}"),"timestamp":TS,"cwd":lab.root,"message":{"content":text}}));
+        rows.push(json!({"type":"assistant","uuid":format!("a{i}"),"timestamp":TS,
+            "message":{"stop_reason":"end_turn","content":"response"}}));
+    }
+    write(&cl,&rows);lab.run();let db=lab.db();
+    assert_eq!(db.query_row("SELECT count(*) FROM messages WHERE role='user'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(db.query_row("SELECT count(*) FROM messages WHERE role='assistant' AND kind='final'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(db.query_row("SELECT count(*) FROM messages WHERE role='assistant' AND kind='automation'",[],|r|r.get::<_,i64>(0)).unwrap(),5);
+}
+
+#[test]
+fn metadata_secret_and_credential_inputs_never_reach_persistent_content(){
+    let lab=Lab::new("mask");
+    let secret="FAKE-SENSITIVE-123456";
+    let mut rows=vec![lab.meta()];
+    for (i,text) in [format!("Authorization: Bearer {secret}"),format!("Cookie: sid={secret}; more=data"),
+        format!("{{\"password\":\"{secret} with spaces\"}}"),format!("api_key={secret}"),format!("https://u:{secret}@example.invalid"),
+        format!("Bearer {secret}"), format!("# Files mentioned by the user:\n{secret}\n\n## My request:\nretain this"),
+        format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----")].iter().enumerate(){
+        rows.push(input(&i.to_string(),text));
+    }
+    write(&lab.codex("one"),&rows);lab.run();
+    assert!(bodies(&lab.db()).contains(&"retain this".to_string()));
+    let data=fs::read(lab.root.join(".kb/archive-v3.sqlite")).unwrap();
+    assert!(!data.windows(secret.len()).any(|b|b==secret.as_bytes()));
+}

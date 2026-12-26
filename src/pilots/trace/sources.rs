@@ -1,7 +1,7 @@
 //! Native discovery uses canonical project metadata, never a substring of message text.
 use super::{files, parse, safe_id, util, Archive, Cursor, Fallible};
 use chrono::{DateTime,Utc};
-use rusqlite::{Connection,OpenFlags};
+use rusqlite::{Connection,OpenFlags,OptionalExtension};
 use serde_json::{json,Value};
 use std::collections::HashSet;
 use std::fs;
@@ -122,7 +122,18 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
 
 fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->Fallible<()>{
     let key=util::sha256_hex(format!("codex-db\0{root}\0{id}").as_bytes());
-    let mut c=Cursor{session:safe_id(id),automation:job,..Cursor::default()};
+    a.coverage.database+=1;
+    let stamp=db.prepare_cached("SELECT next_rollout_ordinal, next_rollout_byte_offset, items_revision,
+            items_revision_byte_offset FROM thread_history_projection_state WHERE thread_id=?")
+        .ok().and_then(|mut q|q.query_row([id],|r|Ok(format!("{:?}/{:?}/{:?}/{:?}/{}",
+            r.get_ref(0)?,r.get_ref(1)?,r.get_ref(2)?,r.get_ref(3)?,job))).optional().ok().flatten())
+        .map(|s|util::sha256_hex(s.as_bytes())).unwrap_or_default();
+    let prev=a.cursor(&key)?;
+    if !stamp.is_empty() && prev.stamp==stamp {
+        a.coverage.sources+=1;a.coverage.checked+=prev.seen;a.coverage.gaps+=prev.gaps;
+        return Ok(())
+    }
+    let mut c=Cursor{session:safe_id(id),automation:job,stamp,..Cursor::default()};
     let mut q=db.prepare_cached("SELECT i.item_json,i.turn_id,i.rollout_ordinal,i.created_at_ms,i.item_id,t.status
         FROM thread_items i LEFT JOIN thread_turns t ON t.thread_id=i.thread_id AND t.turn_id=i.turn_id
         WHERE i.thread_id=? AND i.item_type IN ('userMessage','agentMessage','user_message','agent_message')
@@ -142,7 +153,6 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
         parse::consume(a,"codex",&mut c,&json!({"payload":p,"timestamp":at}),&locator)?;
     }
     a.stats.files_scanned+=1;
-    a.coverage.database+=1;
     a.save(&key,&c)
 }
 

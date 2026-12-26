@@ -20,7 +20,7 @@ pub fn mask_sensitive(input: &str) -> (String, usize) {
         n += 1; format!("{}〔已遮：密钥〕", c.get(1).or(c.get(2)).unwrap().as_str())
     });
     let s3 = ASSIGN.get_or_init(|| Regex::new(r#"(?i)((?:[a-zA-Z0-9_-]{0,40}(?:api[_-]?key|token|secret|password|passwd|pwd|session[_-]?id|access[_-]?key)|密码|密钥)["']?\s*(?:[:：=]|是|为)\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,"']+)"#).unwrap()).replace_all(&s3, |c: &regex::Captures| {
-        if c[0].contains('〔') { return c[0].to_string(); }
+        if c[0].ends_with("〔已遮：密码〕") || c[0].ends_with("〔已遮：密钥〕") { return c[0].to_string(); }
         n += 1; format!("{}〔已遮：密钥〕", &c[1])
     });
     let s3 = URL.get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/:@]+:[^@\s]+@").unwrap()).replace_all(&s3, |c: &regex::Captures| {
@@ -41,5 +41,4 @@ pub fn mask_sensitive(input: &str) -> (String, usize) {
     out.push_str(&s3[last..]);
     (out, n)
 }
-
 

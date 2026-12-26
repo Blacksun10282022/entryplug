@@ -30,7 +30,7 @@ pub(super) fn is_child(p:&Value)->bool{
         || flag(p,"isSidechain") || !field(p,"parent_conversation_id").is_empty()
 }
 pub(super) fn is_job(s:&str)->bool{
-    matches!(s,"exec"|"automation"|"scheduled"|"cron"|"background"|"subagent"|"agent"|"hook"|"scheduler")
+    matches!(s,"exec"|"automation"|"scheduled"|"cron"|"background"|"subagent"|"agent"|"hook"|"scheduler"|"scheduled_task"|"automation_run"|"agent_spawn"|"automated")
 }
 
 type Piece=(&'static str,&'static str,String);
@@ -54,17 +54,31 @@ fn realtime(text:&str)->Vec<Piece>{
     parts
 }
 
+fn scheduled(s:&str)->bool{
+    if !s.starts_with(['[','【']) {return false}
+    let heading=s.split([']','】','\n']).next().unwrap_or_default().chars().take(96).collect::<String>();
+    ["定时","一次性","到点","巡检","轮询","闹钟触发","自动检查"].iter().any(|x|heading.contains(x))
+        || (heading.contains("落地") && heading.contains(" · "))
+}
 fn prompt(text:&str,job:bool)->Vec<Piece>{
-    let s=text.trim();
+    let s=text.trim().trim_start_matches('\u{feff}').trim();
     if starts(s,&["# AGENTS.md instructions","<environment_context","<system-reminder","<local-command-","<bash-stdout",
         "<bash-stderr","<user-prompt-submit-hook","<command-message","<command-name","<persisted-output",
         "<available-deferred-tools","<skills_instructions","<permissions instructions","<turn_aborted",
         "[SYSTEM NOTIFICATION","Stop hook feedback","[Request interrupted by user","This session is being continued from a previous conversation"]) {
         return vec![]
     }
-    if job || starts(s,&["<task-notification","<teammate-message","<subagent_notification","<agent_message","<scheduled",
+    if !job && starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:"]) {
+        for heading in ["\n## My request for Codex:","\n## My request:","\n# My request:"] {
+            if let Some((_,body))=s.split_once(heading) {return vec![("user","prompt",body.trim().into())]}
+        }
+        return vec![("quote","quote",s.into())]
+    }
+    if job || scheduled(s) || starts(s,&["Another Claude session sent a message:","Another Codex session sent a message:",
+        "<cross-session-message","<cross_session_message","<task-notification","<teammate-message","<subagent_notification","<agent_message","<scheduled",
+        "<agent-notification","<task_notification","<subagent_message","<agent-message","<cron-task",
         "<automation","<cron","<hook_","You are a scheduled","This is an automated","Automation:","Automation ID:",
-        "[Scheduled","[Automated","Message Type: NEW_TASK","Message Type: MESSAGE","Message Type: FINAL_ANSWER",
+        "[Scheduled","[Automated","[scheduled","[automated","[cron","[CRON","[Automation","[SCHEDULED","[AUTOMATED","[AGENT","Message Type: NEW_TASK","Message Type: MESSAGE","Message Type: FINAL_ANSWER",
         "You are running in an automation","You are an automated","This is a scheduled","<system_notification"]) {
         return vec![("automation","automation",s.into())]
     }
@@ -80,7 +94,7 @@ fn prompt(text:&str,job:bool)->Vec<Piece>{
         if out.is_empty() {out.push(("quote","quote",q.into()))}
         return out
     }
-    if starts(s,&["<quoted_text>","<quote>","<quoted_message>","<selected_text>","<user_selection>"]){
+    if starts(s,&["<quoted_text>","<quote>","<quoted_message>","<selected_text>","<user_selection>","<pasted_content "]){
         if let Some((q,a))=s.split_once("</").and_then(|(q,a)|a.split_once('>').map(|(_,a)|(q,a))){
             return vec![("quote","quote",q.split_once('>').map_or(q,|(_,q)|q).into()),("user","annotation",a.trim().into())]
         }
@@ -111,9 +125,10 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
     let mut event=false;
     let (who,text,phase,state,id)=match pilot {
         "claude-code"=>{
-            if !matches!(ty,"user"|"assistant") || flag(v,"isCompactSummary") || flag(v,"isMeta") || flag(v,"isApiErrorMessage") || is_child(v) {return Ok(())}
+            if !matches!(ty,"user"|"assistant") || flag(v,"isCompactSummary") || flag(v,"isApiErrorMessage") || is_child(v) {return Ok(())}
             let m=&v["message"];
             job|=is_job(field(v,"userType")) || is_job(field(v,"entrypoint")) || is_job(field(v,"rowSource"));
+            if flag(v,"isMeta") && !job {return Ok(())}
             let stop=field(m,"stop_reason");
             let phase=match stop {"end_turn"|"stop_sequence"=>"final_answer","tool_use"=>"commentary",_=>""};
             (ty,content(&m["content"]),phase,stop,field(v,"uuid"))
