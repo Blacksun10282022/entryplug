@@ -28,10 +28,10 @@ fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_ro
 
 // Check freshness and revocations in one walk. The index is never mutated during search.
 pub(crate) fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
-    projection_state(cfg, con, store::index::walk_indexable(cfg))
+    projection_state(con, store::index::walk_indexable(cfg))
 }
 
-fn projection_state(cfg: &Config, con: &Connection, files: Vec<crate::config::WalkFile>) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
     let mut live: HashMap<_,_> = files.into_iter().map(|f| (f.rel.clone(), f)).collect();
     let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
     let mut rows = stmt.query([])?;
@@ -40,13 +40,6 @@ fn projection_state(cfg: &Config, con: &Connection, files: Vec<crate::config::Wa
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
         if let Some(source) = live.remove(&file) {
-            // A proposal's target can be excluded independently of the proposal path.
-            if source.area=="proposal" && !cfg.exclude_res.is_empty() {
-                use crate::domain::shapes::{fm_str,split_frontmatter};
-                let target=std::fs::read_to_string(&source.path).ok()
-                    .and_then(|s|split_frontmatter(&s).0).map(|fm|fm_str(&fm,"target"));
-                if target.is_none_or(|p|cfg.is_excluded(&p)) {hidden.insert(file);continue;}
-            }
             if (source.mtime_ns,source.size)==info { continue; }
             let digest: String = row.get(3)?;
             if std::fs::read(&source.path).is_ok_and(|b| crate::util::sha1_hex(&b)==digest) { continue; }
@@ -190,7 +183,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         None=>Default::default(),
     };
     let (book_hidden,book_warning)=match &books_con {
-        Some(con)=>projection_state(cfg,con,crate::config::walk_books(cfg)).map_err(|_|"cannot check current book permissions")?,
+        Some(con)=>projection_state(con,crate::config::walk_books(cfg)).map_err(|_|"cannot check current book permissions")?,
         None if opts.scope=="all" && !cfg.books.is_empty()=>(HashSet::new(),Some("index missing".into())),
         None=>Default::default(),
     };

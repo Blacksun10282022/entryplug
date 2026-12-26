@@ -411,3 +411,57 @@ fn explicit_user_skills_remain_under_isolated_home_and_keep_user_edits() {
     assert!(!run().status.success());
     assert!(!outside.join("skills/demo/SKILL.md").exists());
 }
+
+#[test]
+fn excluded_proposals_leave_no_hot_index_rows_or_stale_warnings() {
+    let l=Lab::new();
+    let file="proposals/pending/change.md";
+    l.cfg("exclude: ['self/facts/**']");
+    l.index();
+    let save=|target:&str| {
+        l.write(file,&format!("---\ntarget: {target}\nbase: new\nfrom: fixture\n---\n## Why\nproposalcanary\n"));
+        l.post(file);
+    };
+    for target in ["self/facts/secret.md","self/records/../facts/secret.md"] {
+        save("self/style.md");
+        assert_eq!(l.json(&["search","proposalcanary","--scope","proposals","--json"])["total"],1);
+        save(target);
+        for sql in [
+            "SELECT CAST(count(*) AS TEXT) FROM files WHERE area='proposal'",
+            "SELECT CAST(count(*) AS TEXT) FROM chunks WHERE scope='proposals'",
+            "SELECT CAST(count(*) AS TEXT) FROM passage_text WHERE body LIKE '%proposalcanary%'",
+            "SELECT CAST(count(*) AS TEXT) FROM fts WHERE fts MATCH 'proposalcanary'",
+        ] {
+            assert_eq!(l.scalar(sql),"0","{sql}");
+        }
+        let search=l.json(&["search","proposalcanary","--scope","proposals","--json"]);
+        assert_eq!(search["total"],0);
+        assert_eq!(search["stale"],Value::Null);
+    }
+}
+
+#[test]
+fn check_uses_review_dates_for_notes_replacements_and_amendments() {
+    let l=Lab::new();
+    l.cfg("numbers: self/numbers.md");
+    let note=|id:&str,fields:&str|l.write(&format!("self/records/2001-01-01-{id}.md"),
+        &format!("---\nsituation: demo\n{fields}\n---\nsample\n"));
+    for slug in ["settled","deferred","previous","still-open"] {
+        note(slug,"tool: demo\nverdict: pending\ndue: 2001-01-02");
+    }
+    note("replace","kind: note\nsupersedes: [records/2001-01-01-previous.md, other/2001-01-01-still-open.md]");
+    note("settle","kind: note\namends: 2001-01-01-settled.md\noutcome: settled");
+    note("defer","kind: note\namends: 2001-01-01-deferred.md\ndue: 2999-01-01");
+    note("remind","kind: note\ndue: 2001-01-03");
+    l.index();
+    let output=l.call(&["check","--no-expire"]);
+    let text=String::from_utf8(output.stdout).unwrap();
+    let warnings=text.lines().filter(|s|s.contains("has no outcome")).collect::<Vec<_>>();
+    assert_eq!(warnings.len(),2,"{text}");
+    for id in ["still-open","remind"] {
+        assert!(warnings.iter().any(|s|s.contains(id)),"{text}");
+    }
+    let page=fs::read_to_string(l.0.join("self/numbers.md")).unwrap();
+    assert!(page.contains("outcome pending 2"),"{page}");
+    assert_eq!(l.json(&["review","--since","2001-01-01","--json"])["overdue_decisions"].as_array().unwrap().len(),2);
+}

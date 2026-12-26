@@ -209,6 +209,13 @@ struct EffectiveRecord {
 }
 
 impl EffectiveRecord {
+    fn pending(&self, cfg:&Config, today:NaiveDate) -> bool {
+        if self.superseded || !self.eff_outcome.is_empty() || self.due_owned_by_parent {return false;}
+        if let Some(day)=self.eff_due {return day<=today;}
+        let days=tool_outcome_days(cfg,&self.tool);
+        self.kind==RecordKind::Decision && days>0 && shapes::parse_day(&self.date).is_some_and(|d|(today-d).num_days()>=days)
+    }
+
     fn kind_str(&self) -> &'static str {
         if self.kind == RecordKind::Note { "note" } else { "decision" }
     }
@@ -312,50 +319,61 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
         let (Some(fm), body, _) = shapes::split_frontmatter(&text) else {
             continue;
         };
-        let doc = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("record")
-            .to_string();
-        let fm_date = shapes::fm_str(&fm, "date");
-        let date = if !fm_date.is_empty() {
-            fm_date
-        } else {
-            infer_date_from_stem(&doc)
-        };
-        let amended = shapes::fm_str(&fm, "amended");
-        let activity_date = if shapes::parse_day(&amended).is_some()
-            && amended.as_str() > date.as_str()
-        {
-            amended
-        } else {
-            date.clone()
-        };
-        let due_raw = shapes::fm_str(&fm, "due");
-        out.push(LoadedRecord {
-            file: rel,
-            doc,
-            kind: shapes::record_kind(&fm),
-            tool: shapes::fm_str(&fm, "tool"),
-            date,
-            activity_date,
-            situation: shapes::fm_str(&fm, "situation"),
-            title: shapes::fm_str(&fm, "title"),
-            body_head: first_body_line(&body),
-            verdict: shapes::fm_str(&fm, "verdict"),
-            chosen: shapes::fm_str(&fm, "chosen"),
-            outcome: shapes::fm_str(&fm, "outcome"),
-            due_day: shapes::parse_day(&due_raw),
-            topic: shapes::fm_str(&fm, "topic"),
-            tags: fm_refs(&fm, "tags"),
-            status: shapes::fm_str(&fm, "status"),
-            supersedes: fm_refs(&fm, "supersedes").join(", "),
-            // An extension has its own decision, due date and outcome.
-            amends: fm_refs(&fm, "amends"),
-            sqlite_superseded: false,
-        });
+        out.push(live_record(rel, &fm, &body));
     }
     out
+}
+
+fn live_record(rel:String, fm:&shapes::Fm, body:&str) -> LoadedRecord {
+    let doc = Path::new(&rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("record")
+        .to_string();
+    let fm_date = shapes::fm_str(fm, "date");
+    let date = if !fm_date.is_empty() {
+        fm_date
+    } else {
+        infer_date_from_stem(&doc)
+    };
+    let amended = shapes::fm_str(fm, "amended");
+    let activity_date = if shapes::parse_day(&amended).is_some()
+        && amended.as_str() > date.as_str()
+    {
+        amended
+    } else {
+        date.clone()
+    };
+    let due_raw = shapes::fm_str(fm, "due");
+    LoadedRecord {
+        file: rel,
+        doc,
+        kind: shapes::record_kind(fm),
+        tool: shapes::fm_str(fm, "tool"),
+        date,
+        activity_date,
+        situation: shapes::fm_str(fm, "situation"),
+        title: shapes::fm_str(fm, "title"),
+        body_head: first_body_line(body),
+        verdict: shapes::fm_str(fm, "verdict"),
+        chosen: shapes::fm_str(fm, "chosen"),
+        outcome: shapes::fm_str(fm, "outcome"),
+        due_day: shapes::parse_day(&due_raw),
+        topic: shapes::fm_str(fm, "topic"),
+        tags: fm_refs(fm, "tags"),
+        status: shapes::fm_str(fm, "status"),
+        supersedes: fm_refs(fm, "supersedes").join(", "),
+        // An extension has its own decision, due date and outcome.
+        amends: fm_refs(fm, "amends"),
+        sqlite_superseded: false,
+    }
+}
+
+// Check already parsed every file. Run exactly the review rule on that snapshot.
+pub(in crate::cmd) fn pending_dates<'a>(cfg:&Config, today:NaiveDate,
+    records:impl Iterator<Item=(&'a str,&'a shapes::ParsedFile)>) -> HashMap<String,Option<NaiveDate>> {
+    let rows=records.map(|(file,p)|live_record(file.to_owned(),&p.fm,&p.body)).collect::<Vec<_>>();
+    resolve_effective(&rows).into_iter().filter(|r|r.pending(cfg,today)).map(|r|(r.file,r.eff_due)).collect()
 }
 
 fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
@@ -686,34 +704,14 @@ pub(super) fn select_records(
             matching_recent.push(er);
         }
 
-        if !er.eff_outcome.is_empty() || er.due_owned_by_parent {
-            continue;
-        }
+        if !er.pending(cfg,today) {continue;}
         if let Some(due_day) = er.eff_due {
-            if due_day <= today {
-                stats.explicit_due_active += 1;
-                if er.kind == RecordKind::Note {
-                    stats.explicit_due_notes += 1;
-                }
-                explicit_due.push((
-                    due_day,
-                    er.file.clone(),
-                    format!("{} (due {}): {}", er.file, due_day, er.summary()),
-                ));
-            }
-        } else if er.kind == RecordKind::Decision {
-            let od = tool_outcome_days(cfg, &er.tool);
-            if od > 0
-                && shapes::parse_day(&er.date)
-                    .is_some_and(|d| (today - d).num_days() >= od)
-            {
-                stats.implicit_overdue_decisions += 1;
-                implicit_due.push((
-                    er.date.clone(),
-                    er.file.clone(),
-                    format!("{} (no outcome since {}): {}", er.file, er.date, er.summary()),
-                ));
-            }
+            stats.explicit_due_active += 1;
+            if er.kind == RecordKind::Note {stats.explicit_due_notes += 1;}
+            explicit_due.push((due_day, er.file.clone(), format!("{} (due {}): {}", er.file, due_day, er.summary())));
+        } else {
+            stats.implicit_overdue_decisions += 1;
+            implicit_due.push((er.date.clone(), er.file.clone(), format!("{} (no outcome since {}): {}", er.file, er.date, er.summary())));
         }
     }
 

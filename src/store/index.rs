@@ -93,9 +93,8 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
     }
 
     let p = shapes::parse_file(&text, &wf.area);
-    if wf.area == "proposal" && cfg.is_excluded(&shapes::fm_str(&p.fm, "target")) {
-        return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: String::new(), doc: stem, chunks, record, edges });
-    }
+    // Recheck the actual bytes read in case the proposal changed since discovery.
+    if wf.area == "proposal" && !target_visible(cfg,&p.fm) {return None;}
     let doc = if wf.area == "manual" || wf.area == "reading" { format!("{}/{}", wf.tool, stem) } else { stem };
     let fm_sit = shapes::fm_str(&p.fm, "situation");
     let title = [shapes::fm_str(&p.fm, "title"), fm_sit.clone(), shapes::fm_str(&p.fm, "name")].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| doc.clone());
@@ -291,9 +290,12 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
 
 fn proposal_visible(cfg:&Config,path:&Path) -> bool {
     if cfg.is_excluded(&cfg.rel(path)) {return false;}
-    let Ok(text)=fs::read_to_string(path) else {return true}; // Let the transactional reader report the error.
-    let Some(fm)=shapes::split_frontmatter(&text).0 else {return true};
-    let target=shapes::fm_str(&fm,"target");
+    if cfg.exclude_res.is_empty() {return true;}
+    fs::read_to_string(path).ok().and_then(|s|shapes::split_frontmatter(&s).0)
+        .is_some_and(|fm|target_visible(cfg,&fm))
+}
+fn target_visible(cfg:&Config,fm:&shapes::Fm) -> bool {
+    let target=shapes::fm_str(fm,"target");
     !cfg.is_excluded(&target) && !config::canonical_rel_inside(&cfg.root,&target).is_some_and(|p|cfg.is_excluded(&p))
 }
 
@@ -349,6 +351,7 @@ pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
     let tx=con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
     let path=cfg.root.join(&rel);
     let prepared=match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && area=="proposal" && !proposal_visible(cfg,&path)=>None,
         Ok(meta) if meta.is_file()=>{
             let (mtime_ns,size)=config::meta_stat(&meta);
             let wf=WalkFile{path,rel:rel.clone(),area,sub,tool,mtime_ns,size};

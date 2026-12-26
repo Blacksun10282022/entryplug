@@ -1,5 +1,6 @@
 mod evidence;
 mod records;
+pub(super) use records::pending_dates;
 mod telemetry_safe;
 #[cfg(test)]
 mod tests;
