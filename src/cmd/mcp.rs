@@ -7,12 +7,12 @@ use std::io::{self, BufRead, Write};
 fn tool_schema() -> Value {
     json!({
         "name": "search",
-        "description": "Read-only retrieval over tools, corpus, books, logs, memory, or all. Supports multi-angle queries (merged round-robin), Active Heads default (history=true for superseded), date/series filters, and view=compact|spine.",
+        "description": "Read-only retrieval over tools, corpus, books, logs, tools,logs, memory, proposals, or all. Supports multi-angle queries (merged round-robin), Active Heads default (history=true for superseded), date/series filters, and view=compact|spine.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
-                "scope": {"type": "string", "enum": ["tools", "corpus", "books", "logs", "memory", "all"], "default": "tools"},
+                "scope": {"type": "string", "enum": search::SCOPES, "default": "tools"},
                 "mode": {"type": "string", "enum": ["lexical", "hybrid", "vector"], "default": "lexical", "description":"Local vectors require a prebuilt cache. Falls back to lexical if unavailable."},
                 "format": {"type": "string", "enum": ["text", "json"], "default": "text"},
                 "tool": {"type": "string"}, "kind": {"type": "string"}, "date_from": {"type": "string"},
@@ -46,6 +46,9 @@ pub fn handle_message(cfg: &Config, msg: &Value) -> (Option<Value>, Option<Value
                 return (None, Some(json!({"code": -32602, "message": "unknown tool; supported: search, catchup"})));
             }
             let a = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if a.get("scope").is_some_and(|s|s.as_str().is_none_or(|name|!search::SCOPES.contains(&name))) {
+                return (Some(json!({"content":[{"type":"text","text":search::BAD_SCOPE}],"isError":true})),None);
+            }
             let queries: Vec<String> = match a.get("query") {
                 Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().into()],
                 Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().into())).filter(|s: &String| !s.is_empty()).collect(),

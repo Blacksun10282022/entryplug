@@ -94,7 +94,11 @@ fn lexical_compatibility_safe_telemetry_and_fallback() {
     assert_eq!(fallback["mode"], "lexical");
     assert!(fallback["fallback"].is_string());
     assert_eq!(fallback["rows"], q["rows"]);
-    f.run(&["search","private-query","--scope","private-scope","--tool","private-tool"]);
+    // Invalid scopes must not reach retrieval or be echoed to telemetry. Exercise
+    // the valid, zero-result telemetry path separately so privacy stays covered.
+    let bad=f.command().args(["search","private-query","--scope","private-scope","--tool","private-tool"]).output().unwrap();
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("unknown scope"));
+    f.run(&["search","private-query","--scope","tools","--tool","private-tool"]);
     let log = fs::read_to_string(f.base.join(".kb/telemetry.jsonl")).unwrap();
     assert!(log.contains("zero_hit") && log.contains("search_call") && !log.contains("private-") && !log.contains("wave"));
     assert!(!f.base.join(".kb/vectors.sqlite").exists());
@@ -135,6 +139,8 @@ fn retrieval_filters_incremental_build_and_invalidation() {
     assert!(stale["rows"].as_array().unwrap().iter().all(|v| v["file"] != "tools/adr/kit/biology.md"));
     f.index();
     let after = vector("luminous");
+    assert_eq!(after["mode"],"lexical");
+    assert!(after["fallback"].as_str().unwrap().contains("incomplete vector coverage"));
     assert!(after["rows"].as_array().unwrap().iter().all(|v| v["file"] != "tools/adr/kit/biology.md"));
     assert_eq!(f.json(&["vectors","build"])["encoded"],1);
     fs::remove_file(f.base.join("tools/adr/kit/biology.md")).unwrap();
@@ -169,4 +175,145 @@ fn mcp_reuses_worker_and_reloads_exclusions() {
     drop(server.stdin.take());
     assert!(server.wait().unwrap().success());
     assert_eq!(fs::read_to_string(f.dir.join("starts")).unwrap().lines().count(),2);
+}
+
+// A comma-separated scope is one supported union. The CLI, MCP schema,
+// fallback and dense filter must agree about which documents it admits.
+#[test]
+fn combined_scope_and_mcp_validation_preserve_lexical_proposals() {
+    let f=Fixture::new();
+    fs::create_dir_all(f.base.join("proposals/pending")).unwrap();
+    fs::write(f.base.join("proposals/pending/change.md"),
+        "---\ntarget: tools/adr/kit/biology.md\n---\n## Why\nwave proposalmarker private-fixture\n").unwrap();
+    f.index();
+    let combined=|mode|f.json(&["search","wave","--scope","tools,logs","--mode",mode,"--json"]);
+    let plain=combined("lexical");
+    assert_eq!(plain["total"],2);
+    let has=|result:&Value,scope:&str|result["rows"].as_array().unwrap().iter().any(|row|row["scope"]==scope);
+    assert!(has(&plain,"tools") && has(&plain,"logs"));
+    let fallback=combined("hybrid");
+    assert_eq!(fallback["mode"],"lexical");
+    assert_eq!(fallback["rows"],plain["rows"]);
+    assert!(has(&f.json(&["search","proposalmarker","--scope","all","--json"]),"proposals"));
+    let direct=f.json(&["search","proposalmarker","--scope","proposals","--mode","vector","--json"]);
+    assert!(has(&direct,"proposals"));
+    assert_eq!(direct["mode"],"lexical");
+
+    let mut child=f.command().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input=child.stdin.take().unwrap();
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":0,"method":"tools/list"})).unwrap();
+    for (i,scope) in [json!("tools,logs"),json!("misspelling"),json!(false),Value::Null].into_iter().enumerate() {
+        writeln!(input,"{}",json!({"jsonrpc":"2.0","id":i+1,"method":"tools/call",
+            "params":{"name":"search","arguments":{"query":"wave","scope":scope,"format":"json"}}})).unwrap();
+    }
+    drop(input);
+    let messages:Vec<Value>=Fixture::ok(child.wait_with_output().unwrap()).lines().map(|l|serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(messages.len(),5);
+    let scopes=messages[0]["result"]["tools"][0]["inputSchema"]["properties"]["scope"]["enum"].as_array().unwrap();
+    assert!(scopes.contains(&json!("tools,logs")) && scopes.contains(&json!("proposals")));
+    let output:Value=serde_json::from_str(messages[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(output["rows"],plain["rows"]);
+    for msg in &messages[2..] {
+        assert_eq!(msg["result"]["isError"],true);
+        assert!(msg["result"]["content"][0]["text"].as_str().unwrap().contains("unknown scope"));
+    }
+    if f.python.is_some() {
+        // The deterministic peer rejects any private-fixture input. This includes
+        // the proposal's reasoning as well as the existing private fact.
+        f.run(&["vectors","build","--scope","all"]);
+        for mode in ["vector","hybrid"] {
+            let result=combined(mode);
+            assert_eq!(result["mode"],mode);
+            assert!(has(&result,"tools") && has(&result,"logs") && !has(&result,"proposals"));
+        }
+        let all=f.json(&["search","proposalmarker","--scope","all","--mode","hybrid","--json"]);
+        assert!(has(&all,"proposals"));
+        assert!(all["semantic_limits"].as_str().unwrap().contains("proposals"));
+    }
+    writeln!(fs::OpenOptions::new().append(true).open(f.base.join("plug.yaml")).unwrap(),
+             "\nexclude: ['tools/adr/kit/**']").unwrap();
+    assert_eq!(f.json(&["search","proposalmarker","--scope","all","--no-stale","--json"])["total"],0);
+}
+
+// A partial vector cache used to look current as soon as any old row matched.
+// New eligible rows now select lexical fallback only for the affected filters.
+#[test]
+fn partial_cache_is_reported_after_reindex_and_respects_filters() {
+    let f=Fixture::new();
+    if f.python.is_none() {return;}
+    f.run(&["vectors","build","--scope","tools,logs"]);
+    fs::write(f.base.join("tools/adr/kit/recent.md"),"freshpassage\n").unwrap();
+    f.index();
+    for mode in ["vector","hybrid"] {
+        let result=f.json(&["search","freshpassage","--scope","tools,logs","--mode",mode,"--no-stale","--json"]);
+        assert_eq!(result["mode"],"lexical");
+        assert!(result["fallback"].as_str().unwrap().contains("incomplete vector coverage"));
+        assert_eq!(result["rows"][0]["file"],"tools/adr/kit/recent.md");
+    }
+    let existing=f.json(&["search","wave","--scope","logs","--mode","vector","--json"]);
+    assert_eq!(existing["mode"],"vector");
+    f.run(&["vectors","build"]);
+    assert_eq!(f.json(&["search","wave","--scope","tools,logs","--mode","vector","--json"])["mode"],"vector");
+}
+
+// --no-stale controls warnings only. A changed book, a removed collection and
+// an ordinary deleted tool must all disappear before anyone rebuilds the index.
+#[test]
+fn books_and_ordinary_sources_are_checked_even_with_no_stale() {
+    let f=Fixture::new();
+    let config=f.base.join("plug.yaml");
+    let yaml=fs::read_to_string(&config).unwrap();
+    fs::write(&config,format!("{yaml}\nbooks:\n  - path: books\n    sub: books\n")).unwrap();
+    let dir=f.base.join("books");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("first.txt"),"shelftoken redactedword\n").unwrap();
+    fs::write(dir.join("second.md"),"shelftoken deletedword\n").unwrap();
+    fs::write(dir.join("visible.md"),"shelftoken visibleword\n").unwrap();
+    f.run(&["index","--books"]);
+    assert_eq!(f.json(&["search","shelftoken","--scope","books","--json"])["total"],3);
+    fs::write(dir.join("first.txt"),"replacement\n").unwrap();
+    fs::remove_file(dir.join("second.md")).unwrap();
+    fs::remove_file(f.base.join("tools/adr/kit/biology.md")).unwrap();
+    for scope in ["all","books"] {
+        let changed=f.json(&["search","shelftoken","--scope",scope,"--json"]);
+        assert!(changed["stale"].as_str().unwrap().contains("books"));
+        assert_eq!(changed["total"],1);
+        assert_eq!(changed["rows"][0]["file"],"books/visible.md");
+        let quiet=f.json(&["search","shelftoken","--scope",scope,"--json","--no-stale"]);
+        assert!(quiet["stale"].is_null());
+        assert_eq!(quiet["rows"],changed["rows"]);
+    }
+    assert_eq!(f.json(&["search","glowworm","--no-stale","--json"])["total"],0);
+    fs::write(config,yaml).unwrap();
+    assert_eq!(f.json(&["search","shelftoken","--scope","all","--json","--no-stale"])["total"],0);
+}
+
+// Outrank the sole permitted text with more than the SQL candidate budget.
+// Neither runtime revocation nor an exclusion may crowd it out of top-k.
+#[test]
+fn archive_rows_are_filtered_before_the_sql_candidate_budget() {
+    let f=Fixture::new();
+    Fixture::ok(f.command().env("PLUG_TRACE_SOURCES","").args(["trace","sync"]).output().unwrap());
+    let db=rusqlite::Connection::open(f.base.join(".kb/archive-v3.sqlite")).unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    for i in 0..240 {
+        db.execute("INSERT INTO messages VALUES(?,'codex','one','2026-01-02T10:00:23','user',
+            'archivebudget archivebudget archivebudget','complete','prompt',?,'fixture','','')",
+            rusqlite::params![format!("revoked{i}"),i]).unwrap();
+    }
+    db.execute("INSERT INTO messages VALUES('survivor','codex','one','2026-01-02T10:00:24','user',?,
+        'complete','prompt',241,'fixture','','')",["archivebudget ".to_owned()+&"other ".repeat(80)]).unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    f.index();
+    let search=||f.json(&["search","archivebudget","--scope","logs","--json","--no-stale","-k","1"]);
+    let first=search();
+    assert_eq!(first["total"],200);
+    assert!(first["rows"][0]["file"].as_str().unwrap().contains("revoked"));
+    let cfg=f.base.join("plug.yaml");
+    let original=fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg,format!("{original}\nexclude: ['archive-v3/revoked*']\n")).unwrap();
+    assert_eq!(search()["rows"][0]["file"],"archive-v3/survivor.md");
+    fs::write(cfg,original).unwrap();
+    db.execute("DELETE FROM messages WHERE id LIKE 'revoked%'",[]).unwrap();
+    assert_eq!(search()["rows"][0]["file"],"archive-v3/survivor.md");
 }
