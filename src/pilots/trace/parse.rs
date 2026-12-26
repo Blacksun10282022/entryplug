@@ -8,7 +8,7 @@ pub(super) struct Row {
 }
 pub(super) fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
 fn flag(v:&Value,k:&str)->bool {v[k].as_bool()==Some(true)}
-fn date(ts:&str)->String {
+pub(super) fn date(ts:&str)->String {
     if let Ok(d)=DateTime::parse_from_rfc3339(ts) { return d.with_timezone(&Local).format("%Y-%m-%dT%H:%M:%S%.3f").to_string() }
     NaiveDateTime::parse_from_str(ts,"%Y-%m-%dT%H:%M:%S%.f").map(|d|d.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()).unwrap_or_default()
 }
@@ -68,16 +68,16 @@ fn harness(text:&str)->bool {
         "[SYSTEM NOTIFICATION","Stop hook feedback","[Request interrupted by user","This session is being continued from a previous conversation"])
 }
 fn prompt(text:&str,job:bool)->Vec<Piece>{
-    let s=text.trim().trim_start_matches('\u{feff}').trim();
-    if harness(s) {return vec![]}
-    if starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:"]) {
-        for heading in ["\n## My request for Codex:","\n## My request:","\n# My request:"] {
-            if let Some((_,body))=s.split_once(heading) {
-                return vec![if job {("automation","automation",body.trim().into())} else {("user","prompt",body.trim().into())}]
-            }
-        }
-        return vec![("quote","quote",s.into())]
+    fn clean(s:&str)->&str {s.trim().trim_start_matches('\u{feff}').trim()}
+    let mut s=clean(text);
+    while starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:"]) {
+        let Some(body)=s.match_indices('\n').find_map(|(i,_)|{
+            ["## My request for Codex:","## My request:","# My request:"].iter()
+                .find_map(|h|s[i+1..].strip_prefix(h))
+        }) else {return vec![("quote","quote",s.into())]};
+        s=clean(body);
     }
+    if harness(s) {return vec![]}
     if job || scheduled(s) || starts(s,&["Another Claude session sent a message:","Another Codex session sent a message:",
         "<cross-session-message","<cross_session_message","<task-notification","<teammate-message","<subagent_notification","<agent_message","<scheduled",
         "<agent-notification","<task_notification","<subagent_message","<agent-message","<cron-task",
@@ -113,11 +113,11 @@ fn prompt(text:&str,job:bool)->Vec<Piece>{
     vec![("user","prompt",s.into())]
 }
 
-fn status(s:&str)->&'static str {
-    match s {
-        "interrupted"|"aborted"|"cancelled"|"canceled"|"failed"|"error"|"ERROR"|"CANCELLED"|"CANCELED"=>"interrupted",
-        "completed"|"complete"|"DONE"|"end_turn"|"stop_sequence"=>"complete",
-        "inProgress"|"in_progress"|"incomplete"|"partial"|"max_tokens"|"tool_use"|"RUNNING"=>"partial",
+pub(super) fn status(s:&str)->&'static str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "interrupted"|"aborted"|"cancelled"|"canceled"|"failed"|"error"|"timeout"|"timed_out"=>"interrupted",
+        "completed"|"complete"|"done"|"end_turn"|"stop_sequence"=>"complete",
+        "inprogress"|"in_progress"|"incomplete"|"partial"|"max_tokens"|"tool_use"|"running"=>"partial",
         _=>"unknown"
     }
 }
@@ -155,12 +155,13 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
                     "task_started"|"turn_started"=>{
                         c.begin(safe_id(field(p,"turn_id")));return Ok(())
                     }
-                    "turn_aborted"|"task_aborted"|"task_failed"|"task_complete"|"turn_completed"=>{
+                    "turn_aborted"|"task_aborted"|"task_failed"|"turn_failed"|"task_complete"|"turn_completed"=>{
                         let specified=safe_id(field(p,"turn_id"));
                         let turn=if specified.is_empty(){&c.turn}else{&specified};
                         if turn==&c.turn {c.mirrors.clear();}
-                        let done=matches!(field(p,"type"),"task_complete"|"turn_completed") && status(field(p,"status"))!="interrupted";
-                        return a.finish_turn(pilot,c,turn,if done {"complete"} else {"interrupted"},&date(field(v,"timestamp")))
+                        let state=if !matches!(field(p,"type"),"task_complete"|"turn_completed") {"interrupted"}
+                            else if p.get("status").is_none() || p["status"]=="" {"complete"} else {status(field(p,"status"))};
+                        return a.finish_turn(pilot,c,turn,state,&date(field(v,"timestamp")))
                     }
                     "user_message"|"agent_message"=>event=true,
                     _=>return Ok(())
@@ -201,7 +202,7 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
         let side=if event {"event"}else{"item"};
         if c.last!=signature {c.mirrors.clear();}
         if c.pending!=side {mirror=c.mirrors.pop_front();}
-        if mirror.is_some() && event {return Ok(())}
+        if mirror.is_some() && event && !(who=="user" && job) {return Ok(())}
         if mirror.is_none(){c.last=signature;c.pending=side.into();}
     }
     let mut ids=Vec::new();
@@ -210,7 +211,7 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
     for (i,(role,kind,text)) in pieces.into_iter().enumerate() {
         let st=if role!="assistant" {"complete"} else if who=="user" {"unknown"}
             else if kind=="progress" && status(state)!="interrupted" {"partial"}
-            else if kind=="final" && state.is_empty() {"complete"} else {status(state)};
+            else {status(state)};
         let new_turn=pilot!="codex" || c.turn.is_empty() || c.turn==c.parent;
         let row=Row{text,role,kind,status:st,identity:format!("{key}:{i}"),at:at.clone(),new_turn};
         ids.push(a.insert(pilot,c,&row,locator,mirror.as_ref().and_then(|v|v.get(i)).map(String::as_str))?);
@@ -219,7 +220,7 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
     if !a.dry && who=="user" && locator.starts_with("thread_history_1.sqlite#") {
         if status(state)=="interrupted" {
             a.db.execute("INSERT OR REPLACE INTO trace_interruptions VALUES(?,?)",[&c.parent,&at])?;
-        } else {a.db.execute("DELETE FROM trace_interruptions WHERE parent_id=?",[&c.parent])?;}
+        } else if status(state)!="unknown" {a.db.execute("DELETE FROM trace_interruptions WHERE parent_id=?",[&c.parent])?;}
     }
     Ok(())
 }
