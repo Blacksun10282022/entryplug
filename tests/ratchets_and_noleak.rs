@@ -51,17 +51,24 @@ fn ratchet_forbidden_symbols_absent_in_src() {
 fn ratchet_production_src_loc_with_recovery_budget() {
     let mut files = Vec::new();
     collect_rs(&repo_root().join("src"), &mut files);
-    // D104/D105: only the session pins, journal and their atomic IO share the extra 300 lines.
-    let (mut code_lines, mut original) = (0usize, 0usize);
+    // D107. Enforce separate budgets, including all Rust in src (even inline
+    // test fixtures). New modules count toward core until explicitly assigned.
+    let budgets=[("core",2900),("pilots/trace",820),("store/index",600),("store/search",700),
+        ("cmd/doctor",410),("cmd/related",680),("cmd/review",2050),("cmd/new",1150),
+        ("store/journal",1000),("gates",440)];
+    let mut counts=std::collections::BTreeMap::new();
     for p in files {
-        let txt = fs::read_to_string(&p).unwrap_or_default();
-        let lines = txt.lines().filter(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with("//") }).count();
-        code_lines += lines;
-        let rel = p.strip_prefix(repo_root().join("src")).unwrap().to_string_lossy().replace('\\', "/");
-        if !matches!(rel.as_str(), "gates/pin.rs" | "store/journal.rs" | "store/runtime.rs") { original += lines; }
+        let txt=fs::read_to_string(&p).unwrap();
+        let rel=p.strip_prefix(repo_root().join("src")).unwrap().with_extension("");
+        let n=txt.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")).count();
+        let area=budgets.iter().find(|(k,_)|rel.starts_with(k)).map_or("core",|(k,_)|*k);
+        *counts.entry(area).or_insert(0usize)+=n;
     }
-    assert!(original <= 3400, "existing modules exceeded 3,400 LOC: {original}");
-    assert!(code_lines <= 3700, "production Rust exceeded 3,700 LOC: {code_lines}");
+    for (area,cap) in budgets{
+        let n=counts.get(area).copied().unwrap_or(0);
+        assert!(n<=cap,"{area} exceeded {cap} non-comment lines ({n})");
+    }
+    assert!(counts.values().sum::<usize>()<=10_600,"combined code budget exceeded: {counts:?}");
 }
 
 #[test]

@@ -24,6 +24,17 @@ fn message_chunks(file:&str, doc:&str, title:&str, date:&str, series:&str, kind:
         line+=text[chars[start]..chars[next]].matches('\n').count();
         start=next;
     }
+    if let Some(first)=out.first_mut(){
+        let role=if kind=="log:user" || title.contains("· reported-user "){ "user" }else{ "assistant" };
+        // Only collapse between export and native source. Two identical native messages
+        // in one minute are still two separately addressable pieces of evidence.
+        let stamp=if let Some(t)=title.get(..16).filter(|s|s.is_ascii()){
+            t.replace('T'," ")
+        }else{String::new()};
+        if !stamp.is_empty() {
+            first.original=Some(util::sha256_hex(format!("{series}\\0{stamp}\\0{role}\\0{}",text.replace("\r\n","\n").trim()).as_bytes()));
+        }
+    }
     out
 }
 
@@ -60,7 +71,7 @@ pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow
         let raw=raw.strip_prefix("<USER_REQUEST>").and_then(|x|x.split_once("</USER_REQUEST>")).map(|(v,_)|v.trim()).unwrap_or(raw);
         let automated=raw.starts_with("Another Claude session sent a message:") ||
             raw.starts_with("[Request interrupted") || raw.starts_with("<command-") || raw.starts_with("Base directory for this skill:") ||
-            (raw.starts_with('[')&&["定时","我自己设的","scheduled","check-in","一次性","到点"].iter().any(|w|raw.chars().take(64).collect::<String>().contains(w)));
+            (raw.starts_with(['[','【'])&&["定时","我自己设的","scheduled","check-in","一次性","到点","巡检","轮询","闹钟触发","自动检查"].iter().any(|w|raw.chars().take(64).collect::<String>().contains(w)));
         let role=if automated {"automation"} else if &cap[3]=="主人" {"reported-user"} else {"reported-assistant"};
         let kind=if automated {"log:legacy"} else {"log"};
         let title=format!("{} {} · {} · {} [legacy]",date,&cap[1],&cap[2],role);
@@ -108,3 +119,14 @@ pub(super) fn project(cfg:&Config, db:&Connection)->Result<(usize,usize),String>
     Ok((n,existing.len()))
 }
 fn err(e:rusqlite::Error)->String{e.to_string()}
+
+// A legacy transcript remains a fallback. Exact matches become history-only. Recompute
+// this reversible classification when either side changes, including a native deletion.
+pub(super) fn mark_duplicates(db:&Connection)->Result<(),String>{
+    db.execute_batch("UPDATE chunks SET kind='log' WHERE kind='log:duplicate' AND doc IN (
+        SELECT l.doc FROM log_identity l WHERE l.native=0 AND NOT EXISTS(
+        SELECT 1 FROM log_identity n WHERE n.native=1 AND n.original=l.original));
+        UPDATE chunks SET kind='log:duplicate' WHERE kind='log' AND doc IN (
+        SELECT l.doc FROM log_identity l WHERE l.native=0 AND EXISTS(
+        SELECT 1 FROM log_identity n WHERE n.native=1 AND n.original=l.original));").map_err(err)
+}

@@ -12,7 +12,7 @@ use std::path::Path;
 const INDEX_MD_CAP: usize = 36_000;
 
 #[derive(Debug, Clone)]
-pub struct ChunkRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: usize, pub lend: usize, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub passage: String, pub excerpt: String, pub title_tokens: String, pub tokens: String }
+pub struct ChunkRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: usize, pub lend: usize, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub original:Option<String>, pub passage: String, pub excerpt: String, pub title_tokens: String, pub tokens: String }
 #[derive(Debug, Clone)]
 pub struct RecordRow { pub file: String, pub doc: String, pub kind: String, pub tool: String, pub by: String, pub situation: String, pub verdict: String, pub chosen: String, pub outcome: String, pub due: String, pub supersedes: String, pub topic: String, pub date: String, pub has_four: i64, pub cites_record: i64, pub rule_refs: String, pub quote_all: i64 }
 #[derive(Debug, Clone)]
@@ -30,7 +30,7 @@ fn infer_date(rel: &str) -> String {
 }
 #[allow(clippy::too_many_arguments)]
 fn push_chunk(out: &mut Vec<ChunkRow>, id: String, doc: &str, title: &str, file: &str, lstart: usize, lend: usize, pos: String, scope: &str, tool: &str, kind: &str, date: &str, series: &str, excerpt: String, title_tokens: String, tokens: String) {
-    out.push(ChunkRow { id, doc: doc.into(), title: title.into(), file: file.into(), lstart, lend: lend.max(lstart), pos, scope: scope.into(), tool: tool.into(), kind: kind.into(), date: date.into(), series: series.into(), passage: excerpt.clone(), excerpt, title_tokens, tokens });
+    out.push(ChunkRow { id, doc: doc.into(), title: title.into(), file: file.into(), lstart, lend: lend.max(lstart), pos, scope: scope.into(), tool: tool.into(), kind: kind.into(), date: date.into(), series: series.into(), original:None, passage: excerpt.clone(), excerpt, title_tokens, tokens });
 }
 #[allow(clippy::too_many_arguments)]
 fn chunk_lines(text: &str, base: usize, doc: &str, title: &str, file: &str, scope: &str, tool: &str, kind: &str, date: &str, series: &str, title_tok: &str, out: &mut Vec<ChunkRow>) {
@@ -168,6 +168,7 @@ fn delete_file_rows(con: &Connection, rel: &str, st_tbl: bool) -> Result<(), Str
     con.execute("DELETE FROM chunks WHERE file = ?1", [rel]).map_err(|e| e.to_string())?;
     con.execute("DELETE FROM files WHERE file = ?1", [rel]).map_err(|e| e.to_string())?;
     if st_tbl {
+        con.execute("DELETE FROM log_identity WHERE file = ?1",[rel]).map_err(|e|e.to_string())?;
         con.execute("DELETE FROM records WHERE file = ?1", [rel]).map_err(|e| e.to_string())?;
         con.execute("DELETE FROM edges WHERE src = ?1", [rel]).map_err(|e| e.to_string())?;
     }
@@ -177,6 +178,12 @@ fn delete_file_rows(con: &Connection, rel: &str, st_tbl: bool) -> Result<(), Str
 fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<(), String> {
     con.execute("INSERT OR REPLACE INTO files(file, sha1, mtime_ns, size, area, sub, tool, doc) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![pf.file, pf.sha1, pf.mtime_ns, pf.size, pf.area, pf.sub, pf.tool, pf.doc]).map_err(|e| e.to_string())?;
+    if st_tbl && matches!(pf.area.as_str(),"archive"|"log") {
+        let mut stmt=con.prepare_cached("INSERT OR REPLACE INTO log_identity(doc,file,original,native) VALUES(?,?,?,?)").map_err(|e|e.to_string())?;
+        for c in &pf.chunks {
+            if let Some(key)=&c.original{stmt.execute(params![c.doc,c.file,key,pf.area=="archive"]).map_err(|e|e.to_string())?;}
+        }
+    }
     let mut ic = con.prepare_cached("INSERT INTO chunks(id, doc, title, file, lstart, lend, pos, scope, tool, kind, date, series, excerpt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)").map_err(|e| e.to_string())?;
     let mut ifts = con.prepare_cached("INSERT INTO fts(rowid, title_tokens, tokens) VALUES(?1, ?2, ?3)").map_err(|e| e.to_string())?;
     let mut ip=con.prepare_cached("INSERT INTO passage_text(rowid,body) VALUES(?1,?2)").map_err(|e|e.to_string())?;
@@ -244,7 +251,7 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     let need_full=full || version!=store::SCHEMA_VERSION;
     if need_full {
         tx.execute_batch("DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS passage_text;
-            DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS edges; DROP TABLE IF EXISTS records; DROP TABLE IF EXISTS meta;").map_err(|e|e.to_string())?;
+            DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS log_identity; DROP TABLE IF EXISTS edges; DROP TABLE IF EXISTS records; DROP TABLE IF EXISTS meta;").map_err(|e|e.to_string())?;
     }
     store::init_schema(&tx,st_tbl,!need_full)?;
     let existing: HashMap<String, (i64, i64)> = if need_full { HashMap::new() } else {
@@ -262,6 +269,9 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     for pf in &prepared { if !need_full { delete_file_rows(&tx, &pf.file, st_tbl)?; } insert_prepared(&tx, pf, st_tbl)?; }
     let (added,expired)=if st_tbl { resolve_supersedes(&tx)?; history::project(cfg,&tx)? }else{(0,0)};
     if need_full { store::create_chunk_indexes(&tx)?; }
+    if st_tbl && (need_full || added+expired+removed.len()>0 || prepared.iter().any(|f|f.area=="log")){
+        history::mark_duplicates(&tx)?;
+    }
     let (docs, chunks) = update_meta_counts(&tx)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok((con,prepared.len()+added,skipped,removed.len()+expired,docs,chunks))

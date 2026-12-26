@@ -23,7 +23,7 @@ pub struct SearchResult {
 fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_row("SELECT value FROM meta WHERE key='aliases'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
 
 // Check freshness and revocations in one walk. The index is never mutated during search.
-fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+pub(crate) fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
     let mut live: HashMap<_,_> = store::index::walk_indexable(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
     let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
     let mut rows = stmt.query([])?;
@@ -102,7 +102,7 @@ fn filters(sql: &mut String, vals: &mut Vec<SqlVal>, opts: &SearchOpts, is_books
     if !is_books {
         if opts.scope == "memory" { sql.push_str(" AND (c.kind = 'memory' OR c.kind LIKE 'memory:%')"); }
         else if opts.scope != "all" { sql.push_str(" AND c.scope = ?"); vals.push(SqlVal::Text(opts.scope.clone())); }
-        if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '') AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy')"); }
+        if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '') AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy','log:duplicate')"); }
     }
     for (col, val) in [("c.tool = ?", &opts.tool), ("c.kind = ?", &opts.kind), ("c.date >= ?", &opts.date_from), ("c.date != '' AND c.date <= ?", &opts.date_to)] {
         if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) { sql.push_str(" AND "); sql.push_str(col); vals.push(SqlVal::Text(v.into())); }
@@ -139,6 +139,7 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
 }
 
 pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
+    if cfg.plug_off(){return Err("plug is out; local retrieval is disabled".into());}
     let t0 = Instant::now();
     if !cfg.shape_ok() { return Err(format!("unknown shape_version {} — refusing to run", cfg.shape_version)); }
     if !matches!(opts.mode.as_str(), "lexical" | "vector" | "hybrid") { return Err("mode must be lexical, vector or hybrid".into()); }

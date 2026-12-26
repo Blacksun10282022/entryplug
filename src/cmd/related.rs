@@ -282,8 +282,11 @@ fn collect_related(cfg: &Config, target_arg: &str, max_depth: usize, max_nodes: 
         if e.starts_with("index missing:") { format!("index missing: {} (run plug index)", cfg.index_rel) }
         else { format!("index unreadable ({}): {}", cfg.index_rel, e) }
     })?;
-    if !store::is_v2_schema(&con) { return Err(format!("{} is not schema v2 (run plug index --full)", cfg.index_rel)); }
-    let graph = RecordGraph::build(load_records(&con)?, load_edges(&con)?, cfg);
+    if !store::is_v2_schema(&con) { return Err(format!("{} needs a current schema (run plug index --full)", cfg.index_rel)); }
+    let (revoked,_)=store::search::source_state(cfg,&con).map_err(|e|e.to_string())?;
+    let mut records=load_records(&con)?;
+    records.retain(|r|!revoked.contains(&r.file) && !cfg.is_excluded(&r.file));
+    let graph = RecordGraph::build(records, load_edges(&con)?, cfg);
     let root_idx = match resolve_ref(&graph.records, cfg, target_arg) {
         ResolveOutcome::Unique(i) => i,
         ResolveOutcome::Missing => return Err(format!("record not found in index: '{target_arg}'")),

@@ -56,6 +56,9 @@ pub fn init_schema(con: &Connection, include_state_tables: bool, with_indexes: b
     if include_state_tables {
         con.execute_batch(
             "CREATE TABLE IF NOT EXISTS records (file TEXT PRIMARY KEY, doc TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT NOT NULL, by TEXT NOT NULL, situation TEXT NOT NULL, verdict TEXT NOT NULL, chosen TEXT NOT NULL, outcome TEXT NOT NULL, due TEXT NOT NULL, supersedes TEXT NOT NULL, superseded_by TEXT NOT NULL, topic TEXT NOT NULL, date TEXT NOT NULL, has_four INTEGER NOT NULL, cites_record INTEGER NOT NULL, rule_refs TEXT NOT NULL, quote_ok INTEGER NOT NULL, quote_all INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS log_identity(doc TEXT PRIMARY KEY,file TEXT NOT NULL,original TEXT NOT NULL,native INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS log_identity_file ON log_identity(file);
+             CREATE INDEX IF NOT EXISTS log_identity_key ON log_identity(native,original);
              CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
              CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);

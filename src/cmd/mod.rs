@@ -8,3 +8,5 @@ pub mod status;
 pub mod catchup;
 pub mod memory;
 pub mod new;
+pub mod related;
+pub mod doctor;

@@ -83,6 +83,7 @@ fn catchup_preserves_short_choice_and_distinguishes_missing_reply(){
     assert_eq!(b.db().query_row("SELECT count(*) FROM passage_text WHERE body LIKE '%early%'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     fs::write(b.0.join(".plug-off"),"").unwrap();
     assert!(!b.call(&["catchup"]).status.success());
+    assert!(!b.call(&["search","A"]).status.success());
 }
 
 #[test]
