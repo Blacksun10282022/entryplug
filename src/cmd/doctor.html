@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Workspace health · Entry Plug</title>
+<style>
+:root{color-scheme:light;--paper:#f4f5f1;--ink:#142f31;--quiet:#526866;--line:#d7dfdc;--mint:#bdf1d2;--mono:Consolas,"SFMono-Regular",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1100px,92%);margin:auto;padding:36px 0 56px}
+nav,hgroup,summary,dl div,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+nav,footer,small,thead,b{font:600 12px/1.5 var(--mono);text-transform:uppercase;letter-spacing:.06em}
+nav{color:var(--quiet);margin:0 2px 19px}
+nav strong{display:flex;gap:9px;align-items:center;color:var(--ink)}
+i{display:block;width:20px;height:21px;background:linear-gradient(90deg,#277767 0 22%,transparent 22% 39%,#277767 39% 61%,transparent 61% 78%,#277767 78%);clip-path:polygon(0 20%,39% 20%,39% 0,70% 0,70% 35%,100% 35%,100% 86%,61% 86%,61% 100%,39% 100%,39% 75%,0 75%)}
+header{background:#123438;color:white;padding:clamp(22px,4vw,48px);border-radius:22px}
+h1,h2,hgroup,dl,dd,p{margin:0}
+h1{font-size:clamp(29px,5vw,52px);letter-spacing:-.045em;line-height:1.1;font-weight:600}
+h2{font-size:23px;font-weight:600;letter-spacing:-.025em}
+b{display:inline-flex;align-items:center;gap:7px;border-radius:20px;padding:5px 11px;letter-spacing:.035em;white-space:nowrap}
+b:before{content:"";display:inline-block;width:7px;height:7px;border-radius:100%;background:currentColor}
+.verified{color:#116347;background:#dbf4e4}
+.failed{color:#8c292f;background:#ffe1df}
+.unknown{color:#805003;background:#fcecc7}
+header p{color:#bed3cd;margin-top:13px}
+.totals{display:grid;grid-template-columns:repeat(4,1fr);margin-top:33px;border-top:1px solid #456568;padding-top:22px}
+.totals div{padding-left:26px;border-left:1px solid #456568}
+.totals div:first-child{border:0;padding:0}
+strong.num{display:block;font-size:36px;line-height:1.15;font-weight:600}
+.totals div:first-child strong{color:var(--mint)}
+small{color:#c6d9d5}
+section{margin-top:32px}
+section>p,details p{color:var(--quiet);font-size:14px;margin:5px 0 15px}
+.table{overflow-x:auto;border-radius:15px;border:1px solid var(--line);background:#fff}
+table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;font-size:15px}
+th,td{padding:15px 20px;border-bottom:1px solid #e7ece8}
+th{font-weight:600;text-align:left}
+thead{background:#e8eeea;color:#425855}
+thead th:nth-child(n+3){text-align:right}
+tbody td:nth-child(2){text-align:left}
+tr:last-child>*{border-bottom:0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+details{background:white;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+summary{font-weight:600;padding:17px 20px;cursor:pointer}
+summary::-webkit-details-marker{display:none}
+summary:hover{background:#f6faf8}
+summary:focus-visible{outline:3px solid #278471;outline-offset:-4px}
+summary span{flex:auto}
+summary:after{content:"+";font:500 19px var(--mono);color:#526866}
+details[open] summary:after{content:"−"}
+dl{margin:0 20px 14px}
+dl div{border-top:1px solid #e7ece8;font-size:14px;padding:6px 0}
+dt{color:var(--quiet)}
+dd{font-weight:600;font-family:var(--mono)}
+details p{margin:0 20px 18px}
+footer{margin-top:30px;padding-top:17px;border-top:1px solid var(--line);color:var(--quiet)}
+@media(max-width:720px){main{padding-top:20px}.grid{grid-template-columns:1fr}.totals{grid-template-columns:1fr 1fr;gap:17px}.totals div:nth-child(3){border:0;padding-left:0}hgroup{flex-wrap:wrap}summary{padding:15px}th,td{padding:12px}footer{display:block}}
+@media print{body{background:white}main{width:100%;padding:0}header{background:white;color:var(--ink);padding:0}header p,small,.totals div:first-child strong{color:inherit}section,details{break-inside:avoid}.table{overflow:visible}th,td{padding:6px}details:not([open])>*{display:block}}
+</style>
+</head>
+<body>
+<main>
+<nav><strong><i aria-hidden="true"></i>Entry Plug</strong>Local diagnostics</nav>
+<header>
+<hgroup><h1>Workspace health</h1><b class="{{overall}}">{{overall}}</b></hgroup>
+<p>Checks cover source files, search indexes, pilot activity and follow-up work.</p>
+<div class="totals">
+<div><strong class="num">{{verified}}</strong><small>Verified</small></div>
+<div><strong class="num">{{failed}}</strong><small>Failed</small></div>
+<div><strong class="num">{{unknown}}</strong><small>Unknown</small></div>
+<div><strong class="num">{{warnings}}</strong><small>Reminders</small></div>
+</div>
+</header>
+<section>
+<h2>Pilot activity</h2>
+<p>Verification requires a source check within 24 hours, matching archive counts and zero gaps. The setup column reflects local settings only.</p>
+<div class="table" role="region" aria-label="Pilot activity" tabindex="0"><table>
+<thead><tr><th>Pilot</th><th>Evidence</th><th>Reported</th><th>Archived</th><th>Gaps</th><th>Age in min</th><th>Setup</th></tr></thead>
+<tbody>{{pilots}}</tbody>
+</table></div>
+</section>
+<section>
+<h2>Checks and reminders</h2>
+<p>Open any check to inspect its counts. Unknown means the available evidence was insufficient. Reminders can occur alongside verified checks.</p>
+<div class="grid">{{checks}}</div>
+</section>
+<footer><span>Entry Plug · Offline report</span><span>Counts only · No source text</span></footer>
+</main>
+</body>
+</html>
