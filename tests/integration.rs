@@ -574,17 +574,29 @@ fn v2_posttool_concurrency_blind_quotes_spine_books_trace_prompt_review() {
     fs::write(root.join("self/memory/verified-hit.md"), "---\nstatus: verified\ndate: 2026-11-25\n---\nBOOST独有词 确认方案。\n").unwrap();
     fs::write(root.join("self/records/2025-01-01-old-hit.md"), "---\nkind: note\nsituation: BOOST独有词\n---\nBOOST独有词 旧记录。\n").unwrap();
     let long_v = "长判断内容".repeat(70);
-    fs::write(root.join("self/records/2026-11-26-long-verdict.md"), format!("---\ntool: sunzi\nby: codex · gpt-5 · 2026-11-26\nsituation: 长摘要测\nverdict: {}\ntopic: H3\n---\n## 依据\n无类似记录\n## 最强反证\nb\n## 什么会改判\nc\n", long_v)).unwrap();
+    // Keep the sample inside the rolling window even if this test crosses local midnight.
+    let sample_day = chrono::Local::now().date_naive() - chrono::Duration::days(29);
+    let long_rel = format!("self/records/{sample_day}-long-verdict.md");
+    fs::write(root.join(&long_rel), format!("---\ntool: sunzi\nby: codex · gpt-5 · {sample_day}\nsituation: 长摘要测\nverdict: {}\ntopic: H3\n---\n## 依据\n无类似记录\n## 最强反证\nb\n## 什么会改判\nc\n", long_v)).unwrap();
     assert!(run_plug(&root, &["index"], None, &[], &[]).status.success());
     let ranked = run_plug(&root, &["search", "BOOST独有词", "--scope", "tools"], None, &[], &[]);
     assert!(String::from_utf8_lossy(&ranked.stdout).lines().next().unwrap_or("").contains("verified-hit"), "verified memory did not outrank older record:\n{}", String::from_utf8_lossy(&ranked.stdout));
     let _ = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Edit","tool_input":{"file_path":"self/RULES.md"},"cwd":&rs}).to_string()), &[], &[]);
 
+    let verdict = |stdout: &[u8]| {
+        let report: Value = serde_json::from_slice(stdout).unwrap();
+        let rows = report["recent_records"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["file"] == long_rel).expect("long record inside review window");
+        row["verdict"].as_str().unwrap().to_owned()
+    };
     let rev = run_plug(&root, &["review", "--since", "30d", "--topic", "H3", "--json", "--mark-reviewed"], None, &[], &[]);
     let rev_s = String::from_utf8_lossy(&rev.stdout);
     assert!(rev.status.success() && rev_s.contains("\"topic\": \"H3\"") && rev_s.contains("quote_reject") && rev_s.contains("top_gate_denies") && !rev_s.contains(&long_v), "review compact json: {}", rev_s);
+    assert_eq!(verdict(&rev.stdout), format!("{}…", long_v.chars().take(240).collect::<String>()));
     let rev_full = run_plug(&root, &["review", "--since", "30d", "--topic", "H3", "--json", "--full"], None, &[], &[]);
+    assert!(rev_full.status.success());
     assert!(String::from_utf8_lossy(&rev_full.stdout).contains(&long_v), "review --full did not preserve full verdict");
+    assert_eq!(verdict(&rev_full.stdout), long_v);
     let num_before = fs::read_to_string(root.join("self/数字.md")).ok();
     for cmd in ["check", "status", "search", "index", "review"] {
         let h = run_plug(&root, &[cmd, "--help"], None, &[], &[]);
