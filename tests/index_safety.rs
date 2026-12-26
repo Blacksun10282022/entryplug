@@ -508,3 +508,96 @@ fn report_destinations_never_follow_a_linked_directory() {
     assert!(!l.call(&["check","--no-expire"]).status.success());
     assert_eq!(fs::read_dir(target).unwrap().count(),0);
 }
+
+impl Lab {
+    fn init_pilot(&self,pilot:&str) -> Output {
+        let home=self.0.parent().unwrap().join("home");
+        fs::create_dir_all(&home).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_plug")).current_dir(&self.0)
+            .env("PLUG_BIN","new/plug.exe").env_remove("PLUG_ROOT")
+            .env("HOME",&home).env("USERPROFILE",&home).env("CODEX_HOME",home.join(".codex"))
+            .args(["init","--pilot",pilot]).output().unwrap()
+    }
+    fn read(&self,path:&str)->String {fs::read_to_string(self.0.join(path)).unwrap()}
+}
+
+#[test]
+fn pilot_upgrades_preserve_other_hooks_inline_comments_and_local_server_options() {
+    let l=Lab::new();
+    for path in [".codex/hooks.json",".claude/settings.json"] {
+        l.write(path,&json!({"hooks":{"Stop":[{"hooks":[
+            {"type":"command","command":"old/plug.exe gate stop","timeout":42,"notes":"keep"},
+            {"type":"command","command":"custom gate stop"}]}]},"custom":true}).to_string());
+    }
+    let agy=".agents/plugins/entryplug";
+    l.write(&format!("{agy}/hooks.json"),&json!({"prompt-router":{"PreInvocation":[
+        {"command":"old/plug.exe gate prompt"},{"command":"custom handler"}]},"other":true}).to_string());
+    for path in [".mcp.json",&format!("{agy}/mcp_config.json")] {
+        l.write(path,&json!({"mcpServers":{"entryplug":{"command":"old","env":{"LOCAL":"keep"},"enabled":false},"other":{}}}).to_string());
+    }
+    l.write(".codex/config.toml","# owner\n[mcp_servers.entryplug]\ncommand = 'old' # inline\nargs = []\nenabled = false\n[mcp_servers.entryplug.env]\nLOCAL = 'keep'\n");
+    for _ in 0..2 {
+        let o=l.init_pilot("all");
+        assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));
+    }
+    for path in [".codex/hooks.json",".claude/settings.json"] {
+        let data:Value=serde_json::from_str(&l.read(path)).unwrap();
+        let hooks=data["hooks"]["Stop"][0]["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(),2);
+        assert!(hooks[0]["command"].as_str().unwrap().contains("new/plug.exe"));
+        assert_eq!(hooks[0]["timeout"],42);
+        assert_eq!(hooks[0]["notes"],"keep");
+        assert_eq!(hooks[1]["command"],"custom gate stop");
+        assert_eq!(data["custom"],true);
+    }
+    let hooks:Value=serde_json::from_str(&l.read(&format!("{agy}/hooks.json"))).unwrap();
+    assert_eq!(hooks["prompt-router"]["PreInvocation"][1]["command"],"custom handler");
+    assert_eq!(hooks["other"],true);
+    for path in [".mcp.json",&format!("{agy}/mcp_config.json")] {
+        let data:Value=serde_json::from_str(&l.read(path)).unwrap();
+        assert!(data["mcpServers"]["other"].is_object());
+        let server=&data["mcpServers"]["entryplug"];
+        assert_eq!(server["command"],"new/plug.exe");
+        assert_eq!(server["enabled"],false);
+        assert_eq!(server["env"]["LOCAL"],"keep");
+    }
+    let raw=l.read(".codex/config.toml");
+    assert!(raw.contains("# owner") && raw.contains("# inline"),"{raw}");
+    let config:toml::Value=toml::from_str(&raw).unwrap();
+    let server=&config["mcp_servers"]["entryplug"];
+    assert_eq!(server["command"].as_str(),Some("new/plug.exe"));
+    assert_eq!(server["enabled"].as_bool(),Some(false));
+    assert_eq!(server["env"]["LOCAL"].as_str(),Some("keep"));
+}
+
+#[test]
+fn broken_client_files_are_never_reset_to_defaults() {
+    for (pilot,path,text) in [("codex",".codex/config.toml","bad = ["),
+        ("codex",".codex/hooks.json","{"),("claude",".claude/settings.json","{\"permissions\":false}"),
+        ("claude",".mcp.json","{ \"other\": true, }"),("agy",".agents/plugins/entryplug/mcp_config.json","[]")] {
+        let l=Lab::new();
+        l.write(path,text);
+        let result=l.init_pilot(pilot);
+        assert!(!result.status.success() && !result.stderr.is_empty(),"{path}");
+        assert_eq!(l.read(path),text);
+    }
+}
+
+#[test]
+fn precommit_custom_wrappers_and_earlier_backups_survive_reinstallation() {
+    let l=Lab::new();
+    let hook=".git/hooks/pre-commit";
+    let bak=".git/hooks/pre-commit.before-entryplug";
+    let wrapper="#!/bin/sh\ncustom check && plug gate precommit\n";
+    l.write(hook,wrapper);
+    l.write(bak,"earlier");
+    assert!(l.init_pilot("codex").status.success());
+    assert_eq!(l.read(hook),wrapper);
+    assert_eq!(l.read(bak),"earlier");
+    l.write(hook,"another checker");
+    assert!(l.init_pilot("codex").status.success());
+    assert!(l.read(hook).contains("gate precommit"));
+    assert_eq!(l.read(bak),"earlier");
+    assert!(fs::read_dir(l.0.join(".git/hooks")).unwrap().flatten()
+        .any(|f|fs::read_to_string(f.path()).unwrap()=="another checker"));
+}
