@@ -214,7 +214,10 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
     if let Some(lag) = index::stale_lag(cfg) { pw(&mut out, "index_stale", &cfg.index_rel, format!("index stale ({}); run plug index", lag)); }
     else if !cfg.index_path().is_file() { pw(&mut out, "index_stale", &cfg.index_rel, "index missing; run plug index".into()); }
     if tool_checks { run_trusted_tool_checks(cfg, &at, &mut out.errors, &mut out.warnings); }
-    if write_numbers { out.numbers = render_numbers_page(cfg, &records, pending.len(), &docs_norm, &anchors, &rule_ids, today); let _ = util::write_lf(&cfg.numbers_path(), &out.numbers); }
+    if write_numbers {
+        out.numbers = render_numbers_page(cfg, &records, pending.len(), &docs_norm, &anchors, &rule_ids, today);
+        if let Err(e)=index::write_page(cfg,&cfg.numbers_path(),&out.numbers,false) {pe(&mut out,"numbers",&cfg.numbers_rel,e);}
+    }
     out
 }
 
@@ -365,10 +368,7 @@ pub fn run_contact(cfg: &Config, pilot_name: &str) -> i32 {
     }
     let verdict = if bad.is_empty() { "first contact, nothing wrong".into() } else { format!("the integration is broken, do not use (step {} failed)", bad.join(", ")) };
     println!("{}", verdict);
-    if cfg.numbers_path().parent().map(|p| p.exists()).unwrap_or(false) {
-        if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(cfg.numbers_path()) {
-            let _ = writeln!(fh, "\nfirst contact {} · {} · harness {}: {}", pilot.name(), util::today_iso(), hv, verdict);
-        }
-    }
+    let line=format!("\nfirst contact {} · {} · harness {}: {}\n",pilot.name(),util::today_iso(),hv,verdict);
+    if let Err(e)=index::write_page(cfg,&cfg.numbers_path(),&line,true) {eprintln!("check --contact: {e}");return 1;}
     if bad.is_empty() { 0 } else { 1 }
 }

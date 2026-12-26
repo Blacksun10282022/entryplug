@@ -469,3 +469,46 @@ fn check_uses_review_dates_for_notes_replacements_and_amendments() {
     assert!(page.contains("outcome pending 2"),"{page}");
     assert_eq!(l.json(&["review","--since","2001-01-01","--json"])["overdue_decisions"].as_array().unwrap().len(),2);
 }
+
+#[test]
+fn generated_reports_cannot_replace_sources_or_escape_the_project() {
+    for forbidden in ["self/RULES.md","self/records/source.md","private.md","saved.md","../outside.md"] {
+        let l=Lab::new();
+        l.cfg(&format!("index_md: {forbidden}\nnumbers: {forbidden}\nexclude: [private.md]\nprotect: [saved.md]"));
+        l.write(forbidden,"keep");
+        assert!(!l.call(&["index"]).status.success(),"{forbidden}");
+        let check=l.call(&["check","--no-expire"]);
+        assert!(!check.status.success() && String::from_utf8_lossy(&check.stdout).contains("report path"),"{forbidden}");
+        assert_eq!(fs::read_to_string(l.0.join(forbidden)).unwrap(),"keep");
+    }
+}
+
+#[test]
+fn publishing_reports_detaches_hard_links_instead_of_truncating_the_source() {
+    let l=Lab::new();
+    l.cfg("numbers: self/numbers.md");
+    l.write("original","preserve this source");
+    l.write("tools/demo/playbooks/one.md","one");
+    let reports=["index.md","self/numbers.md","tools/demo/playbooks/INDEX.md"];
+    for file in reports {fs::hard_link(l.0.join("original"),l.0.join(file)).unwrap();}
+    l.index();
+    l.call(&["check","--no-expire"]);
+    assert_eq!(fs::read_to_string(l.0.join("original")).unwrap(),"preserve this source");
+    for file in reports {
+        let report=fs::read_to_string(l.0.join(file)).unwrap();
+        assert!(report.starts_with("# "),"{file} {report}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn report_destinations_never_follow_a_linked_directory() {
+    let l=Lab::new();
+    l.cfg("index_md: elsewhere/readme.md\nnumbers: elsewhere/numbers.md");
+    let target=l.0.parent().unwrap().join("external");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target,l.0.join("elsewhere")).unwrap();
+    assert!(!l.call(&["index"]).status.success());
+    assert!(!l.call(&["check","--no-expire"]).status.success());
+    assert_eq!(fs::read_dir(target).unwrap().count(),0);
+}
