@@ -483,3 +483,55 @@ fn nested_posttool_and_prompt_cooldowns_treat_topics_as_data() {
         |row|Ok((row.get(0)?,row.get(1)?))).unwrap();
     assert_eq!(pulse,(1,1));
 }
+
+#[test]
+fn simultaneous_posttools_wait_for_an_index_writer_and_keep_independent_blind_rows() {
+    // A competing index transaction can outlive SQLite's ordinary one-second wait.
+    // Every hook process must still publish its own record and a complete JSON line.
+    let r = &Sandbox::new();
+    r.call(&["index"], json!({}));
+    let db = rusqlite::Connection::open(r.0.join(".kb/index.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = &std::sync::Barrier::new(6);
+    thread::scope(|scope| {
+        for i in 0..5 {
+            scope.spawn(move || {
+                let rel = format!("self/records/held-{i}.md");
+                let record = format!("---\ntool: sunzi\ntopic: held\nsituation: sample\nverdict: concurrent{i}\n---\n## Basis\nconcurrent{i}\n");
+                fs::write(r.0.join(&rel),record).unwrap();
+                start.wait();
+                let response = r.event("PostToolUse",&format!("held-{i}"),
+                    json!({"tool_name":"Write","tool_input":{"file_path":rel}}));
+                assert!(!response.contains("update failed"), "{response}");
+            });
+        }
+        start.wait();
+        thread::sleep(std::time::Duration::from_millis(1500));
+        db.execute_batch("COMMIT").unwrap();
+    });
+    let blind = fs::read_to_string(r.0.join(".kb/blind.jsonl")).unwrap();
+    let entries: Vec<Value> = blind.lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+    for i in 0..5 {
+        let file = format!("self/records/held-{i}.md");
+        let query = format!("concurrent{i}");
+        assert_eq!(entries.iter().filter(|v|v["file"]==file).count(),1);
+        assert!(r.call(&["search",&query,"--no-stale"],json!({})).contains(&file));
+    }
+    let pulse: i64 = db.query_row("SELECT fragments_since FROM topic_pulse WHERE topic='held'",[],|row|row.get(0)).unwrap();
+    assert_eq!(pulse,5);
+}
+
+#[test]
+fn failed_posttool_surfaces_a_fixed_advisory_and_off_mode_leaves_no_commitment() {
+    let r = Sandbox::new();
+    let file=r.0.join(A);
+    fs::write(&file,"---\ntool: sunzi\nsituation: diagnostic\nverdict: synthetic\n---\n").unwrap();
+    fs::write(r.0.join(".kb/index.sqlite"),"invalid SQLite").unwrap();
+    let post=json!({"tool_name":"Write","tool_input":{"file_path":A}});
+    fs::write(r.0.join(".plug-off"),"").unwrap();
+    r.event("PostToolUse","held",post.clone());
+    assert!(!r.0.join(".kb/blind.jsonl").exists());
+    fs::remove_file(r.0.join(".plug-off")).unwrap();
+    let report=r.event("PostToolUse","held",post);
+    assert!(report.contains("local index update failed") && !report.contains(A),"{report}");
+}

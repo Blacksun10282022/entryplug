@@ -78,11 +78,21 @@ pub fn run_posttool() -> i32 {
     let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
-    if !cfg.plug_off() { pin::edit(&cfg, &call, true); }
+    if cfg.plug_off() { return agy_empty(call.pilot); }
+    pin::edit(&cfg, &call, true);
     let mut advs = Vec::new();
     for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_from(&cfg.root, call.cwd.as_deref(), p)) {
-        let _ = index::index_one_file(&cfg, &rel);
-        let Some((area, _, _)) = config::classify_rel(&cfg, &rel).filter(|(a, _, _)| a == "record" || a == "memory") else { continue };
+        let Some((area, _, _)) = config::classify_rel(&cfg, &rel) else { continue };
+        // One writer per project across clients, including the blind ledger's
+        // read-before-append. The OS releases this lock even after an interrupted hook.
+        let Ok(_writer) = store::runtime::state_lock(&cfg.kb_dir(), "posttool.lock") else {
+            advs.push("entryplug: local update lock unavailable, run plug index".into());
+            break;
+        };
+        if index::index_one_file(&cfg, &rel).is_err() {
+            advs.push("entryplug: local index update failed, run plug index".into());
+        }
+        if !matches!(area.as_str(), "record" | "memory") { continue; }
         let Ok(text) = fs::read_to_string(cfg.root.join(&rel)) else { continue };
         let p = shapes::parse_file(&text, &area);
         if area == "record" {

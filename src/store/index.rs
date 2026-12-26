@@ -373,8 +373,10 @@ pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
     if area=="proposal" && sub!="pending" {return Ok(false);}
     let (record,memory)=(area=="record",area=="memory");
     let mut con=store::open_rw(&cfg.index_path())?;
-    if !store::is_v2_schema(&con) {return Ok(false);}
+    // A full index or review can be writing independently of the hooks.
+    con.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())?;
     let tx=con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    if !store::is_v2_schema(&tx) {return Err("outdated or unavailable index".into());}
     let path=cfg.root.join(&rel);
     let prepared=match path.symlink_metadata() {
         Ok(meta) if meta.is_file()=>{
