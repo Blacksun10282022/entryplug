@@ -38,7 +38,7 @@ struct Cursor {
     offset: u64, anchor:String, line:u64, session:String, turn:String, parent:String,
     automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String,
     // An event can precede a richer response item in the same rollout.
-    pending:String, last:String,
+    pending:String, last:String, automated_parent:bool,
 }
 #[derive(Default)]
 struct Coverage { sources:usize, checked:usize, gaps:usize, children:usize, database:usize, partial:usize }
@@ -46,7 +46,7 @@ struct Coverage { sources:usize, checked:usize, gaps:usize, children:usize, data
 struct Archive<'a> {
     db:&'a Connection,
     stats:TraceStats, days:BTreeSet<String>, coverage:Coverage,
-    dry:bool, legacy:Option<std::path::PathBuf>,
+    dry:bool, fixture:bool, legacy:Option<std::path::PathBuf>,
 }
 
 fn safe_id(raw:&str)->String {
@@ -74,13 +74,26 @@ impl Archive<'_> {
     fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str)->Fallible<()>{
         if row.text.trim().is_empty() {return Ok(())}
         let (body,n)=mask_sensitive(&row.text);
-        let id=util::sha256_hex(format!("{pilot}\0{}\0{}\0{}",c.session,row.identity,row.role).as_bytes());
+        // A Claude fork copies transcript rows under a new session, retaining their UUID.
+        let scope=if pilot=="claude-code" && row.identity.split_once(':').is_some_and(|(x,_)|x.len()==36 && x.matches('-').count()==4) {""} else {&c.session};
+        let mut id=util::sha256_hex(format!("{pilot}\0{scope}\0{}\0{}",row.identity,row.role).as_bytes());
+        // A projected Codex user item can have a different ID from its rollout.
+        // Reconcile only across backends. Two real identical messages still count twice.
+        if pilot=="codex" && !c.turn.is_empty(){
+            let alternative:Option<String>=self.db.prepare_cached(
+                "SELECT id FROM messages WHERE pilot='codex' AND session=? AND turn_id=? AND role=?
+                 AND (source LIKE 'thread_history_1.sqlite#%')<>? AND body=? ORDER BY abs(ordinal-?) LIMIT 1")?
+                .query_row(params![c.session,c.turn,row.role,source.starts_with("thread_history_1.sqlite#"),body,c.ordinal+1],|r|r.get(0)).optional()?;
+            if let Some(original)=alternative {id=original;}
+        }
         let previous=c.parent.clone();
         if matches!(row.role,"user"|"automation"|"quote") {
+            c.automated_parent=row.role!="user";
             if c.turn.is_empty() || row.new_turn { c.turn=id.clone(); }
             c.parent=id.clone();
         }
         let parent=if row.kind=="annotation" || row.role=="assistant" {previous.as_str()} else {""};
+        let kind=if row.role=="assistant" && (c.automated_parent || c.automation) {"automation"} else {row.kind};
         c.ordinal+=1;
         c.seen+=1;
         if row.at.is_empty() { c.gaps+=1; }
@@ -89,9 +102,10 @@ impl Archive<'_> {
         } else {
             self.db.prepare_cached("INSERT INTO messages(id,pilot,session,at,role,body,status,kind,ordinal,source,turn_id,parent_id)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?
-                .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,row.kind,c.ordinal,source,c.turn,parent])?>0
+                .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
         if added {
+            if !self.dry && self.legacy.is_some(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;
             if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }
@@ -114,7 +128,7 @@ impl Archive<'_> {
         let v=&self.coverage;
         let gaps=v.gaps + v.partial;
         let report=json!({"name":pilot,"messages":total,"gaps":gaps,
-            "verified":v.checked>0 && total>0 && gaps==0 && self.legacy.is_none(),
+            "verified":v.checked>=total as usize && total>0 && gaps==0 && !self.fixture,
             "sources":v.sources,"checked_messages":v.checked,"skipped_children":v.children,
             "database_sessions":v.database,"partial_lines":v.partial,"checked_at":util::now_iso()});
         self.db.execute("INSERT OR REPLACE INTO trace_checks VALUES(?,?)",params![pilot,report.to_string()])?;
@@ -150,8 +164,11 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
         db
     };
     let legacy=fixtures.as_ref().and_then(|_|cfg.logs_dir()).filter(|p|p.file_name().is_some_and(|n|n=="logs"));
-    let mut a=Archive{db:&db,stats:TraceStats::default(),days:BTreeSet::new(),coverage:Coverage::default(),dry,legacy};
-    if !dry {db.execute_batch("BEGIN IMMEDIATE")?}
+    let mut a=Archive{db:&db,stats:TraceStats::default(),days:BTreeSet::new(),coverage:Coverage::default(),dry,fixture:fixtures.is_some(),legacy};
+    if !dry {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        if a.legacy.is_some(){db.execute_batch("CREATE TEMP TABLE mirrored(id TEXT PRIMARY KEY)")?;}
+    }
     let root=sources::norm(&util::posix_str(root));
     for pilot in PILOTS {
         if filter!="all" && filter!=pilot {continue}

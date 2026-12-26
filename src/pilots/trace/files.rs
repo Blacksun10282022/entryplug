@@ -28,7 +28,7 @@ fn disposable(pilot:&str,b:&[u8])->bool{
             || s.starts_with(r#"{"type":"data-flow-"#) || s.starts_with(r#"{"type":"progress""#)
             || s.starts_with(r#"{"type":"queue-operation""#)
             || (s.starts_with(r#"{"parentUuid":"#) && s.contains(r#","attachment":{"#) && !s.contains(r#""message":{"#)),
-        "codex"=>s.split_once(r#""payload":{"type":""#).is_some_and(|(_,t)|{
+        "codex"=>s.contains(r#""type":"compacted","payload":{"#) || s.split_once(r#""payload":{"type":""#).is_some_and(|(_,t)|{
             ["reasoning\"","function_call\"","function_call_output\"","custom_tool_call","token_count\"",
              "item_completed\"","item_started\"","web_search_call\"","image_generation_call\"","mcp_tool_call","exec_command_"]
             .iter().any(|p|t.starts_with(p))
@@ -66,7 +66,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
     let meta=file.metadata()?;
     let length=meta.len();
     let stamp=format!("{:?}",meta.modified().ok());
-    let key=util::sha256_hex(format!("v3\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
+    let key=util::sha256_hex(format!("v3.1\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
     let mut c=a.cursor(&key)?;
     let same=c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
         && anchor(&mut file,c.offset)?==c.anchor;
@@ -98,7 +98,10 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
         };
         if pilot=="codex" && v["type"]=="session_meta"{
             let p=&v["payload"];
-            if !root.is_empty() && sources::norm(parse::field(p,"cwd"))!=root {return Ok(())}
+            if !root.is_empty() && sources::norm(parse::field(p,"cwd"))!=root {
+                if known.is_some(){a.coverage.gaps+=1;}
+                return Ok(())
+            }
             let id=parse::field(p,"id");
             if !id.is_empty(){
                 if known.is_some_and(|k|k!=id){a.coverage.gaps+=1;return Ok(())}
@@ -138,14 +141,14 @@ pub(super) fn fixture_mirror(db:&Connection,dir:&Path,days:&BTreeSet<String>)->F
         let path=dir.join(format!("{day}.md"));
         let mut f=fs::OpenOptions::new().create(true).append(true).open(&path)?;
         if f.metadata()?.len()==0 { writeln!(f,"# {day}\n")?; }
-        let mut q=db.prepare("SELECT at,pilot,role,body FROM messages WHERE at LIKE ? ORDER BY at,ordinal")?;
+        let mut q=db.prepare("SELECT at,pilot,role,body FROM messages JOIN mirrored USING(id) WHERE at LIKE ? ORDER BY at,ordinal")?;
         let mut rows=q.query([format!("{day}%")])?;
         while let Some(r)=rows.next()? {
             let t=r.get::<_,String>(0)?;
             let title=format!("## {} · {} · {}",t.get(11..16).unwrap_or("?"),r.get::<_,String>(1)?,r.get::<_,String>(2)?);
             let body=r.get::<_,String>(3)?;
             let chunk=format!("{title}\n\n{body}\n\n");
-            if !fs::read_to_string(&path)?.contains(&chunk){f.write_all(chunk.as_bytes())?;}
+            f.write_all(chunk.as_bytes())?;
         }
     }
     Ok(())
