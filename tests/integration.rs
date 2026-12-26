@@ -399,7 +399,7 @@ fn v2_unified_diff_apply_exact_matcher_drift_and_worktree_locks() {
     fs::write(&sk, &sk_orig).unwrap();
     assert!(run_plug(&root, &["index"], None, &[], &[]).status.success());
     assert!(fs::read_to_string(&oa).unwrap().contains("allow_implicit_invocation: true"), "openai.yaml did not flip back true");
-    // 2e. Applying plug.yaml with an extra protect glob commits the auto-synced .claude/settings.json cleanly (no PATTERN ORANGE drift).
+    // 2e. A successful plug.yaml commit refreshes the derived .claude/settings.json locally (no PATTERN ORANGE drift).
     let py = root.join("plug.yaml");
     let py_h = String::from_utf8_lossy(&run_plug(&root, &["hash", py.to_str().unwrap()], None, &[], &[]).stdout).trim().to_string();
     let py_raw = fs::read_to_string(&py).unwrap();
@@ -888,4 +888,111 @@ fn example_en_is_a_whole_english_base_and_every_alias_is_read() {
     let st_s = plug(&["status"]);
     assert!(c.contains("errors 0") && st_s.contains("SYNC RATE 100.0%") && st_s.contains("1 registered (adr) · 0 pending"), "after apply:\n{}\n{}", c, st_s);
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn apply_dry_reject_and_duplicate_archives_are_non_destructive() {
+    let (base, root, _, _) = setup_example("preview");
+    let src = "proposals/pending/2026-08-26-shi-alias.md";
+    let orig = fs::read(root.join(src)).unwrap();
+    let dst = root.join(src.replace("pending", "rejected"));
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    fs::write(&dst, b"older").unwrap();
+    let status = || git(&root, &["status", "--porcelain"]).stdout;
+    let before = status();
+    let preview = run_plug(&root, &["apply",src,"--reject","test","--dry-run"], None, &[("CLAUDECODE","1")], &[]);
+    assert!(preview.status.success() && String::from_utf8_lossy(&preview.stdout).contains("would reject"));
+    for bad in ["--reject", "--reject=reason", "--dryrun", "extra"] {
+        assert!(!run_plug(&root, &["apply",src,bad], None, &[], &[]).status.success());
+    }
+    assert!(!run_plug(&root, &["apply",src,"--reject","test"], None, &[("CLAUDECODE","1")], &[]).status.success());
+    assert_eq!(status(), before);
+    assert_eq!(fs::read(root.join(src)).unwrap(), orig);
+    assert!(!root.join(".kb/apply.lock").exists());
+    assert!(run_plug(&root, &["apply",src,"--reject","test"], None, &[], &[]).status.success());
+    assert_eq!(fs::read(&dst).unwrap(), b"older");
+    assert!(!root.join(src).exists());
+    assert!(fs::read_to_string(dst.with_file_name("2026-08-26-shi-alias-2.md")).unwrap().contains("rejected:"));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn apply_failed_commit_restores_raw_bytes_and_keeps_the_index_and_wiring() {
+    let (base, root, _, _) = setup_example("apply-failed");
+    let p = "proposals/pending/config.md";
+    let cfg = root.join("plug.yaml");
+    let wiring = root.join(".claude/settings.json");
+    let old = fs::read_to_string(&cfg).unwrap().replace("\r\n","\n").replace('\n',"\r\n");
+    fs::write(&cfg,&old).unwrap();
+    let old_wiring = fs::read(&wiring).unwrap();
+    let h = run_plug(&root, &["hash","plug.yaml"], None, &[], &[]);
+    let hash = String::from_utf8_lossy(&h.stdout);
+    let src = format!("---\ntarget: plug.yaml\nbase: \"{}\"\nfrom: test\n---\n## Change\n```yaml\n{old}\nprotect:\n  - \"CLAUDE.md\"\n```\n## Why\ntest\n## 最强反证\nnone\n",hash.trim());
+    fs::write(root.join(p), &src).unwrap();
+    fs::write(root.join("unrelated.txt"), "staged").unwrap();
+    assert!(git(&root, &["add","--","unrelated.txt"]).status.success());
+    fs::write(root.join("unrelated.txt"), "newer working copy").unwrap();
+    let archive = root.join("proposals/applied/config.md");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&archive, "earlier").unwrap();
+    let hooks = root.join(".git/hooks-test");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(git(&root, &["config","core.hooksPath",hooks.to_str().unwrap()]).status.success());
+    let staged = || git(&root, &["ls-files","-s"]).stdout;
+    let before = staged();
+    let run = || run_plug(&root, &["apply",p], None, &[], &[]);
+    let out = run();
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success() && msg.contains("commit failed") && !msg.contains("incomplete rollback"),"{msg}");
+    assert_eq!(fs::read(&cfg).unwrap(), old.as_bytes());
+    assert_eq!(fs::read(root.join(p)).unwrap(), src.as_bytes());
+    assert_eq!(fs::read(&wiring).unwrap(),old_wiring);
+    assert_eq!(fs::read(&archive).unwrap(),b"earlier");
+    assert!(!archive.with_file_name("config-2.md").exists());
+    assert_eq!(staged(),before);
+    assert!(git(&root, &["config","--unset","core.hooksPath"]).status.success());
+    let ok = run();
+    assert!(ok.status.success(),"{}",String::from_utf8_lossy(&ok.stdout));
+    assert_eq!(fs::read(&archive).unwrap(),b"earlier");
+    assert_eq!(fs::read(archive.with_file_name("config-2.md")).unwrap(),src.as_bytes());
+    assert_eq!(git(&root,&["show",":unrelated.txt"]).stdout,b"staged");
+    assert_eq!(fs::read(root.join("unrelated.txt")).unwrap(),b"newer working copy");
+    assert_ne!(fs::read(&wiring).unwrap(),old_wiring);
+    let names = git(&root,&["show","--name-only","--format=","HEAD"]).stdout;
+    assert_eq!(String::from_utf8_lossy(&names).lines().collect::<Vec<_>>(),["plug.yaml","proposals/applied/config-2.md"]);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn apply_retire_preserves_existing_archives_and_refuses_staged_targets() {
+    let (base, root, _, _) = setup_example("apply-retire");
+    let target = root.join("note.txt");
+    let earlier = root.join("retired/note.txt");
+    fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+    fs::write(&earlier, "earlier").unwrap();
+    fs::write(&target, "original").unwrap();
+    assert!(git(&root, &["add","--","note.txt"]).status.success());
+    let h = run_plug(&root, &["hash","note.txt"], None, &[], &[]);
+    let pending = "proposals/pending/retire.md";
+    fs::write(root.join(pending),format!("---\ntarget: note.txt\nbase: \"{}\"\nfrom: test\n---\n## Change\nretire\n## Why\nobsolete\n## 最强反证\nnone\n",String::from_utf8_lossy(&h.stdout).trim())).unwrap();
+    let apply = || run_plug(&root, &["apply",pending], None, &[], &[]);
+    let refused = apply();
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stdout).contains("staged proposal paths"));
+    assert_eq!(fs::read(&target).unwrap(),b"original");
+    assert_eq!(git(&root,&["show",":note.txt"]).stdout,b"original");
+    assert!(!earlier.with_file_name("note-2.txt").exists());
+    assert!(git(&root, &["commit","--only","-m","fixture","--","note.txt"]).status.success());
+    let ok = apply();
+    assert!(ok.status.success(),"{}",String::from_utf8_lossy(&ok.stdout));
+    assert!(!target.exists());
+    assert_eq!(fs::read(&earlier).unwrap(), b"earlier");
+    assert_eq!(fs::read(earlier.with_file_name("note-2.txt")).unwrap(),b"original");
+    assert_eq!(git(&root,&["show","HEAD:retired/note-2.txt"]).stdout,b"original");
+    fs::remove_dir_all(base).unwrap();
 }

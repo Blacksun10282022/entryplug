@@ -120,9 +120,6 @@ fn install_antigravity(cfg: &Config, bin: &str, log: &mut Vec<(String, String)>)
     copy_if_absent(&cfg.root.join("GEMINI.md"), pilots::GEMINI_MD, log, cfg)
 }
 
-pub fn sync_installed_pilots(cfg: &Config) -> Vec<(String,String)> {
-    try_sync_installed_pilots(cfg).unwrap_or_else(|e|{eprintln!("init: {e}");Vec::new()})
-}
 pub fn try_sync_installed_pilots(cfg: &Config) -> Result<Vec<(String, String)>,String> {
     let bin = std::env::var("PLUG_BIN").unwrap_or_else(|_| pilots::current_plug_bin());
     let mut log = Vec::new();
