@@ -6,6 +6,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 fn put(path: &Path, text: &str, log: &mut Vec<(String, String)>, cfg: &Config) -> Result<bool, String> {
@@ -136,14 +137,28 @@ pub fn run(cfg: &Config, pilot: &str, link_skills: bool, print_only: bool) -> i3
         if link_skills {
             for pn in &chosen {
                 let Some(ps) = cfg.pilots.get(*pn).filter(|p| !p.user_skills.is_empty()) else { continue };
+                let home = util::home_dir();
                 let base = util::expand_tilde(&ps.user_skills);
+                let dir = base.strip_prefix(&home).map_err(|_| "skill location outside home")?;
                 for t in &cfg.tools {
-                    if let Ok(txt) = fs::read_to_string(t.dir.join("SKILL.md")) {
-                        let dst = base.join(&t.name).join("SKILL.md");
-                        let old = fs::read_to_string(&dst).ok();
-                        if old.as_deref() == Some(txt.as_str()) { log.push(("already current".into(), util::posix_str(&dst))); }
-                        else { util::write_lf(&dst, &txt).map_err(|e| e.to_string())?; log.push((if old.is_some() { "updated" } else { "written" }.into(), util::posix_str(&dst))); }
+                    let src = t.dir.join("SKILL.md");
+                    if cfg.is_excluded(&cfg.rel(&src)) || !src.is_file() { continue; }
+                    let rel = format!("{}/{}/SKILL.md", util::posix_str(dir), t.name);
+                    let dst = home.join(&rel);
+                    if !index::plain_path(&home, &rel) || dst.starts_with(&cfg.root) {
+                        return Err("unsafe user skill location".into());
                     }
+                    let bytes = fs::read(&src).map_err(|e|e.to_string())?;
+                    fs::create_dir_all(dst.parent().unwrap()).map_err(|e|e.to_string())?;
+                    let label = match fs::File::create_new(&dst) {
+                        Ok(mut file) => {file.write_all(&bytes).map_err(|e|e.to_string())?; "written"}
+                        Err(e) if e.kind()==io::ErrorKind::AlreadyExists => {
+                            if fs::read(&dst).is_ok_and(|old|old==bytes) {"already current"}
+                            else {"preserved (local changes)"}
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    log.push((label.into(),util::posix_str(&dst)));
                 }
             }
         }
