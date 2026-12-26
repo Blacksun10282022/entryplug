@@ -1,5 +1,6 @@
 //! Native discovery uses canonical project metadata, never a substring of message text.
 use super::{files, parse, safe_id, util, Archive, Cursor, Fallible};
+use files::Session;
 use chrono::{DateTime,Utc};
 use rusqlite::{Connection,OpenFlags,OptionalExtension};
 use serde_json::{json,Value};
@@ -26,7 +27,9 @@ pub(super) fn norm(s:&str)->String {
 
 fn native_db(path:&Path)->Fallible<Connection>{
     let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=250; BEGIN")?;
+    // Acquire the snapshot here so a locked optional catalog falls back to
+    // workspace-verified native transcripts before the first schema query.
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=250; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1")?;
     Ok(db)
 }
 fn column(db:&Connection,table:&str,name:&str,or:&str)->Fallible<String>{
@@ -57,7 +60,7 @@ pub(super) fn native(a:&mut Archive<'_>,pilot:&str,root:&str)->Fallible<()>{
                 let s=norm(&dir.file_name().unwrap_or_default().to_string_lossy());
                 if s!=slug && s!=sanitized{continue}
                 let mut paths=Vec::new();jsonl(&dir,1,&mut paths);
-                for path in paths {files::ingest(a,pilot,&path,root,None,false)?;}
+                for path in paths {files::ingest(a,pilot,&path,root,Session::Unknown,false)?;}
             }
         }
         "codex"=>{
@@ -95,7 +98,7 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
                 let job=parse::is_job(&source)||parse::is_job(&origin);
                 if existing.contains(&p) {
                     if let Some(path)=paths.iter().find(|f|norm(&util::posix_str(f))==p) {
-                        files::ingest(a,"codex",path,root,Some(&id),job)?;
+                        files::ingest(a,"codex",path,root,Session::Mapped(&id),job)?;
                         mapped.insert(p);
                     }
                 } else {
@@ -115,7 +118,7 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
         }
     }
     for p in paths{
-        if !mapped.contains(&norm(&util::posix_str(&p))) {files::ingest(a,"codex",&p,root,None,false)?;}
+        if !mapped.contains(&norm(&util::posix_str(&p))) {files::ingest(a,"codex",&p,root,Session::Unknown,false)?;}
     }
     Ok(())
 }
@@ -147,11 +150,20 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
         let Ok(mut p)=serde_json::from_str::<Value>(&body) else {c.gaps+=1;continue};
         if !p.is_object(){c.gaps+=1;continue}
         let turn=safe_id(&r.get::<_,String>(1)?);
-        if turn!=c.turn {c.begin(turn);}
+        let first=turn!=c.turn;
+        if first {c.begin(turn);}
         c.line=r.get(2)?;
         let at=DateTime::<Utc>::from_timestamp_millis(r.get(3)?).map(|t|t.to_rfc3339()).unwrap_or_default();
         p["id"]=Value::String(r.get(4)?);
-        p["status"]=Value::String(r.get::<_,Option<String>>(5)?.unwrap_or_default());
+        // A projection may lack either its assistant item or the turn row.
+        // Propagate turn evidence once, or an explicit item stop when it is
+        // the only evidence. A completed user item cannot finish the turn.
+        let state=r.get::<_,Option<String>>(5)?.filter(|x|!x.trim().is_empty());
+        let settle=state.is_some() && first;
+        let closing_item=state.is_none() && parse::status(parse::field(&p,"status"))=="interrupted";
+        if let Some(s)=state {p["status"]=Value::String(s);}
+        let status=parse::status(parse::field(&p,"status"));
+        if (settle && status!="unknown") || closing_item {a.finish_turn("codex",&c,&c.turn,status,&parse::date(&at))?;}
         let locator=format!("thread_history_1.sqlite#{}:{}",c.session,c.line);
         parse::consume(a,"codex",&mut c,&json!({"payload":p,"timestamp":at}),&locator)?;
     }
@@ -180,22 +192,22 @@ fn agy(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
         let mut rows=q.query([])?;
         while let Some(r)=rows.next()?{
             let id:String=r.get(0)?;
-            if !seen.insert(id.clone()) || safe_id(&id)!=id || id=="." || id==".." {continue}
+            if !seen.insert(id.clone()) || id.is_empty() || safe_id(&id)!=id || id=="." || id==".." {continue}
             let Ok(uris)=serde_json::from_str::<Vec<String>>(&r.get::<_,String>(1)?) else{continue};
             if !uris.iter().any(|s|norm(s)==root){continue}
             if r.get::<_,i64>(2)?>0 || !r.get::<_,String>(5)?.is_empty(){a.coverage.children+=1;continue}
             let own:String=r.get(3)?;
             let app=if matches!(own.as_str(),"antigravity"|"antigravity-cli"){&own}else{app};
             if let Some(p)=transcript(&base.join(app).join("brain").join(&id)) {
-                files::ingest(a,"antigravity",&p,root,Some(&id),false)?;
+                files::ingest(a,"antigravity",&p,root,Session::Mapped(&id),false)?;
             } else if r.get::<_,i64>(4)?>0 {a.coverage.gaps+=1;}
         }
     }
     for app in ["antigravity","antigravity-cli"] {
         for dir in list(&base.join(app).join("brain")){
             let id=dir.file_name().unwrap_or_default().to_string_lossy();
-            if seen.contains(id.as_ref()){continue}
-            if let Some(p)=transcript(&dir){files::ingest(a,"antigravity",&p,root,None,false)?;}
+            if id.is_empty() || safe_id(&id)!=id || seen.contains(id.as_ref()){continue}
+            if let Some(p)=transcript(&dir){files::ingest(a,"antigravity",&p,root,Session::Candidate(&id),false)?;}
         }
     }
     Ok(())

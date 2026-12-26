@@ -61,7 +61,12 @@ fn next(reader:&mut impl BufRead, pilot:&str, buf:&mut Vec<u8>)->std::io::Result
     Ok((serde_json::from_slice(data).map(Record::Json).unwrap_or(Record::Malformed),n))
 }
 
-pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Option<&str>,job:bool)->Fallible<()>{
+// A directory name identifies the conversation, never its workspace.
+pub(super) enum Session<'a> {Unknown, Candidate(&'a str), Mapped(&'a str)}
+pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:Session<'_>,job:bool)->Fallible<()>{
+    let (known,mapped)=match session {
+        Session::Unknown=>(None,false), Session::Candidate(id)=>(Some(id),false), Session::Mapped(id)=>(Some(id),true)
+    };
     let Ok(mut file)=File::open(path) else {a.coverage.gaps+=1;return Ok(())};
     let meta=file.metadata()?;
     let length=meta.len();
@@ -70,7 +75,11 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
     let version=if pilot=="claude-code" {"v3.2"}else{"v3.1"};
     let key=util::sha256_hex(format!("{version}\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
     let mut c=a.cursor(&key)?;
-    let same=c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
+    let mismatch=known.is_some_and(|id|safe_id(id)!=c.session);
+    if pilot=="antigravity" && mismatch && c.seen>0 {
+        return Err("ambiguous Antigravity session cursor; keep this archive and run trace backfill in a fresh workspace".into())
+    }
+    let same=!mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
         && anchor(&mut file,c.offset)?==c.anchor;
     if same && length==c.offset {
         a.coverage.sources+=1;a.coverage.checked+=c.seen;a.coverage.gaps+=c.gaps;
@@ -83,7 +92,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
-    let mut trusted=same || root.is_empty() || known.is_some();
+    let mut trusted=same || root.is_empty() || mapped;
     let name=safe_id(stem);
     let mut scanned=false;
     loop{
@@ -125,7 +134,10 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,known:Op
             if !trusted {continue}
         }
         if !trusted {
-            if pilot=="antigravity" && sources::agy_metadata(&v,root){trusted=true}
+            if pilot=="antigravity" && sources::agy_metadata(&v,root){
+                if parse::is_child(&v) || v["nesting_depth"].as_u64().unwrap_or(0)>0 {a.coverage.children+=1;return Ok(())}
+                trusted=true
+            }
             else {return Ok(())}
         }
         if !scanned {a.stats.files_scanned+=1;scanned=true;}

@@ -24,9 +24,9 @@ impl Sandbox {
         fs::write(root.join("plug.yaml"), "shape_version: 2\n").unwrap();
         Self { home, root }
     }
-    fn run(&self, args: &[&str]) -> String {
-        let result = Command::new(env!("CARGO_BIN_EXE_plug"))
-            .arg("--root")
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_plug"));
+        cmd.arg("--root")
             .arg(&self.root)
             .args(args)
             .env("HOME", &self.home)
@@ -34,9 +34,11 @@ impl Sandbox {
             .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
             .env("CODEX_HOME", self.home.join(".codex"))
             .env_remove("PLUG_ROOT")
-            .env_remove("PLUG_TRACE_SOURCES")
-            .output()
-            .unwrap();
+            .env_remove("PLUG_TRACE_SOURCES");
+        cmd
+    }
+    fn run(&self, args: &[&str]) -> String {
+        let result = self.command(args).output().unwrap();
         assert!(
             result.status.success(),
             "{}",
@@ -328,9 +330,7 @@ fn late_stop_is_attributed_to_the_right_turn_even_without_assistant_text() {
     assert_eq!(count(&s, "SELECT count(*) FROM messages"), 3);
 }
 
-#[test]
-fn projected_status_updates_without_changing_projection_offsets_or_duplicating_rows() {
-    let s = Sandbox::new("database");
+fn history(s: &Sandbox) -> Connection {
     let folder = s.home.join(".codex");
     fs::create_dir_all(&folder).unwrap();
     let state = Connection::open(folder.join("state_5.sqlite")).unwrap();
@@ -349,6 +349,13 @@ fn projected_status_updates_without_changing_projection_offsets_or_duplicating_r
         CREATE TABLE thread_items(thread_id TEXT,item_json TEXT,turn_id TEXT,rollout_ordinal INTEGER,created_at_ms INTEGER,item_id TEXT,item_type TEXT);
         CREATE TABLE thread_history_projection_state(thread_id TEXT,next_rollout_ordinal INTEGER,next_rollout_byte_offset INTEGER,items_revision INTEGER,items_revision_byte_offset INTEGER);
         INSERT INTO thread_history_projection_state VALUES('r',4,200,3,200)").unwrap();
+    db
+}
+
+#[test]
+fn projected_status_updates_without_changing_projection_offsets_or_duplicating_rows() {
+    let s = Sandbox::new("database");
+    let db = history(&s);
     for (i, p) in [
         json!({"type":"userMessage","text":"same"}),
         json!({"type":"userMessage","text":"same"}),
@@ -392,4 +399,289 @@ fn projected_status_updates_without_changing_projection_offsets_or_duplicating_r
         count(&s, "SELECT count(*) FROM messages WHERE role='user'"),
         3
     );
+}
+
+fn agy_files(s: &Sandbox, id: &str, root: &Path) -> PathBuf {
+    let path = s
+        .home
+        .join(".gemini/antigravity/brain")
+        .join(id)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    append(
+        &path,
+        &[
+            json!({"type":"USER_INPUT","created_at":TS,"step_index":0,"cwd":root,"content":id}),
+            json!({"type":"PLANNER_RESPONSE","created_at":TS,"step_index":1,"status":"DONE","content":format!("answer {id}")}),
+        ],
+    );
+    path
+}
+
+#[test]
+fn unmapped_antigravity_ids_survive_late_catalog_and_same_step_numbers() {
+    let s = Sandbox::new("agy-fallback");
+    agy_files(&s, "alpha", &s.root);
+    let beta = agy_files(&s, "beta", &s.root);
+    agy_files(&s, "unrelated", &s.home);
+    let child = s
+        .home
+        .join(".gemini/antigravity/brain/child/.system_generated/logs/transcript.jsonl");
+    append(
+        &child,
+        &[json!({"type":"USER_INPUT","created_at":TS,"step_index":0,
+        "cwd":s.root,"parent_conversation_id":"alpha","content":"other agent"})],
+    );
+    let no_metadata = s
+        .home
+        .join(".gemini/antigravity-cli/brain/unverified/.system_generated/logs/transcript.jsonl");
+    append(
+        &no_metadata,
+        &[json!({"type":"USER_INPUT","created_at":TS,"step_index":0,"content":"not scoped"})],
+    );
+    s.sync();
+    let initial = s.turns();
+    assert_eq!(initial.as_array().unwrap().len(), 2);
+    for t in initial.as_array().unwrap() {
+        let id = t["message"]["text"].as_str().unwrap();
+        assert_eq!(t["message"]["session"], id);
+        assert_eq!(t["reply"]["text"], format!("answer {id}"));
+        assert!(t["preceding_context"].is_null());
+    }
+    let db =
+        Connection::open(s.home.join(".gemini/antigravity/conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT,workspace_uris TEXT); BEGIN EXCLUSIVE").unwrap();
+    s.sync();
+    assert_eq!(s.turns(), initial);
+    db.execute_batch("COMMIT").unwrap();
+    for id in ["alpha", "beta"] {
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES(?,?)",
+            params![id, json!([s.root]).to_string()],
+        )
+        .unwrap();
+    }
+    append(
+        &beta,
+        &[json!({"type":"USER_INPUT","created_at":TS,"step_index":2,"content":"again"})],
+    );
+    s.sync();
+    let t = s.turns();
+    assert_eq!(t[0]["message"]["session"], "beta");
+    assert_eq!(t[0]["preceding_context"]["text"], "answer beta");
+    assert_eq!(count(&s, "SELECT COUNT(*) FROM messages"), 5);
+    assert!(s.sync().contains("0 turns"));
+}
+
+#[test]
+fn ambiguous_pre_release_cursor_is_not_silently_reused() {
+    let s = Sandbox::new("agy-old");
+    agy_files(&s, "alpha", &s.root);
+    s.sync();
+    s.db()
+        .execute(
+            "UPDATE trace_sources SET cursor=json_set(cursor,'$.session','transcript_full')",
+            [],
+        )
+        .unwrap();
+    let before = s.turns();
+    let output = s.command(&["trace", "sync"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("backfill"));
+    assert_eq!(before, s.turns());
+}
+
+fn wrapped(body: &str) -> String {
+    format!("# Context from my IDE setup:\nignored\n## My request for Codex:\n# Files mentioned by the user:\nignored\n## My request:\n{body}")
+}
+
+#[test]
+fn ide_wrappers_run_the_same_classification_as_their_unwrapped_mirrors() {
+    let s = Sandbox::new("ide");
+    let f = s.rollout();
+    let cases=[
+        ("[scheduled check] inspect logs",false),
+        ("<automation>relay</automation>",false),
+        ("automated only in metadata",true),
+        ("also automated only in metadata",true),
+        ("<system-reminder>internal</system-reminder>",false),
+        ("> quoted option\nI choose B",false),
+        ("<send_user_message_question_reply>[{\"question\":\"which?\",\"answer\":\"third\"}]</send_user_message_question_reply>",false),
+        ("<realtime_delegation><transcript_delta>user: voice\nassistant: playback</transcript_delta></realtime_delegation>",false),
+        ("normal request",false)
+    ];
+    for (i, (text, automated)) in cases.iter().enumerate() {
+        let mut e = event("user_message", text);
+        e["payload"]["automated"] = json!(automated);
+        let r = response(&format!("q{i}"), "user", &wrapped(text));
+        let (first, second) = if i % 2 == 0 { (e, r) } else { (r, e) };
+        append(&f, &[start(&format!("t{i}")), first]);
+        s.sync();
+        append(&f, &[second]);
+        if i < 4 {
+            append(
+                &f,
+                &[response(&format!("a{i}"), "assistant", "machine reply")],
+            );
+        }
+    }
+    s.sync();
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM messages WHERE role='automation'"),
+        4
+    );
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM messages WHERE role='assistant' AND kind='automation'"
+        ),
+        4
+    );
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM messages WHERE role='quote'"),
+        2
+    );
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE role='user' AND body IN ('I choose B','third','voice','normal request')"),4);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM messages WHERE role='assistant' AND body='playback'"
+        ),
+        1
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM messages"), 15);
+    assert!(s.sync().contains("0 turns"));
+}
+
+#[test]
+fn incomplete_final_waits_for_the_terminal_record_even_across_processes() {
+    let s = Sandbox::new("incomplete");
+    let path = s.rollout();
+    append(
+        &path,
+        &[
+            start("a"),
+            response("u", "user", "question"),
+            response("r", "assistant", "draft"),
+        ],
+    );
+    let abort = event("turn_aborted", "").to_string();
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    write!(f, "{}", &abort[..19]).unwrap();
+    s.sync();
+    let t = s.turns();
+    assert_eq!(t[0]["reply_status"], "unknown");
+    assert_eq!(t[0]["reply"]["text"], "draft");
+    writeln!(f, "{}", &abort[19..]).unwrap();
+    s.sync();
+    assert_eq!(s.turns()[0]["reply_status"], "interrupted");
+}
+
+#[test]
+fn terminal_event_status_is_stricter_than_its_name() {
+    let s = Sandbox::new("terminal");
+    let path = s.rollout();
+    let cases = [
+        ("incomplete", "partial"),
+        ("inProgress", "partial"),
+        ("max_tokens", "partial"),
+        ("FAILED", "interrupted"),
+        ("ABORTED", "interrupted"),
+        ("INTERRUPTED", "interrupted"),
+        ("unrecognized", "unknown"),
+        ("completed", "complete"),
+        ("", "complete"),
+    ];
+    for (i, (state, _)) in cases.iter().enumerate() {
+        let kind = if i % 2 == 0 {
+            "turn_completed"
+        } else {
+            "task_complete"
+        };
+        append(
+            &path,
+            &[
+                start(&format!("t{i}")),
+                response(&format!("q{i}"), "user", &format!("ask{i}")),
+                response(&format!("a{i}"), "assistant", "reply"),
+                json!({"type":"event_msg","timestamp":TS,"payload":{"type":kind,"status":state}}),
+            ],
+        );
+    }
+    s.sync();
+    let turns = s.turns();
+    for (i, (state, expected)) in cases.iter().rev().enumerate() {
+        assert_eq!(turns[i]["reply_status"], *expected, "{state}");
+    }
+}
+
+#[test]
+fn sqlite_fallback_interrupts_an_existing_rollout_even_when_only_prompt_is_projected() {
+    let s = Sandbox::new("history-stop");
+    let path = s.rollout();
+    append(
+        &path,
+        &[
+            start("a"),
+            response("q", "user", "question"),
+            response("r", "assistant", "draft"),
+            event("task_complete", ""),
+        ],
+    );
+    s.sync();
+    assert_eq!(s.turns()[0]["reply_status"], "complete");
+    fs::rename(&path, path.with_extension("moved")).unwrap();
+    let db = history(&s);
+    db.execute_batch(r#"UPDATE thread_turns SET status='interrupted';
+        INSERT INTO thread_items VALUES('r','{"type":"userMessage","text":"question"}','a',0,1780000000000,'new-q','userMessage')"#).unwrap();
+    s.sync();
+    assert_eq!(s.turns()[0]["reply_status"], "interrupted");
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE role='assistant' AND status='interrupted' AND source LIKE 'events.jsonl#%'"),1);
+    db.execute_batch(r#"INSERT INTO thread_items VALUES('r','{"type":"agentMessage","phase":"finalAnswer","text":"draft"}','a',1,1780000000000,'new-r','agentMessage');
+        UPDATE thread_history_projection_state SET items_revision=4"#).unwrap();
+    s.sync();
+    assert_eq!(count(&s, "SELECT count(*) FROM messages"), 2);
+    assert_eq!(s.turns()[0]["reply"]["status"], "interrupted");
+}
+
+#[test]
+fn null_or_missing_projection_status_preserves_item_evidence() {
+    let s = Sandbox::new("item-status");
+    let db = history(&s);
+    db.execute_batch(r#"UPDATE thread_turns SET status=NULL;
+        INSERT INTO thread_items VALUES('r','{"type":"userMessage","text":"one"}','a',0,1780000000000,'q1','userMessage'),
+         ('r','{"type":"agentMessage","phase":"finalAnswer","text":"reply","status":"failed"}','a',1,1780000000000,'a1','agentMessage'),
+         ('r','{"type":"userMessage","text":"two"}','b',2,1780000000000,'q2','userMessage'),
+         ('r','{"type":"agentMessage","phase":"finalAnswer","text":"reply","status":"completed"}','b',3,1780000000000,'a2','agentMessage'),
+         ('r','{"type":"userMessage","text":"three"}','c',4,1780000000000,'q3','userMessage'),
+         ('r','{"type":"agentMessage","phase":"finalAnswer","text":"reply"}','c',5,1780000000000,'a3','agentMessage')"#).unwrap();
+    s.sync();
+    let t = s.turns();
+    assert_eq!(t[2]["reply_status"], "interrupted");
+    assert_eq!(t[1]["reply_status"], "complete");
+    assert_eq!(t[0]["reply_status"], "unknown");
+}
+
+#[test]
+fn failed_item_revises_rollout_even_if_the_turn_row_is_missing() {
+    let s = Sandbox::new("history-failed-item");
+    let path = s.rollout();
+    append(
+        &path,
+        &[
+            start("a"),
+            response("q", "user", "question"),
+            response("r", "assistant", "draft"),
+            event("task_complete", ""),
+        ],
+    );
+    s.sync();
+    fs::rename(&path, path.with_extension("moved")).unwrap();
+    let db = history(&s);
+    db.execute_batch(r#"DELETE FROM thread_turns;
+        INSERT INTO thread_items VALUES('r','{"type":"userMessage","text":"question"}','a',0,1780000000000,'new-q','userMessage'),
+        ('r','{"type":"agentMessage","phase":"finalAnswer","text":"draft","status":"FAILED"}','a',1,1780000000000,'new-r','agentMessage')"#).unwrap();
+    s.sync();
+    assert_eq!(count(&s, "SELECT count(*) FROM messages"), 2);
+    assert_eq!(s.turns()[0]["reply_status"], "interrupted");
+    assert_eq!(s.turns()[0]["reply"]["status"], "interrupted");
 }

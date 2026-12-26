@@ -84,13 +84,15 @@ impl Archive<'_> {
         if let Some(id)=mirror {
             // A richer item confirms the existing event, including one from an earlier sync.
             // Preserve the original identity, ordinal and links to the owner's prompt.
-            if row.role!="assistant" {c.automated_parent=row.role!="user";}
             if !self.dry {
-                self.db.prepare_cached("UPDATE messages SET role=?1,kind=CASE WHEN ?2='unknown' THEN kind ELSE ?2 END,
+                let role:String=self.db.prepare_cached("UPDATE messages SET
+                    role=CASE WHEN role='automation' THEN role ELSE ?1 END,
+                    kind=CASE WHEN kind='automation' OR ?2='unknown' THEN kind ELSE ?2 END,
                     status=CASE WHEN ?3='unknown' OR status='interrupted' THEN status ELSE ?3 END,
                     source=CASE WHEN source LIKE 'thread_history_1.sqlite#%' THEN source ELSE ?4 END,
-                    at=CASE WHEN at='' THEN ?5 ELSE at END WHERE id=?6 AND session=?7")?
-                    .execute(params![row.role,kind,row.status,source,row.at,id,c.session])?;
+                    at=CASE WHEN at='' THEN ?5 ELSE at END WHERE id=?6 AND session=?7 RETURNING role")?
+                    .query_row(params![row.role,kind,row.status,source,row.at,id,c.session],|r|r.get(0))?;
+                if role!="assistant" {c.automated_parent=role!="user";}
             }
             return Ok(id.into())
         }
@@ -206,7 +208,7 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
         if let Some(list)=&fixtures {
             for (p,f) in list.split(';').filter_map(|pair|pair.split_once('=')) {
                 if super::PilotKind::from_str(p.trim()).is_some_and(|x|x.name()==pilot) {
-                    files::ingest(&mut a,pilot,Path::new(f.trim()),"",None,false)?;
+                    files::ingest(&mut a,pilot,Path::new(f.trim()),"",files::Session::Unknown,false)?;
                 }
             }
         } else {
