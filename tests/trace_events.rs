@@ -840,3 +840,154 @@ fn claude_sidechains_neither_grant_workspace_access_nor_replace_the_parent() {
     assert_eq!(turns[0]["message"]["text"], "ask");
     assert_eq!(turns[0]["reply"]["text"], "answer");
 }
+
+#[test]
+fn claude_explicit_lineage_follows_the_right_turn_and_excludes_child_descendants() {
+    let s = Sandbox::new("claude-links");
+    let path = s.claude("main");
+    let reply = |id, parent| json!({"type":"assistant","uuid":id,"parentUuid":parent,"timestamp":TS,
+        "message":{"content":id,"stop_reason":"end_turn"}});
+    let tool = |id, parent| json!({"type":"user","uuid":id,"parentUuid":parent,"timestamp":TS,
+        "message":{"content":[{"type":"tool_result","content":"tool body"}]}});
+    append(&path, &[
+        json!({"type":"user","uuid":"first","cwd":s.root,"timestamp":TS,"message":{"content":"first"}}),
+        json!({"type":"assistant","uuid":"call","parentUuid":"first","timestamp":TS,
+            "message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}),
+        tool("result", "call"),
+        json!({"type":"user","uuid":"child","isSidechain":true,"sessionId":"kid","cwd":s.home,
+            "timestamp":TS,"message":{"content":"child"}}),
+        tool("child-result", "child"),
+        json!({"type":"user","uuid":"second","parentUuid":"result","timestamp":TS,"message":{"content":"second"}}),
+    ]);
+    s.sync();
+    append(&path, &[
+        reply("blockedchild", "child"), reply("blockedtool", "child-result"),
+        json!({"type":"user","uuid":"childprompt","parentUuid":"child","timestamp":TS,"message":{"content":"blockeduser"}}),
+        reply("delayed", "result"), reply("orphanreply", "unknown"),
+        json!({"type":"assistant","uuid":"current","timestamp":TS,"message":{"content":"current","stop_reason":"end_turn"}}),
+    ]);
+    s.sync();
+    assert_eq!(count(&s, "SELECT COUNT(*) FROM messages WHERE body LIKE 'blocked%'"), 0);
+    let turns = s.turns();
+    assert_eq!(turns.as_array().unwrap().len(), 2);
+    assert_eq!(turns[0]["reply"]["text"], "current");
+    assert_eq!(turns[1]["reply"]["text"], "delayed");
+    let orphan:String = s.db().query_row("SELECT id FROM messages WHERE body='orphanreply' AND kind='unattributed'
+        AND parent_id='' AND turn_id=''", [], |r|r.get(0)).unwrap();
+    assert!(s.run(&["catchup", "--id", &orphan, "--json", "--full"]).contains("orphanreply"));
+    s.run(&["index"]);
+    for term in ["blockedchild", "blockedtool", "blockeduser", "orphanreply"] {
+        let saved:Value = serde_json::from_str(&s.run(&["search", term, "--scope", "logs", "--json"])).unwrap();
+        assert_eq!(saved["total"], 0, "{term}");
+    }
+    assert!(s.sync().contains("0 turns"));
+}
+
+#[test]
+fn claude_parent_identity_never_crosses_workspace_or_session_boundaries() {
+    let s = Sandbox::new("claude-segment");
+    for (session, outside) in [("same", true), ("changed", false)] {
+        let p = s.claude(session);
+        append(&p, &[json!({"type":"user","uuid":"first","sessionId":session,"cwd":s.root,
+                           "timestamp":TS,"message":{"content":"question"}})]);
+        if outside { append(&p, &[json!({"type":"progress","cwd":s.home})]); }
+    }
+    s.sync();
+    for session in ["same","changed"] {
+        append(&s.claude(session), &[
+            json!({"type":"user","uuid":"next","sessionId":if session=="same" {"same"} else {"different"},
+                   "cwd":s.root,"timestamp":TS,"message":{"content":"new"}}),
+            json!({"type":"assistant","uuid":"stale","parentUuid":"first","timestamp":TS,
+                   "message":{"content":"stale","stop_reason":"end_turn"}}),
+            json!({"type":"assistant","uuid":"ok","parentUuid":"next","timestamp":TS,
+                   "message":{"content":"right","stop_reason":"end_turn"}}),
+        ]);
+    }
+    s.sync();
+    assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='stale' AND kind='unattributed' AND parent_id=''"),2);
+    assert_eq!(count(&s,"SELECT count(*) FROM messages a JOIN messages p ON a.parent_id=p.id
+        WHERE a.body='right' AND p.body='new' AND a.session=p.session"),2);
+}
+
+#[test]
+fn antigravity_revokes_inherited_scope_even_for_mapped_conversations() {
+    let s = Sandbox::new("agy-switch");
+    let paths = [agy_files(&s, "mapped", &s.root), agy_files(&s, "candidate", &s.root)];
+    let catalog = Connection::open(s.home.join(".gemini/antigravity/conversation_summaries.db")).unwrap();
+    catalog.execute("CREATE TABLE conversation_summaries(conversation_id TEXT,workspace_uris TEXT)",[]).unwrap();
+    catalog.execute("INSERT INTO conversation_summaries VALUES('mapped',?)",[json!([s.root]).to_string()]).unwrap();
+    let input = |step, text| json!({"type":"USER_INPUT","step_index":step,"created_at":TS,"content":text});
+    let response = |step, text| json!({"type":"PLANNER_RESPONSE","step_index":step,"created_at":TS,"content":text,"status":"DONE"});
+    s.sync();
+    for p in &paths {
+        append(p, &[
+            json!({"type":"USER_INPUT","step_index":2,"created_at":TS,"content":"foreign","cwd":s.root.join("sub")}),
+            response(3,"foreignreply"),
+        ]);
+    }
+    s.sync();
+    for p in &paths {
+        append(p, &[
+            input(4,"stilloutside"),
+            json!({"type":"USER_INPUT","step_index":5,"created_at":TS,"content":"back","cwd":s.root}),
+            response(6,"welcome"),
+            json!({"type":"USER_INPUT","step_index":7,"created_at":TS,"content":"child","cwd":s.root,"nesting_depth":1}),
+        ]);
+    }
+    s.sync();
+    for p in &paths {
+        append(p, &[
+            response(8,"childreply"), input(9,"childprompt"),
+            json!({"type":"USER_INPUT","step_index":10,"created_at":TS,"content":"main","workspace_uri":s.root,"nesting_depth":0}),
+            response(11,"final"),
+        ]);
+    }
+    s.sync();
+    assert_eq!(count(&s, "SELECT COUNT(*) FROM messages"),12);
+    assert_eq!(count(&s, "SELECT COUNT(*) FROM messages WHERE body IN ('back','welcome','main','final')"),8);
+    assert_eq!(count(&s, "SELECT COUNT(*) FROM messages WHERE body LIKE 'child%' OR body LIKE 'foreign%' OR body='stilloutside'"),0);
+    s.run(&["index"]);
+    let hidden:Value=serde_json::from_str(&s.run(&["search","childreply","--scope","logs","--json"])).unwrap();
+    assert_eq!(hidden["total"],0);
+}
+
+#[test]
+fn claude_late_automated_tool_chain_survives_restarts_without_taking_the_active_turn() {
+    let s=Sandbox::new("claude-auto-parent");
+    let path=s.claude("main");
+    append(&path,&[
+        json!({"type":"user","uuid":"job","timestamp":TS,"cwd":s.root,"rowSource":"automation","message":{"content":"schedule"}}),
+        json!({"type":"user","uuid":"tool","parentUuid":"job","timestamp":TS,
+            "message":{"content":[{"type":"tool_result","content":"tool"}]}}),
+        json!({"type":"user","uuid":"ask","timestamp":TS,"cwd":s.root,"message":{"content":"ask"}}),
+    ]);
+    s.sync();
+    append(&path,&[
+        json!({"type":"assistant","uuid":"bot","parentUuid":"tool","timestamp":TS,"message":{"content":"latebot","stop_reason":"end_turn"}}),
+        json!({"type":"assistant","uuid":"ok","timestamp":TS,"message":{"content":"answer","stop_reason":"end_turn"}}),
+    ]);
+    let archive=s.root.join(".kb/archive-v3.sqlite");
+    let before=fs::read(&archive).unwrap();
+    assert!(s.run(&["trace","sync","--dry-run"]).contains("2 turns"));
+    assert_eq!(fs::read(&archive).unwrap(),before);
+    s.sync();
+    assert_eq!(count(&s,"SELECT COUNT(*) FROM messages a JOIN messages q ON q.id=a.parent_id
+        WHERE q.body='schedule' AND a.body='latebot' AND a.kind='automation' AND a.turn_id=q.turn_id"),1);
+    assert_eq!(s.turns()[0]["reply"]["text"],"answer");
+}
+
+#[test]
+fn old_preview_requires_isolated_rebuild_before_writing() {
+    let s=Sandbox::new("preview-boundary");
+    agy_files(&s,"alpha",&s.root);
+    s.sync();
+    s.db().execute("DROP TABLE trace_links",[]).unwrap();
+    let archive=s.root.join(".kb/archive-v3.sqlite");
+    let before=fs::read(&archive).unwrap();
+    for args in [&["trace","sync"][..], &["trace","sync","--dry-run"]] {
+        let result=s.command(args).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("fresh workspace"));
+        assert_eq!(fs::read(&archive).unwrap(),before);
+    }
+}

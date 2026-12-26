@@ -171,9 +171,13 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
     a.save(&key,&c)
 }
 
-pub(super) fn agy_metadata(v:&Value,root:&str)->bool{
-    ["cwd","workspace_uri","workspace"].iter().any(|k|norm(parse::field(v,k))==root)
-        || v["workspace_uris"].as_array().is_some_and(|uris|uris.iter().filter_map(Value::as_str).any(|s|norm(s)==root))
+// A conversation mapping seeds an otherwise unspecified location only once.
+// The active directory takes precedence over a list of workspace folders.
+pub(super) fn agy_metadata(v:&Value,root:&str)->Option<bool>{
+    for k in ["cwd","workspace_uri","workspace"] {
+        if let Some(value)=v.get(k) {return Some(value.as_str().is_some_and(|s|norm(s)==root))}
+    }
+    v.get("workspace_uris").map(|value|value.as_array().is_some_and(|uris|uris.iter().filter_map(Value::as_str).any(|s|norm(s)==root)))
 }
 fn transcript(dir:&Path)->Option<PathBuf>{
     let logs=dir.join(".system_generated/logs");
