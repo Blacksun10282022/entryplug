@@ -41,4 +41,3 @@ pub fn mask_sensitive(input: &str) -> (String, usize) {
     out.push_str(&s3[last..]);
     (out, n)
 }
-

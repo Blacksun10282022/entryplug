@@ -1,7 +1,6 @@
 use crate::cmd::{check, init};
 use crate::config::{self, Config};
-use crate::domain::diff::{self, ProposalPatch};
-use crate::domain::shapes;
+use crate::domain::{diff::{self, ProposalPatch}, shapes};
 use crate::store::index;
 use crate::util;
 use std::collections::HashMap;
@@ -20,18 +19,15 @@ fn owner_refusal(proposal: &str, owner: bool) -> Option<String> {
 }
 
 fn new_errors(before: &[check::Finding], after: &[check::Finding]) -> Vec<check::Finding> {
-    let mut counts: HashMap<(String, String, String), usize> = HashMap::new();
-    for e in before { *counts.entry((e.code.clone(), e.file.clone(), e.msg.clone())).or_insert(0) += 1; }
-    let mut out = Vec::new();
-    for e in after {
-        let k = (e.code.clone(), e.file.clone(), e.msg.clone());
-        if let Some(c) = counts.get_mut(&k).filter(|c| **c > 0) {
-            *c -= 1;
-            if e.code != "shape_version" { continue; }
-        }
-        out.push(e.clone());
-    }
-    out
+    // Compare a multiset without timestamps. Borrow the strings from both
+    // snapshots and clone only findings that actually block the proposal.
+    let mut counts = HashMap::new();
+    for e in before { *counts.entry((&e.code, &e.file, &e.msg)).or_insert(0) += 1; }
+    after.iter().filter(|e| {
+        let prior = counts.get_mut(&(&e.code, &e.file, &e.msg));
+        if let Some(n) = prior.filter(|n| **n > 0) { *n -= 1; return e.code == "shape_version"; }
+        true
+    }).cloned().collect()
 }
 
 type Change = (std::path::PathBuf, Option<Vec<u8>>, Option<Vec<u8>>);
