@@ -1,8 +1,8 @@
 use super::records::{fm_refs, TopicMatcher};
-use crate::{config::Config, domain::shapes};
+use crate::{config::Config, domain::shapes, store};
 use chrono::NaiveDate;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -107,44 +107,87 @@ pub(super) fn collect_memory(
     (counts, matches)
 }
 
+type Days = BTreeMap<String, (usize, usize)>;
+
+fn allowed_day(cfg: &Config, day: &str, cutoff: &str) -> bool {
+    day >= cutoff && shapes::parse_day(day).is_some()
+        && !cfg.is_excluded(&format!("logs/{day}.md"))
+}
+
+fn archive_days(
+    cfg: &Config,
+    db: &rusqlite::Connection,
+    cutoff_day: &str,
+    tm: Option<&TopicMatcher>,
+) -> rusqlite::Result<Days> {
+    let mut days = Days::new();
+    let mut st = db.prepare("SELECT id, substr(at,1,10), CASE WHEN ?2 THEN body END FROM messages
+        WHERE at>=?1 AND role IN ('user','assistant') AND body<>''
+        AND kind NOT IN ('progress','quote','automation')")?;
+    let mut rows = st.query((cutoff_day, tm.is_some()))?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let day: String = row.get(1)?;
+        if !allowed_day(cfg, &day, cutoff_day) || cfg.is_excluded(&format!("archive-v3/{id}.md")) {
+            continue;
+        }
+        let hits = match tm {
+            Some(m) => m.count_mentions(row.get_ref(2)?.as_str()?),
+            None => 1,
+        };
+        if hits > 0 {
+            days.entry(day).or_default().0 += hits;
+        }
+    }
+    Ok(days)
+}
+
 pub(super) fn collect_matching_logs(
     cfg: &Config,
     cutoff_day: &str,
     tm: Option<&TopicMatcher>,
 ) -> Vec<String> {
-    let Some(ldir) = cfg.logs_dir() else {
+    if cfg.plug_off() {
         return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = fs::read_dir(&ldir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    files.sort();
-
-    let mut out = Vec::new();
-    for p in files.into_iter().rev() {
-        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let Some(day) = n.strip_suffix(".md").filter(|d| d.len() == 10 && shapes::parse_day(d).is_some()) else {
-            continue;
-        };
-        if day < cutoff_day {
-            continue;
-        }
-        if let Some(m) = tm {
-            let hits = fs::read_to_string(&p)
-                .map(|t| m.count_mentions(&t))
-                .unwrap_or(0);
-            if hits > 0 {
-                out.push(format!("{} ({} mentions)", n, hits));
-            }
-        } else {
-            out.push(n.into());
+    }
+    // Native and exported logs can overlap. Keep one line per day, never sum
+    // the two mention counts, and only inspect metadata without a topic.
+    let mut days = Days::new();
+    let archive = cfg.kb_dir().join("archive-v3.sqlite");
+    if !cfg.is_excluded("archive-v3/messages.md") && !cfg.is_excluded(&cfg.rel(&archive))
+        && archive.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        match store::open_ro(&archive).ok().and_then(|db| archive_days(cfg, &db, cutoff_day, tm).ok()) {
+            Some(native) => days = native,
+            None => eprintln!("review: archive counts unavailable"),
         }
     }
-    out
+    if let Some(dir) = cfg.logs_rel.as_ref().map(|p| cfg.root.join(p))
+        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+    {
+        for entry in fs::read_dir(dir).ok().into_iter().flatten().flatten() {
+            let p = entry.path();
+            let Some(day) = p.file_name().and_then(|s| s.to_str()).and_then(|n| n.strip_suffix(".md")) else { continue };
+            if !allowed_day(cfg, day, cutoff_day) || !p.symlink_metadata().is_ok_and(|m| m.is_file())
+                || cfg.is_excluded(&cfg.rel(&p)) {
+                continue;
+            }
+            let hits = tm.map_or(1, |m| fs::read_to_string(&p).map_or(0, |t| m.count_mentions(&t)));
+            if hits > 0 {
+                days.entry(day.into()).or_default().1 = hits;
+            }
+        }
+    }
+    days.into_iter().rev().map(|(day, (archive, legacy))| {
+        let mut parts = Vec::new();
+        for (suffix, n) in [(" [archive]", archive), (".md", legacy)] {
+            if n > 0 {
+                let hits = if tm.is_some() { format!(" ({n} mentions)") } else { String::new() };
+                parts.push(format!("{day}{suffix}{hits}"));
+            }
+        }
+        parts.join(" · ")
+    }).collect()
 }
 
 pub(super) fn collect_repo_evidence(cfg: &Config, today: NaiveDate) -> RepoEvidence {

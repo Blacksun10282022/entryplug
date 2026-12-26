@@ -56,14 +56,13 @@ fn digest(path:&Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn excluded(cfg:&Config, db:&Connection, sql:&str) -> rusqlite::Result<usize> {
+fn excluded(db:&Connection, sql:&str, denied:&impl Fn(&str)->bool) -> rusqlite::Result<usize> {
     let mut stmt=db.prepare(sql)?;
     let mut rows=stmt.query([])?;
     let mut leaks=0;
-    let offline=cfg.plug_off() || cfg.is_excluded("archive-v3/messages.md");
     while let Some(row)=rows.next()? {
         let path:String=row.get(0)?;
-        if cfg.is_excluded(&path) || (offline && path.starts_with("archive-v3/")) { leaks+=1; }
+        if denied(&path) { leaks+=1; }
     }
     Ok(leaks)
 }
@@ -79,15 +78,29 @@ fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> r
         LEFT JOIN files f ON f.file=c.file WHERE p.body IS NULL OR p.body='' OR f.file IS NULL")?;
     let unsearchable=count(db,"SELECT COUNT(*) FROM (SELECT rowid FROM chunks EXCEPT SELECT rowid FROM fts)")?;
     let duplicates=count(db,"SELECT COUNT(*) FROM (SELECT 1 FROM chunks GROUP BY file,id HAVING COUNT(*)>1)")?;
-    let mut leaks=excluded(cfg,db,"SELECT file FROM files UNION SELECT file FROM chunks UNION SELECT pos FROM chunks WHERE pos LIKE 'logs/粘贴/%'")?;
+    let off=cfg.plug_off();
+    let hide_archive=off || cfg.is_excluded("archive-v3/messages.md");
+    let denied=|s:&str| {
+        let path=s.trim_start_matches("./");
+        cfg.is_excluded(path) || (hide_archive && path.starts_with("archive-v3/")) || (off && path.starts_with("logs/"))
+    };
+    let mut leaks=excluded(db,"SELECT file FROM files UNION SELECT file FROM chunks UNION SELECT pos FROM chunks WHERE pos LIKE 'logs/粘贴/%'",&denied)?;
+    let mut unchecked=0;
     if !books {
-        leaks+=excluded(cfg,db,"SELECT file FROM records")?;
-        if let Ok(text)=fs::read_to_string(cfg.index_md_path()) {
-            let link=regex::Regex::new(r"\]\(([^)\r\n]+)\)").unwrap();
-            leaks+=link.captures_iter(&text).filter(|m|cfg.is_excluded(&m[1])).count();
-        }
+        leaks+=excluded(db,"SELECT file FROM records",&denied)?;
+        let md=cfg.index_md_path();
+        if let Some(text)=md.symlink_metadata().ok().filter(|m|m.is_file()).and_then(|_|fs::read_to_string(&md).ok()) {
+            let link=regex::Regex::new(r"\]\(([^)\r\n]+)\)|\x60([^\x60\r\n]+\.md)\x60").unwrap();
+            leaks+=link.captures_iter(&text).filter(|m|denied(m.get(1).or_else(||m.get(2)).unwrap().as_str())).count();
+        } else { unchecked+=1; }
         let cache=cfg.kb_dir().join("vectors.sqlite");
-        if let Some(v)=database(&cache) { leaks+=excluded(cfg,&v,"SELECT DISTINCT file FROM vectors")?; }
+        match cache.symlink_metadata() {
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Ok(m) if m.is_file()=>match database(&cache).and_then(|v|excluded(&v,"SELECT DISTINCT file FROM vectors",&denied).ok()) {
+                Some(n)=>leaks+=n, None=>unchecked+=1,
+            },
+            _=>unchecked+=1,
+        }
     }
     let sql=if books { "SELECT file,sha1 FROM files" } else { "SELECT file,sha1 FROM files WHERE area!='archive'" };
     let mut stmt=db.prepare(sql)?;
@@ -108,7 +121,7 @@ fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> r
         check(if books {"books_duplicates"}else{"duplicate_chunk_ids"},if books {"Book chunk IDs"}else{"Chunk IDs"},
             state(duplicates>0,false),&[("duplicate groups",duplicates)],"Check repeated IDs within a file before rebuilding."),
         check(if books {"books_excluded"}else{"excluded_leakage"},if books {"Book exclusions"}else{"Excluded sources"},
-            state(leaks>0,false),&[("excluded references",leaks)],"Review exclusion rules and refresh affected indexes and vectors."),
+            state(leaks>0,unchecked>0),&[("excluded references",leaks),("unchecked sources",unchecked)],"Review exclusion rules and refresh affected indexes and vectors."),
     ])
 }
 
@@ -223,9 +236,9 @@ fn setup(cfg:&Config, pilots:&[Pilot], checks:&mut Vec<Check>) {
 }
 
 fn reminders(cfg:&Config,db:&Connection) -> rusqlite::Result<[Check;2]> {
-    let due=db.query_row("SELECT COUNT(*) FROM records WHERE kind='decision' AND superseded_by='' AND outcome='' AND due<>'' AND due<=?",
-        [util::today_iso()],|r|r.get::<_,usize>(0))?;
-    let records=count(db,"SELECT COUNT(*) FROM records")?;
+    let stats=super::review::reminder_stats(cfg);
+    let records=stats.active_records;
+    let due=stats.explicit_due_active+stats.implicit_overdue_decisions;
     let hot=db.query_row("SELECT COUNT(*) FROM topic_pulse WHERE sessions_since>=? OR fragments_since>=?",
         [cfg.topic_pulse_sessions,cfg.topic_pulse_fragments],|r|r.get::<_,usize>(0))?;
     // journal::last_review_ts can publish a repaired inventory. A diagnostic must stay read-only.
@@ -234,7 +247,9 @@ fn reminders(cfg:&Config,db:&Connection) -> rusqlite::Result<[Check;2]> {
     let days=[&saved,&manifest["last_review"]].into_iter().filter_map(|x|x.as_str()?.get(..10)?.parse::<chrono::NaiveDate>().ok())
         .map(|d|(util::today()-d).num_days()).filter(|d|*d>=0).min();
     let pending=records>0 && days.is_none_or(|d|d>=cfg.review_interval_days);
-    let mut outcomes=check("unchecked_outcomes","Decision outcomes",OK,&[("due",due)],"Review overdue decisions and ask the owner for missing outcomes.");
+    let mut outcomes=check("unchecked_outcomes","Decision outcomes",OK,
+        &[("due",due),("explicit",stats.explicit_due_active),("due notes",stats.explicit_due_notes),("implicit",stats.implicit_overdue_decisions)],
+        "Review overdue records and ask the owner for missing outcomes.");
     outcomes.warning=due>0;
     let mut metrics=vec![("hot topics",hot),("review due",pending as usize)];
     if let Some(d)=days { metrics.push(("days since review",d as usize)); }
@@ -278,7 +293,9 @@ pub fn run(cfg:&Config,args:&[String]) -> i32 {
     }
     let pilots=traces(cfg);
     setup(cfg,&pilots,&mut checks);
-    if let Some(prompts)=db.as_ref().and_then(|db|reminders(cfg,db).ok()) { checks.extend(prompts); }
+    let ready=!cfg.plug_off() && ["index_usability","index_parity"].iter()
+        .all(|id|checks.iter().any(|c|c.id==*id && c.status==OK));
+    if let Some(prompts)=db.as_ref().filter(|_|ready).and_then(|db|reminders(cfg,db).ok()) { checks.extend(prompts); }
     else {
         checks.push(check("unchecked_outcomes","Decision outcomes",NA,&[],"Restore the local index to inspect outcomes."));
         checks.push(check("review_state","Review schedule",NA,&[],"Restore the local index to inspect reviews."));

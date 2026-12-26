@@ -1,4 +1,4 @@
-use super::{build_digest, parse_cutoff_day, records, render_text, telemetry_safe};
+use super::{build_digest, parse_cutoff_day, records, render_text};
 use crate::{
     config::{self, Config},
     store::{
@@ -659,9 +659,8 @@ fn legacy_telemetry_never_leaks_raw_search_or_commands_in_review_or_otel() {
         &events,
     );
     let json_out = serde_json::to_string_pretty(&digest).unwrap();
-    let text_out = render_text(&cfg, &digest, true);
-    let safe_otel = telemetry_safe::sanitize_events_for_otel(&events);
-    let otel_val = telemetry::export_otel_json(&safe_otel);
+    let text_out = render_text(&cfg, &digest);
+    let otel_val = telemetry::export_otel_json(&events);
     let otel_out = serde_json::to_string_pretty(&otel_val).unwrap();
 
     let forbidden = [
@@ -674,6 +673,8 @@ fn legacy_telemetry_never_leaks_raw_search_or_commands_in_review_or_otel() {
         "CMD_PAYLOAD_OMEGA",
         "SECRET_CMD_SIGMA",
         "SecretDoc",
+        "2026-12-24-bad.md",
+        "tool=adr",
         "PRIVATE_QUOTE_TEXT",
         "curl",
     ];
@@ -691,7 +692,7 @@ fn legacy_telemetry_never_leaks_raw_search_or_commands_in_review_or_otel() {
     assert!(digest
         .top_zero_hits
         .iter()
-        .any(|(k, n)| k == "scope=corpus tool=adr" && *n == 1));
+        .any(|(k, n)| k == "scope=corpus" && *n == 1));
     assert!(digest
         .top_zero_hits
         .iter()
@@ -706,7 +707,7 @@ fn legacy_telemetry_never_leaks_raw_search_or_commands_in_review_or_otel() {
         .any(|(k, n)| k == "berserk_lock (codex)" && *n == 1));
     assert_eq!(
         digest.quote_rejections,
-        vec!["2026-12-24 · self/records/2026-12-24-bad.md · quote_not_found".to_string()]
+        vec!["2026-12-24 · quote_not_found".to_string()]
     );
 
     let spans = otel_val["resourceSpans"][0]["scopeSpans"][0]["spans"]

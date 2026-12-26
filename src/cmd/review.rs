@@ -29,11 +29,11 @@ struct RecordDigest {
 struct ObsSummary {
     gate_calls: usize,
     gate_denies: usize,
-    gate_block_pct: f64,
+    gate_block_pct: Option<f64>,
     gate_p95_ms: Option<f64>,
     search_calls: usize,
     zero_hits: usize,
-    zero_hit_pct: f64,
+    zero_hit_pct: Option<f64>,
     search_p50_ms: Option<f64>,
     search_p95_ms: Option<f64>,
     quote_checks: usize,
@@ -100,6 +100,15 @@ fn fmt_ms(v: Option<f64>) -> String {
     v.map(|x| format!("{:.2}ms", x)).unwrap_or_else(|| "-".into())
 }
 
+fn fmt_pct(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.1}%")).unwrap_or_else(|| "-".into())
+}
+
+pub(super) fn reminder_stats(cfg: &Config) -> records::RecordStats {
+    let today = util::today();
+    records::select_records(cfg, None, &today.to_string(), today, true).stats
+}
+
 fn parse_cutoff_day(since: &str, today: NaiveDate) -> Option<String> {
     let s = since.trim().to_ascii_lowercase();
     if let Some(day) = shapes::parse_day(&s) {
@@ -142,7 +151,7 @@ fn build_digest(
     let (memory_counts, memory_matches) = evidence::collect_memory(cfg, tm.as_ref());
     let log_days_matching = evidence::collect_matching_logs(cfg, &cutoff_day, tm.as_ref());
     let repo_ev = evidence::collect_repo_evidence(cfg, today);
-    let tel = telemetry_safe::summarize_telemetry(events, &cfg.self_rel);
+    let tel = telemetry_safe::summarize_telemetry(events);
 
     let evidence = EvidenceSummary {
         active_records: sel.stats.active_records,
@@ -185,7 +194,7 @@ fn build_digest(
     }
 }
 
-fn render_text(cfg: &Config, digest: &ReviewDigest, has_events: bool) -> String {
+fn render_text(cfg: &Config, digest: &ReviewDigest) -> String {
     let mut out = Vec::new();
     let o = &digest.observability;
     let e = &digest.evidence;
@@ -267,7 +276,7 @@ fn render_text(cfg: &Config, digest: &ReviewDigest, has_events: bool) -> String 
         digest.coverage.summary(),
         digest.last_review.as_deref().unwrap_or("unknown")
     ));
-    if !has_events {
+    if o.gate_calls + o.search_calls + o.zero_hits + o.quote_checks == 0 {
         out.push("- No event data in this window. Rates are unavailable.".into());
         return out.join("\n");
     }
@@ -276,19 +285,19 @@ fn render_text(cfg: &Config, digest: &ReviewDigest, has_events: bool) -> String 
         o.zero_hits, o.gate_denies, o.quote_reject
     ));
     out.push(format!(
-        "- Observability: gates {}/{} denied ({:.1}%, P95 {}) · search {} calls ({} zero-hit {:.1}%, P50 {} / P95 {}) · quotes {}/{} passed ({}) · sessions {}",
+        "- Observability: gates {}/{} denied ({}, P95 {}) · search {} calls ({} zero-hit {}, P50 {} / P95 {}) · quotes {}/{} passed ({}) · sessions {}",
         o.gate_denies,
         o.gate_calls,
-        o.gate_block_pct,
+        fmt_pct(o.gate_block_pct),
         fmt_ms(o.gate_p95_ms),
         o.search_calls,
         o.zero_hits,
-        o.zero_hit_pct,
+        fmt_pct(o.zero_hit_pct),
         fmt_ms(o.search_p50_ms),
         fmt_ms(o.search_p95_ms),
         o.quote_pass,
         o.quote_checks,
-        o.quote_pass_pct.map(|v| format!("{:.1}%", v)).unwrap_or_else(|| "-".into()),
+        fmt_pct(o.quote_pass_pct),
         o.sessions
     ));
     for (q, n) in digest.top_zero_hits.iter().take(8) {
@@ -336,10 +345,9 @@ pub fn run(
         eprintln!("Only observed spans exported. {}", coverage.summary());
     }
     if as_otel {
-        let safe_events = telemetry_safe::sanitize_events_for_otel(&events);
         println!(
             "{}",
-            serde_json::to_string_pretty(&telemetry::export_otel_json(&safe_events))
+            serde_json::to_string_pretty(&telemetry::export_otel_json(&events))
                 .unwrap_or_else(|_| "{}".into())
         );
         return 0;
@@ -376,6 +384,6 @@ pub fn run(
         return 0;
     }
 
-    println!("{}", render_text(cfg, &digest, !events.is_empty()));
+    println!("{}", render_text(cfg, &digest));
     0
 }
