@@ -1,0 +1,122 @@
+//! Public, synthetic migration and evidence contracts. No live pilot configuration.
+use rusqlite::{params,Connection};
+use serde_json::Value;
+use std::{fs,path::PathBuf,process::{Command,Output}};
+
+struct Base(PathBuf);
+impl Base{
+    fn new(name:&str)->Self{
+        let p=std::env::temp_dir().join(format!("ep3-{name}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        for d in [".kb","self/records","self/memory","logs"]{fs::create_dir_all(p.join(d)).unwrap();}
+        fs::write(p.join("plug.yaml"),"machine: entryplug 0.2.0\nshape_version: 2\nlogs: logs\nexclude: ['self/facts/**']\n").unwrap();
+        Self(p)
+    }
+    fn call(&self,args:&[&str])->Output{
+        Command::new(env!("CARGO_BIN_EXE_plug")).current_dir(&self.0).env_remove("PLUG_ROOT")
+            .env("PLUG_TRACE_SOURCES","").args(args).output().unwrap()
+    }
+    fn ok(&self,args:&[&str])->String{
+        let o=self.call(args);assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));String::from_utf8(o.stdout).unwrap()
+    }
+    fn json(&self,args:&[&str])->Value{serde_json::from_str(&self.ok(args)).unwrap()}
+    fn db(&self)->Connection{Connection::open(self.0.join(".kb/state.sqlite")).unwrap()}
+}
+impl Drop for Base{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+#[test]
+fn previous_generation_survives_parse_failure_and_unknown_schema(){
+    let b=Base::new("upgrade");
+    let file=b.0.join("self/records/2026-01-01-delivery.md");
+    fs::write(&file,"---\nkind: decision\nsituation: example\nchosen: blueplanet\noutcome: published\n---\n## Basis\nstart\n").unwrap();
+    b.ok(&["index"]);
+    let db=b.db();
+    db.execute_batch("UPDATE meta SET value='2' WHERE key='schema_version';
+        INSERT INTO topic_pulse VALUES('ships',8,3,'2026-01-01','');").unwrap();
+    let version=||db.query_row("SELECT value FROM meta WHERE key='schema_version'",[],|r|r.get::<_,String>(0)).unwrap();
+    let bad=b.0.join("self/memory/bad.md");
+    fs::write(&bad,[255]).unwrap();
+    assert!(!b.call(&["index"]).status.success());
+    assert_eq!(version(),"2");
+    assert_eq!(db.query_row("SELECT chosen FROM records",[],|r|r.get::<_,String>(0)).unwrap(),"blueplanet");
+    fs::remove_file(bad).unwrap();
+    b.ok(&["index"]);
+    assert_eq!(version(),"3");
+    for term in ["blueplanet","published"] {
+        let hit=b.json(&["search",term,"--json"]);
+        assert_eq!(hit["rows"][0]["chosen"],"blueplanet");
+        assert_eq!(hit["rows"][0]["outcome"],"published");
+    }
+    b.ok(&["index","--full"]);
+    assert_eq!(db.query_row("SELECT sessions_since FROM topic_pulse WHERE topic='ships'",[],|r|r.get::<_,i64>(0)).unwrap(),8);
+    db.execute("UPDATE meta SET value='99' WHERE key='schema_version'",[]).unwrap();
+    assert!(!b.call(&["index","--full"]).status.success());
+    assert_eq!(version(),"99");
+}
+
+#[test]
+fn catchup_preserves_short_choice_and_distinguishes_missing_reply(){
+    let b=Base::new("catchup");
+    b.ok(&["trace","sync"]);
+    let db=Connection::open(b.0.join(".kb/archive-v3.sqlite")).unwrap();
+    for (i,id,body,role,kind,parent) in [
+        (1,"p","Choose a release","user","prompt",""),(2,"options","A early, B late","assistant","final","p"),
+        (3,"a","A","user","prompt",""),(4,"note","intermediate","assistant","progress","a"),
+        (5,"bot","unrelated","automation","automation",""),(6,"q","the other side","quote","quote",""),
+    ]{
+        db.execute("INSERT INTO messages(id,pilot,session,at,role,body,status,kind,ordinal,source,turn_id,parent_id)
+            VALUES(?,'codex','s','2026-01-02T10:00:00',?,?,'complete',?,?,'fixture','',?)",params![id,role,body,kind,i,parent]).unwrap();
+    }
+    let a=b.json(&["catchup","--json","-k","2"]);
+    assert_eq!(a["turns"][0]["message"]["text"],"A");
+    assert_eq!(a["turns"][0]["preceding_context"]["id"],"options");
+    assert_eq!(a["turns"][0]["reply_status"],"unknown");
+    assert_eq!(a["turns"][1]["reply"]["id"],"options");
+    assert_eq!(b.json(&["catchup","--id","options","--full","--json"])["turns"][0]["message"]["text"],"A early, B late");
+    b.ok(&["index"]);
+    assert!(b.ok(&["search","early","--scope","logs"]).contains("options"));
+    for term in ["unrelated","intermediate"]{
+        assert_eq!(b.json(&["search",term,"--scope","logs","--json"])["total"],0);
+    }
+    db.execute("DELETE FROM messages WHERE id='options'",[]).unwrap();
+    assert_eq!(b.json(&["search","early","--scope","logs","--json"])["total"],0);
+    b.ok(&["index"]);
+    assert_eq!(b.db().query_row("SELECT count(*) FROM passage_text WHERE body LIKE '%early%'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    fs::write(b.0.join(".plug-off"),"").unwrap();
+    assert!(!b.call(&["catchup"]).status.success());
+}
+
+#[test]
+fn long_message_spill_and_revoked_pointer(){
+    use sha2::{Digest,Sha256};
+    let b=Base::new("spill");
+    let text=format!("startword {} centerword {} endword","x ".repeat(1350),"y ".repeat(1200));
+    let hash=hex::encode(Sha256::digest(text.as_bytes()));
+    fs::create_dir(b.0.join("logs/粘贴")).unwrap();
+    let file=b.0.join(format!("logs/粘贴/{}.txt",&hash[..12]));
+    fs::write(&file,&text).unwrap();
+    fs::write(b.0.join("logs/2026-02-01.md"),format!("## 00:00 · codex · 主人\n\nshort preview\n_(长文本全文见 `粘贴/{}.txt`)_\n## 00:00 · codex · 主人\n\nanother\n",&hash[..12])).unwrap();
+    b.ok(&["index"]);
+    for q in ["startword","centerword","endword"]{
+        let hit=b.json(&["search",q,"--scope","logs","--json"]);
+        assert!(hit["rows"][0]["pos"].as_str().unwrap().ends_with(&format!("{}.txt",&hash[..12])));
+    }
+    fs::write(b.0.join("plug.yaml"),"shape_version: 2\nlogs: logs\nexclude: ['logs/粘贴/**']\n").unwrap();
+    b.ok(&["index","--full"]);
+    assert_eq!(b.json(&["search","centerword","--scope","logs","--json"])["total"],0);
+}
+
+#[test]
+fn memory_comparison_is_read_only_and_candidate_is_not_a_pointer(){
+    let b=Base::new("memory");
+    let c=b.0.join("client");fs::create_dir(&c).unwrap();
+    fs::write(c.join("one.md"),"client copy").unwrap();
+    fs::write(b.0.join("self/memory/one.md"),"shared body").unwrap();
+    fs::write(b.0.join("self/memory/two.md"),"---\nstatus: pending\n---\nnew text\n").unwrap();
+    let report=b.json(&["memory","--compare","client","--pointers"]);
+    assert_eq!(report["counts"]["diverged"],1);
+    assert_eq!(report["counts"]["shared_only"],1);
+    let refs=fs::read_to_string(b.0.join(".kb/memory-pointers.json")).unwrap();
+    assert!(refs.contains("one.md") && !refs.contains("two.md") && !refs.contains("shared body"));
+    assert_eq!(fs::read_to_string(c.join("one.md")).unwrap(),"client copy");
+    assert_eq!(fs::read_to_string(b.0.join("self/memory/one.md")).unwrap(),"shared body");
+}

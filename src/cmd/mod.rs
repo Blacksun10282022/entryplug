@@ -7,3 +7,4 @@ pub mod review;
 pub mod status;
 pub mod catchup;
 pub mod memory;
+pub mod new;

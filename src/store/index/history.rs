@@ -27,19 +27,21 @@ fn message_chunks(file:&str, doc:&str, title:&str, date:&str, series:&str, kind:
     out
 }
 
-fn unwrap_spill(text:&str, log:&Path)->Option<String>{
+fn unwrap_spill(cfg:&Config,text:&str, log:&Path)->Option<(String,String)>{
     static SPILL:OnceLock<Regex>=OnceLock::new();
     let re=SPILL.get_or_init(||Regex::new(r"(?m)^_\(长文本全文见 .粘贴/([a-f0-9]{12})\.txt.\)_\s*$").unwrap());
     let hash=re.captures(text)?.get(1)?.as_str();
+    let locator=format!("logs/粘贴/{hash}.txt");
+    if cfg.is_excluded(&locator){return None;}
     let dir=log.parent()?.join("粘贴");
     let file=dir.join(format!("{hash}.txt"));
     if dir.is_symlink() || file.is_symlink(){return None;}
     let body=fs::read_to_string(file).ok()?;
     let lf=body.replace("\r\n","\n");
-    (util::sha256_hex(body.as_bytes()).starts_with(hash) || util::sha256_hex(lf.as_bytes()).starts_with(hash)).then_some(body)
+    (util::sha256_hex(body.as_bytes()).starts_with(hash) || util::sha256_hex(lf.as_bytes()).starts_with(hash)).then_some((body,locator))
 }
 
-pub(super) fn legacy(wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow>{
+pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow>{
     static HEADER:OnceLock<Regex>=OnceLock::new();
     let re=HEADER.get_or_init(|| Regex::new(r"(?m)^## (\d\d:\d\d) · (claude-code|codex|antigravity) · ([^\r\n]+)").unwrap());
     let heads:Vec<_>=re.captures_iter(text).collect();
@@ -53,20 +55,19 @@ pub(super) fn legacy(wf:&WalkFile,text:&str,date:&str)->Vec<ChunkRow>{
         cursor=start;
         let raw=text[start..end].trim();
         if raw.is_empty(){continue;}
-        let spill=unwrap_spill(raw,&wf.path);
-        let raw=spill.as_deref().unwrap_or(raw);
+        let spill=unwrap_spill(cfg,raw,&wf.path);
+        let raw=spill.as_ref().map_or(raw,|(text,_)|text.as_str());
         let raw=raw.strip_prefix("<USER_REQUEST>").and_then(|x|x.split_once("</USER_REQUEST>")).map(|(v,_)|v.trim()).unwrap_or(raw);
         let automated=raw.starts_with("Another Claude session sent a message:") ||
             raw.starts_with("[Request interrupted") || raw.starts_with("<command-") || raw.starts_with("Base directory for this skill:") ||
-            (raw.starts_with('[')&&["定时","我自己设的","scheduled","check-in"].iter().any(|w|raw.chars().take(64).collect::<String>().contains(w)));
+            (raw.starts_with('[')&&["定时","我自己设的","scheduled","check-in","一次性","到点"].iter().any(|w|raw.chars().take(64).collect::<String>().contains(w)));
         let role=if automated {"automation"} else if &cap[3]=="主人" {"reported-user"} else {"reported-assistant"};
         let kind=if automated {"log:legacy"} else {"log"};
         let title=format!("{} {} · {} · {} [legacy]",date,&cap[1],&cap[2],role);
         let doc=format!("{}@{}",date,line);
         let (body,_)=mask_sensitive(raw);
         let mut chunks=message_chunks(&wf.rel,&doc,&title,date,&cap[2],kind,&body,line+2);
-        if spill.is_some(){
-            let locator=format!("logs/粘贴/{}.txt",&util::sha256_hex(raw.as_bytes())[..12]);
+        if let Some((_,locator))=spill{
             for c in &mut chunks { c.lstart=line; c.lend=line+1; c.pos=locator.clone(); }
         }
         result.extend(chunks);

@@ -88,7 +88,7 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
         return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: wf.tool.clone(), doc: d.id, chunks, record, edges });
     }
     if wf.area == "log" {
-        chunks=history::legacy(wf, &text, &infer_date(&wf.rel));
+        chunks=history::legacy(cfg,wf, &text, &infer_date(&wf.rel));
         return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: String::new(), doc: stem, chunks, record, edges });
     }
 

@@ -124,6 +124,15 @@ fn validate_target(target: &Path) -> Result<(), String> {
         return Err("target path cannot be empty".into());
     }
     let shown = util::posix_str(target);
+    for part in target.ancestors().filter(|p| !p.as_os_str().is_empty()){
+        if let Ok(m)=fs::symlink_metadata(part) {
+            #[cfg(windows)]
+            let link={use std::os::windows::fs::MetadataExt; m.file_attributes()&0x400!=0};
+            #[cfg(not(windows))]
+            let link=m.is_symlink();
+            if link{return Err("refusing symlink path".into());}
+        }
+    }
     if matches!(target.components().next_back(), Some(Component::ParentDir)) {
         return Err(format!("refusing parent directory path '{}'", shown));
     }
@@ -724,8 +733,11 @@ fn scaffold(target: &Path, profile: Profile) -> Result<(), String> {
     fs::create_dir_all(target)
         .map_err(|e| format!("cannot create '{}': {}", util::posix_str(target), e))?;
     for (rel, content) in workspace_files(profile, util::today()) {
-        util::write_lf(&target.join(&rel), &content)
-            .map_err(|e| format!("failed to write '{}': {}", rel, e))?;
+        use std::io::Write;
+        let path=target.join(&rel);
+        fs::create_dir_all(path.parent().unwrap()).map_err(|e|e.to_string())?;
+        fs::File::create_new(path).and_then(|mut f|f.write_all(content.replace("\r\n","\n").as_bytes()))
+            .map_err(|e|format!("failed to create {rel}: {e}"))?;
     }
     Ok(())
 }
@@ -959,7 +971,7 @@ mod tests {
             assert!(cfg.is_excluded("self/facts/private/README.md"));
 
             let canary = ws.join("self/facts/private/canary.md");
-            util::write_lf(&canary, "# Private note\n\nUNINDEXED_PRIVATE_CANARY_TOKEN\n").unwrap();
+            util::write_lf(&canary, "# Private note\n\nUNINDEXEDPRIVATEZ89CANARYTOKEN41\n").unwrap();
             let walked: Vec<String> = config::walk(&cfg).into_iter().map(|w| w.rel).collect();
             assert!(!walked.iter().any(|r| r.contains("private") || r.contains("local-env")));
 
@@ -982,10 +994,13 @@ mod tests {
 
             let res = search::search(
                 &cfg,
-                &SearchOpts { queries: vec!["UNINDEXED_PRIVATE_CANARY_TOKEN".into()], scope: "all".into(), check_stale: false, ..Default::default() },
+                &SearchOpts { queries: vec!["UNINDEXEDPRIVATEZ89CANARYTOKEN41".into()], scope: "all".into(), check_stale: false, ..Default::default() },
             )
             .expect("search excluded canary");
             assert_eq!(res.total, 0, "{} leaked excluded private fact", profile.name());
+            let conn=crate::store::open_ro(&cfg.index_path()).unwrap();
+            let count:i64=conn.query_row("SELECT count(*) FROM passage_text WHERE body LIKE '%UNINDEXEDPRIVATEZ89CANARYTOKEN41%'",[],|r|r.get(0)).unwrap();
+            assert_eq!(count,0);
         }
         let _ = fs::remove_dir_all(&base);
     }

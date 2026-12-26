@@ -40,6 +40,7 @@ fn main() {
     }
 
     let code = match verb {
+        "new"=>cmd::new::run(rest),
         "outbound" => gates::run_pretool(),
         "gate" => match rest.first().map(String::as_str) {
             Some("pretool") | Some("outbound") => gates::run_pretool(), Some("posttool") => gates::run_posttool(),

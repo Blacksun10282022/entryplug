@@ -1,3 +1,4 @@
+plug new <path> [--profile basic|developer|personal]
 plug index [--full] [--books]
 plug search <q...> [--mode lexical|vector|hybrid] [--scope tools|corpus|books|logs|memory|all] [--tool T] [--kind K] [--date-from D] [--date-to D] [--series S] [--view compact|spine] [-k N] [--per-doc N] [--history] [--no-stale] [--json]
 plug mcp

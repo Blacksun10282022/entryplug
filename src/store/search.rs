@@ -24,7 +24,7 @@ fn load_aliases(con: &Connection) -> HashMap<String, Vec<String>> { con.query_ro
 
 // Check freshness and revocations in one walk. The index is never mutated during search.
 fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
-    let mut live: HashMap<_,_> = crate::config::walk(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
+    let mut live: HashMap<_,_> = store::index::walk_indexable(cfg).into_iter().map(|f| (f.rel.clone(), f)).collect();
     let mut stmt = con.prepare("SELECT file,mtime_ns,size,sha1 FROM files WHERE area!='archive'")?;
     let mut rows = stmt.query([])?;
     let mut hidden = HashSet::new();
@@ -39,8 +39,7 @@ fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<Str
         hidden.insert(file);
     }
     let changes = hidden.len() + live.len();
-    let stale = if store::SCHEMA_VERSION=="2" && !live.is_empty() { store::index::stale_lag(cfg) }
-        else if !store::is_v2_schema(con) { Some("older schema (needs rebuild)".into()) }
+    let stale = if !store::is_v2_schema(con) { Some("older schema (needs rebuild)".into()) }
         else { (changes>0).then(||format!("{changes} file(s) changed/removed since last index")) };
     Ok((hidden,stale))
 }
