@@ -1,0 +1,58 @@
+# plug.yaml — standalone Entry Plug Base (developer profile). All paths are relative to this file.
+machine: entryplug {version}
+shape_version: 2
+
+self: self
+proposals: proposals
+index: .kb/state.sqlite
+index_md: index.md
+numbers: self/numbers.md
+hooks: .kb/hooks
+pin: .kb/pin.md
+memory: self/memory
+# Add a logs location only when you want automatic local capture at Stop.
+language: English
+outcome_days: 14
+review_interval_days: 7
+
+tools: []
+
+pilots:
+  claude-code: {skills: .claude/skills, user_skills: "~/.claude/skills"}
+  codex: {skills: .agents/skills, user_skills: "~/.agents/skills"}
+  antigravity: {skills: .agents/skills, user_skills: "~/.gemini/config/skills"}
+
+outbound:
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"
+    match: "(?i)\\b(curl|wget|ssh|scp|sendmail|Invoke-WebRequest|Invoke-RestMethod)\\b"
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"
+    match: "(?i)\\bgit\\b(?:\\s+-\\S+(?:\\s+[^-\\s]\\S*)?)*\\s+push\\b"
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"
+    match: "(?im)(?:^|[;&|(]\\s*)gh\\s"
+  - tool: "^(Bash|PowerShell|shell|run_command|send_command_input)$"
+    match: "(?i)\\b(cargo\\s+publish|npm\\s+publish|pnpm\\s+publish|twine\\s+upload|docker\\s+push|kubectl\\s+(?:apply|delete|rollout)|terraform\\s+(?:apply|destroy)|helm\\s+(?:install|upgrade|uninstall))\\b"
+  - tool: "^Artifact$"
+  - tool: "(?i)^mcp__.*(send|post|submit|pay|email|message|publish)"
+
+protected:
+  - self/RULES.md
+  - "self/facts/**"
+  - self/style.md
+  - "tools/**"
+  - plug.yaml
+unprotected:
+  - "**/corpus/**"
+  - "work/**"
+  - "workshop/**"
+
+# Visibility switch only: excluded files stay out of .kb/state.sqlite and MCP search,
+# while remaining protected from pilot edits under self/facts/**.
+exclude:
+  - "self/facts/**"
+  - "self/memory/private/**"
+
+prompt_hints:
+  - id: deploy-guard
+    pattern: "(?i)\\b(deploy|migration|rollback|cutover|outage)\\b"
+    hint: "Check self/RULES.md (J1-J4) and prior self/records/ before recommending a rollout or migration."
+    cooldown_hours: 3.0

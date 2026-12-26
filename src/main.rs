@@ -40,7 +40,7 @@ fn main() {
     }
 
     let code = match verb {
-        "new"=>cmd::new::run(rest),
+        "init" if rest.first().is_some_and(|s|!s.starts_with('-'))=>cmd::starter::run(rest),
         "outbound" => gates::run_pretool(),
         "gate" => match rest.first().map(String::as_str) {
             Some("pretool") | Some("outbound") => gates::run_pretool(), Some("posttool") => gates::run_posttool(),
@@ -56,12 +56,11 @@ fn main() {
         _ => {
             let loaded = root_arg.as_deref().map_or_else(|| config::load_from_hint(None), |s| config::load(Path::new(s)));
             let cfg = match loaded { Ok(c) => c, Err(e) => { eprintln!("plug: {}", e); process::exit(1); } };
-            if cfg.plug_off() && matches!(verb,"related"|"catchup"|"memory"|"search"|"vectors"|"trace"|"review"|"eval") {
+            if cfg.plug_off() && matches!(verb,"catchup"|"memory"|"search"|"vectors"|"trace"|"review"|"eval") {
                 eprintln!("plug is out; local retrieval and capture are disabled");process::exit(1);
             }
             match verb {
                 "doctor"=>cmd::doctor::run(&cfg,rest),
-                "related"=>cmd::related::run(&cfg,rest),
                 "catchup"=>cmd::catchup::run(&cfg,rest),
                 "memory"=>cmd::memory::run(&cfg,rest),
                 "handoff" => gates::pin::resolve(&cfg,rest),

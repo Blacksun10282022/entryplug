@@ -1,0 +1,24 @@
+# Rebuilt index, hook stamps, and mirrored pilot skills
+.kb/
+.claude/skills/
+.agents/skills/
+
+# Temporary soft-gate bypass (never commit)
+.plug-off
+
+# Local private facts (excluded in plug.yaml and ignored by git by default)
+self/facts/private.md
+self/facts/private/*
+!self/facts/private/README.md
+self/facts/local-env.md
+self/facts/credentials-notes.md
+
+# Local secrets and environment files
+.env
+.env.*
+*.pem
+*.key
+
+self/memory/private/
+self/facts/*
+!self/facts/stack.md

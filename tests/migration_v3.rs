@@ -121,3 +121,34 @@ fn memory_comparison_is_read_only_and_candidate_is_not_a_pointer(){
     assert_eq!(fs::read_to_string(c.join("one.md")).unwrap(),"client copy");
     assert_eq!(fs::read_to_string(b.0.join("self/memory/one.md")).unwrap(),"shared body");
 }
+
+#[test]
+fn init_from_scratch_keeps_private_facts_out_and_no_hooks_until_requested(){
+    let b=Base::new("starter");
+    b.ok(&["init","new"]);
+    let p=b.0.join("new");
+    assert!(!p.join(".git").exists()&&!p.join(".kb").exists()&&!p.join(".mcp.json").exists());
+    let rules=fs::read(p.join("self/RULES.md")).unwrap();
+    assert!(!b.call(&["init","new"]).status.success());
+    assert_eq!(fs::read(p.join("self/RULES.md")).unwrap(),rules);
+    fs::write(p.join("self/facts/private.md"),"canaryhiddenx9515").unwrap();
+    b.ok(&["--root","new","index"]);
+    assert_eq!(b.json(&["--root","new","search","canaryhiddenx9515","--json"])["total"],0);
+    assert!(b.json(&["--root","new","search","deployment","--json"])["rows"].as_array().unwrap().iter().any(|r|r["file"].as_str().unwrap().contains("records/")));
+    b.ok(&["--root","new","check","--no-expire","--no-numbers"]);
+}
+#[test]
+fn identical_daily_export_is_hidden_when_native_evidence_exists(){
+    let b=Base::new("native");
+    b.ok(&["trace","sync"]);
+    fs::write(b.0.join("logs/2026-01-02.md"),"## 10:00 · codex · 主人\n\nnamelesssample\n").unwrap();
+    let db=Connection::open(b.0.join(".kb/archive-v3.sqlite")).unwrap();
+    db.execute("INSERT INTO messages VALUES ('id','codex','one','2026-01-02T10:00:23','user','namelesssample','complete','prompt',1,'fixture','','')",[]).unwrap();
+    b.ok(&["index"]);
+    let hit=||b.json(&["search","namelesssample","--scope","logs","--json"]);
+    assert_eq!(hit()["rows"][0]["file"],"archive-v3/id.md");
+    assert_eq!(hit()["rows"].as_array().unwrap().len(),1);
+    db.execute("DELETE FROM messages",[]).unwrap();
+    b.ok(&["index"]);
+    assert_eq!(hit()["rows"][0]["file"],"logs/2026-01-02.md");
+}
