@@ -53,11 +53,10 @@ fn ratchet_production_src_loc_with_recovery_budget() {
     collect_rs(&repo_root().join("src"), &mut files);
     // D107. Enforce separate budgets, including all Rust in src (even inline
     // test fixtures). New modules count toward core until explicitly assigned.
-    // The shared-hook and installation preflight checks use 2957 core lines.
-    // Deduplicating review fixtures transfers 35 lines of headroom to
-    // late ancestry repair without raising the overall cap.
-    let budgets=[("core",2960),("pilots/trace",975),("store/index",700),("store/search",700),
-        ("cmd/doctor",410),("cmd/review",2365),("cmd/starter",140),
+    // Deduplicating review fixtures freed room for 35 lines of trace ancestry
+    // repair and 10 lines of Git hook ownership checks within the overall cap.
+    let budgets=[("core",2970),("pilots/trace",975),("store/index",700),("store/search",700),
+        ("cmd/doctor",410),("cmd/review",2355),("cmd/starter",140),
         ("store/journal",1000),("gates",440)];
     let mut counts=std::collections::BTreeMap::new();
     for p in files {
