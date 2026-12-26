@@ -50,9 +50,7 @@ fn check_base(cfg: &Config) -> (bool, String) {
     (true, format!("{}/ ({})", cfg.self_rel, p.join(" · ")))
 }
 
-fn check_atfield(cfg: &Config) -> (bool, String) {
-    let hook = pilots::precommit_path(&cfg.root);
-    let pre_ok = pilots::precommit_hook_ok(&hook);
+fn check_atfield(cfg: &Config, hook:&Path, pre_ok:bool) -> (bool, String) {
     let pre_msg = if pre_ok { "pre-commit armed" } else if !hook.exists() { "pre-commit NOT installed" } else { "pre-commit NOT plug init hook" };
     let claude = pilots::audit_pilot(cfg, PilotKind::ClaudeCode);
     let has_other = cfg.root.join(".codex/hooks.json").is_file() || cfg.root.join(pilots::AGY_PLUGIN).join("hooks.json").is_file();
@@ -66,8 +64,7 @@ fn check_atfield(cfg: &Config) -> (bool, String) {
 
 fn check_worktree(cfg: &Config) -> (bool, String) {
     let mut args = vec!["-c", "core.quotePath=false", "status", "--porcelain", "-z", "--untracked-files=no", "--", "plug.yaml", "self/RULES.md", "self/style.md", "self/facts", "tools"];
-    let extra: Vec<String> = cfg.protect.iter().filter(|p| !p.contains('*')).cloned().collect();
-    args.extend(extra.iter().map(String::as_str));
+    args.extend(cfg.protect.iter().filter(|p| !p.contains('*')).map(String::as_str));
     let Some(raw) = util::git_ro(&cfg.root, &args) else { return (true, "not a git repo".into()) };
     if raw.trim().is_empty() { return (true, "clean (protected paths match HEAD)".into()); }
     let (policy, _) = cfg.head_policy();
@@ -91,9 +88,10 @@ fn check_sortie(cfg: &Config) -> (bool, String) {
 pub fn build_report(cfg: &Config) -> StatusReport {
     let (io, im, iu) = check_index(cfg);
     let hook = pilots::precommit_path(&cfg.root);
+    let pre_ok = pilots::precommit_hook_ok(&hook);
     let berserk = if std::env::var("KB_APPROVE").ok().as_deref() == Some("1") { (false, "DISARMED (KB_APPROVE=1)".into()) }
         else if !hook.exists() { (false, "no pre-commit hook".into()) }
-        else if !pilots::precommit_hook_ok(&hook) { (false, "pre-commit hook is not plug init's".into()) } else { (true, "armed".into()) };
+        else if !pre_ok { (false, "pre-commit hook is not plug init's".into()) } else { (true, "armed".into()) };
     let eq = {
         let names: Vec<&str> = cfg.tools.iter().map(|t| t.name.as_str()).collect();
         let gone: Vec<&str> = cfg.tools.iter().filter(|t| !t.dir.is_dir()).map(|t| t.name.as_str()).collect();
@@ -104,7 +102,7 @@ pub fn build_report(cfg: &Config) -> StatusReport {
     };
     let layers = vec![
         layer("index", "LCL pressure", (io, im)), layer("base", "A10 nerve link", check_base(cfg)),
-        layer("at-field", "AT-Field", check_atfield(cfg)), layer("berserk", "Berserk lock", berserk),
+        layer("at-field", "AT-Field", check_atfield(cfg,&hook,pre_ok)), layer("berserk", "Berserk lock", berserk),
         layer("sortie", "Sortie lock", check_sortie(cfg)), layer("worktree", "Worktree", check_worktree(cfg)), layer("equipment", "Equipment bay", eq),
     ];
     let bad: Vec<&LayerStatus> = layers.iter().filter(|l| !l.ok).collect();
