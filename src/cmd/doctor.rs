@@ -102,13 +102,15 @@ fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> r
             _=>unchecked+=1,
         }
     }
-    let sql=if books { "SELECT file,sha1 FROM files" } else { "SELECT file,sha1 FROM files WHERE area!='archive'" };
+    let sql=if books { "SELECT file,sha1,sub FROM files" } else { "SELECT file,sha1,sub FROM files WHERE area!='archive'" };
     let mut stmt=db.prepare(sql)?;
-    let mut expected=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
+    let mut expected=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,(r.get::<_,String>(1)?,r.get::<_,String>(2)?))))?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
     let (disk,indexed)=(files.len(),expected.len());
     let (mut absent,mut changed,mut unreadable)=(0,0,0);
+    let spills=store::index::stale_spills(cfg,db)?;
     for file in files {
-        let Some(hash)=expected.remove(&file.rel) else { absent+=1; continue; };
+        let Some((hash,sub))=expected.remove(&file.rel) else { absent+=1; continue; };
+        if file.area=="log" && (sub.trim_end_matches('?')!=file.sub || spills.contains(&file.rel)) {changed+=1;continue;}
         match digest(&file.path) { Ok(raw)=>changed+=usize::from(raw!=hash), Err(_)=>unreadable+=1 }
     }
     let corrupt=!store::is_v2_schema(db) || actual!=searchable || actual!=passages || missing+unsearchable>0;
@@ -288,8 +290,10 @@ pub fn run(cfg:&Config,args:&[String]) -> i32 {
     let mut checks=Vec::new();
     let db=database(&cfg.index_path());
     add_index(cfg,db.as_ref(),false,&mut checks);
-    if !cfg.books.is_empty() || cfg.books_index_path().is_file() {
+    if !cfg.books.is_empty() {
         add_index(cfg,database(&cfg.books_index_path()).as_ref(),true,&mut checks);
+    } else if cfg.books_index_path().is_file() {
+        checks.push(check("books_inactive","Detached book cache",NA,&[],"Book search is disabled. The old local cache remains on disk."));
     }
     let pilots=traces(cfg);
     setup(cfg,&pilots,&mut checks);

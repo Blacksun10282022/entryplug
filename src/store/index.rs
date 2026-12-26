@@ -1,4 +1,5 @@
 mod history;
+pub(crate) use history::{spill,stale_spills};
 use crate::config::{self, Config, WalkFile};
 use crate::domain::{entries, quotes, shapes, tokenize};
 use crate::store;
@@ -88,8 +89,11 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
         return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: wf.tool.clone(), doc: d.id, chunks, record, edges });
     }
     if wf.area == "log" {
-        chunks=history::legacy(cfg,wf, &text, &infer_date(&wf.rel));
-        return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub: wf.sub.clone(), tool: String::new(), doc: stem, chunks, record, edges });
+        let (chunks,retry)=history::legacy(cfg,wf,&text,&infer_date(&wf.rel));
+        // A missing dependency needs another attempt even if the parent never changes.
+        // "?" cannot occur in the hash of the log mount. It does not hide sibling turns.
+        let sub=if retry {format!("{}?",wf.sub)} else {wf.sub.clone()};
+        return Some(PreparedFile { file: wf.rel.clone(), sha1, mtime_ns, size, area: wf.area.clone(), sub, tool: String::new(), doc: stem, chunks, record, edges });
     }
 
     let p = shapes::parse_file(&text, &wf.area);
@@ -255,9 +259,9 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
             DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS log_identity; DROP TABLE IF EXISTS edges; DROP TABLE IF EXISTS records; DROP TABLE IF EXISTS meta;").map_err(|e|e.to_string())?;
     }
     store::init_schema(&tx,st_tbl,!need_full)?;
-    let existing: HashMap<String, (i64, i64)> = if need_full { HashMap::new() } else {
-        let mut st = tx.prepare("SELECT file, mtime_ns, size FROM files WHERE area!='archive'").map_err(|e| e.to_string())?;
-        let r = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let existing: HashMap<String, (i64, i64, String)> = if need_full { HashMap::new() } else {
+        let mut st = tx.prepare("SELECT file, mtime_ns, size, sub FROM files WHERE area!='archive'").map_err(|e| e.to_string())?;
+        let r = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?,r.get(3)?)))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
         r
     };
     let live: HashSet<String> = files.iter().map(|f| f.rel.clone()).collect();
@@ -268,10 +272,11 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     let stamp=util::sha256_hex(policies.as_bytes());
     let prior=tx.query_row("SELECT COALESCE((SELECT value FROM meta WHERE key='projection_policy'),'')",[],|r|r.get::<_,String>(0))
         .map_err(|e|e.to_string())?;
+    let stale=stale_spills(cfg,&tx).map_err(|e|e.to_string())?;
     let (mut to_parse, mut skipped) = (Vec::new(), 0);
     for wf in files {
         let recheck=(prior!=stamp && matches!(wf.area.as_str(),"proposal"|"log")) || (prior.is_empty() && wf.area=="record");
-        if !recheck && existing.get(&wf.rel)==Some(&(wf.mtime_ns,wf.size)) {skipped+=1;} else {to_parse.push(wf);}
+        if !recheck && !stale.contains(&wf.rel) && existing.get(&wf.rel).is_some_and(|(m,n,sub)|(*m,*n)==(wf.mtime_ns,wf.size) && *sub==wf.sub) {skipped+=1;} else {to_parse.push(wf);}
     }
     tx.execute("INSERT OR REPLACE INTO meta VALUES('projection_policy',?)",[stamp]).map_err(|e|e.to_string())?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)).build().map_err(|e| e.to_string())?;
@@ -331,7 +336,7 @@ pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<Build
     }
     let aj: BTreeMap<String, Vec<String>> = amap.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
     con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('aliases', ?1)", [serde_json::to_string(&aj).unwrap_or_else(|_| "{}".into())]).map_err(|e| e.to_string())?;
-    let (bi, bc) = if !cfg.books.is_empty() && (include_books_full || !cfg.books_index_path().exists() || !full) {
+    let (bi, bc) = if !cfg.books.is_empty() {
         let (_, i, _, _, _, c) = sync_db(cfg, &cfg.books_index_path(), config::walk_books(cfg), &HashSet::new(), false, include_books_full)?; (i, c)
     } else { (0, 0) };
     write_index_md(cfg, &con)?; write_playbooks_indices(cfg)?; mirror_skills(cfg)?;
@@ -551,15 +556,6 @@ pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
 pub fn stale_lag(cfg: &Config) -> Option<String> {
     let con = store::open_ro(&cfg.index_path()).ok()?;
     if !store::is_v2_schema(&con) { return Some("older schema (needs rebuild)".into()); }
-    let mut st = con.prepare("SELECT file, mtime_ns, size, sha1 FROM files WHERE area!='archive'").ok()?;
-    let idx: HashMap<String, (i64, i64, String)> = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).ok()?.filter_map(Result::ok).collect();
-    let live = walk_indexable(cfg);
-    let seen: HashSet<&str> = live.iter().map(|w| w.rel.as_str()).collect();
-    let changed = live.iter().filter(|wf| match idx.get(&wf.rel) {
-        Some((om, os, _)) if *om == wf.mtime_ns && *os == wf.size => false,
-        Some((_, _, osha)) => fs::read(&wf.path).map(|b| util::sha1_hex(&b) != *osha).unwrap_or(true),
-        None => true,
-    }).count();
-    let removed = idx.keys().filter(|k| !seen.contains(k.as_str())).count();
-    (changed + removed > 0).then(|| format!("{} file(s) changed/removed since last index", changed + removed))
+    if !stale_spills(cfg,&con).is_ok_and(|stale|stale.is_empty()) {return Some("legacy attachment changed or unavailable".into());}
+    store::search::source_state(cfg,&con).ok()?.1
 }

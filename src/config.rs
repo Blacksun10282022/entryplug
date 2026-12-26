@@ -296,11 +296,13 @@ pub fn walk(cfg: &Config) -> Vec<WalkFile> {
     }
     for c in &cfg.corpus { collect_dir(&cfg.root.join(&c.path), true, &["md", "txt"], &mut buf); push_buf(&mut out, &mut buf, "corpus", &c.sub, &c.tool, None); }
     if let Some(ldir) = cfg.logs_dir() {
+        // The same virtual logs/ path can refer to a different mounted source.
+        let mount=util::sha256_hex(util::posix_str(&ldir).as_bytes());
         collect_dir(&ldir, false, &["md"], &mut buf);
         for (p, mtime_ns, size) in buf.drain(..) {
             if let Some(rel) = p.file_name().and_then(|s| s.to_str()).filter(|n| n.len() == 13 && n.as_bytes()[4] == b'-' && n.as_bytes()[7] == b'-').map(|n| format!("logs/{}", n)) {
                 if cfg.is_excluded(&rel) || cfg.is_excluded(&cfg.rel(&p)){continue;}
-                out.push(WalkFile { path: p, rel, area: "log".into(), sub: "logs".into(), tool: String::new(), mtime_ns, size });
+                out.push(WalkFile { path: p, rel, area: "log".into(), sub: mount.clone(), tool: String::new(), mtime_ns, size });
             }
         }
     }
