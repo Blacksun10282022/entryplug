@@ -18,23 +18,15 @@ fn anchor(f:&mut File,end:u64)->std::io::Result<String>{
     Ok(util::sha256_hex(&buf))
 }
 
-// Large tool outputs, API request dumps, and binary media are common. Skip their
-// tails in the reader. Never load a whole file, even if its last line is broken.
-fn disposable(pilot:&str,b:&[u8])->bool{
+// Only Codex has disposable payloads whose tails cannot change project identity.
+fn disposable_codex(b:&[u8])->bool{
     let Ok(s)=std::str::from_utf8(b.get(..b.len().min(512)).unwrap_or(b)) else{return false};
     let s=s.trim_start();
-    match pilot{
-        "claude-code"=>s.starts_with(r#"{"type":"api-"#) || s.starts_with(r#"{"type":"file-history-"#)
-            || s.starts_with(r#"{"type":"data-flow-"#) || s.starts_with(r#"{"type":"progress""#)
-            || s.starts_with(r#"{"type":"queue-operation""#)
-            || (s.starts_with(r#"{"parentUuid":"#) && s.contains(r#","attachment":{"#) && !s.contains(r#""message":{"#)),
-        "codex"=>s.contains(r#""type":"compacted","payload":{"#) || s.split_once(r#""payload":{"type":""#).is_some_and(|(_,t)|{
-            ["reasoning\"","function_call\"","function_call_output\"","custom_tool_call","token_count\"",
-             "item_completed\"","item_started\"","web_search_call\"","image_generation_call\"","mcp_tool_call","exec_command_"]
-            .iter().any(|p|t.starts_with(p))
-        }),
-        _=>false
-    }
+    s.contains(r#""type":"compacted","payload":{"#) || s.split_once(r#""payload":{"type":""#).is_some_and(|(_,t)|{
+        ["reasoning\"","function_call\"","function_call_output\"","custom_tool_call","token_count\"",
+         "item_completed\"","item_started\"","web_search_call\"","image_generation_call\"","mcp_tool_call","exec_command_"]
+        .iter().any(|p|t.starts_with(p))
+    })
 }
 
 enum Record { Json(Value), Skip, Malformed, Incomplete, End }
@@ -42,10 +34,9 @@ fn next(reader:&mut impl BufRead, pilot:&str, buf:&mut Vec<u8>)->std::io::Result
     buf.clear();
     let mut n=Read::by_ref(reader).take(PREFIX).read_until(b'\n',buf)? as u64;
     if n==0{return Ok((Record::End,0))}
-    // A progress envelope can change workspace or session even though it
-    // contributes no message. Preserve those headers before filtering content.
-    let skip=disposable(pilot,buf) && !(pilot=="claude-code" &&
-        (buf.windows(5).any(|x|x==b"\"cwd\"") || buf.windows(11).any(|x|x==b"\"sessionId\"")));
+    // Claude scope keys can be escaped or follow a large progress payload.
+    // Parse the complete bounded row or revoke trust on a malformed/oversize row.
+    let skip=pilot=="codex" && disposable_codex(buf);
     if buf.last()!=Some(&b'\n') && !skip {
         n+=Read::by_ref(reader).take(MAX_LINE-PREFIX).read_until(b'\n',buf)? as u64;
     }
@@ -75,7 +66,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     let length=meta.len();
     let stamp=format!("{:?}",meta.modified().ok());
     // Do not share a cursor with older readers that assume a saved offset implies trust.
-    let version=if pilot=="claude-code" {"v3.3"}else{"v3.1"};
+    let version=if pilot=="claude-code" {"v3.4"}else{"v3.1"};
     let key=util::sha256_hex(format!("{version}\0{root}\0{pilot}\0{}",util::posix_str(path)).as_bytes());
     let mut c=a.cursor(&key)?;
     let mismatch=known.is_some_and(|id|safe_id(id)!=c.session);
@@ -126,6 +117,9 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             trusted=true;
         }
         if pilot=="claude-code" {
+            // A sidechain belongs to a separate conversation. Its scope cannot
+            // grant access to the parent stream or replace the parent's turn.
+            if parse::is_child(&v){a.coverage.children+=1;continue}
             let id=parse::field(&v,"sessionId");
             let switched=!id.is_empty() && safe_id(id)!=c.session;
             // A lossy slug only selects a candidate. A foreign row revokes

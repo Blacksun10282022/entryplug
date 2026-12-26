@@ -772,3 +772,71 @@ fn claude_progress_can_revoke_a_project_before_an_implicit_message() {
     assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='foreign'"),0);
     assert_eq!(count(&s,"SELECT count(*) FROM messages"),2);
 }
+
+#[test]
+fn claude_scope_checks_cover_late_and_escaped_headers_across_restart() {
+    let s = Sandbox::new("claude-late");
+    let other = s.home.join("demo_app");
+    let mut names = Vec::new();
+    for (label, headers) in [
+        ("dir", format!(r#""cwd":{}"#, json!(other))),
+        ("session", r#""sessionId":"other""#.into()),
+        ("both", format!(r#""cwd":{},"sessionId":"other""#, json!(other))),
+        ("escaped", format!(r#""c\u0077d":{},"\u0073essionId":"other""#, json!(other))),
+    ] {
+        for n in [8, 5000] {
+            let name = format!("{label}{n}");
+            let path = s.claude(&name);
+            append(&path, &[json!({"type":"user","uuid":"start","sessionId":name,"cwd":s.root,
+                "timestamp":TS,"message":{"content":"start"}})]);
+            // Keep type first. A map sorted by key would exercise a different read path.
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, r#"{{"type":"progress","data":"{}",{headers}}}"#, "x".repeat(n)).unwrap();
+            names.push(name);
+        }
+    }
+    s.sync();
+    for name in &names {
+        append(&s.claude(name), &[
+            json!({"type":"assistant","uuid":"a","timestamp":TS,"message":{"stop_reason":"end_turn","content":"foreignreply"}}),
+            json!({"type":"user","uuid":"b","timestamp":TS,"message":{"content":"foreignprompt"}}),
+            json!({"type":"user","uuid":"c","timestamp":TS,"cwd":s.root,"sessionId":name,"message":{"content":"back"}}),
+            json!({"type":"assistant","uuid":"d","timestamp":TS,"message":{"stop_reason":"end_turn","content":"homeanswer"}}),
+        ]);
+    }
+    s.sync();
+    assert_eq!(count(&s, "SELECT count(*) FROM messages WHERE body LIKE 'foreign%'"), 0);
+    assert_eq!(count(&s, "SELECT count(*) FROM messages WHERE body='homeanswer' AND kind='final'"), names.len());
+    s.run(&["index"]);
+    let hits = |q| serde_json::from_str::<Value>(&s.run(&["search",q,"--scope","logs","--json"])).unwrap()["total"].clone();
+    assert_eq!(hits("foreignprompt"), 0);
+    assert_eq!(hits("foreignreply"), 0);
+    assert_ne!(hits("homeanswer"), 0);
+}
+
+#[test]
+fn claude_sidechains_neither_grant_workspace_access_nor_replace_the_parent() {
+    let s = Sandbox::new("claude-child");
+    let child = json!({"type":"user","isSidechain":true,"sessionId":"child","cwd":s.root,
+        "timestamp":TS,"uuid":"child","message":{"content":"childprompt"}});
+    let parent = s.claude("parent");
+    let outside = s.claude("outside");
+    append(&parent, &[
+        json!({"type":"user","sessionId":"parent","uuid":"p","cwd":s.root,"timestamp":TS,"message":{"content":"ask"}}),
+        child.clone(),
+    ]);
+    append(&outside, &[
+        json!({"type":"user","sessionId":"outside","cwd":s.home,"timestamp":TS,"message":{"content":"other"}}),
+        child,
+    ]);
+    s.sync();
+    append(&parent, &[json!({"type":"assistant","sessionId":"parent","uuid":"a","parentUuid":"p",
+        "timestamp":TS,"message":{"stop_reason":"end_turn","content":"answer"}})]);
+    append(&outside, &[json!({"type":"user","timestamp":TS,"message":{"content":"implicit"}})]);
+    s.sync();
+    assert_eq!(count(&s, "SELECT count(*) FROM messages"), 2);
+    let turns = s.turns();
+    assert_eq!(turns.as_array().unwrap().len(), 1);
+    assert_eq!(turns[0]["message"]["text"], "ask");
+    assert_eq!(turns[0]["reply"]["text"], "answer");
+}
