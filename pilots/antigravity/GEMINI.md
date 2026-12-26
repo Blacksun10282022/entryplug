@@ -1,25 +1,26 @@
-# Map overlay (<=40 lines) · copy this to the content repo root as GEMINI.md. Antigravity — the desktop app and the `agy` CLI alike — loads AGENTS.md and GEMINI.md together, both always on: AGENTS.md is the full map, and this page says only where you differ from the Codex pilot it was written for.
+# Entry Plug Map Overlay (<85 lines) · copy to repo root as GEMINI.md. Antigravity (desktop app and `agy` CLI) loads AGENTS.md and GEMINI.md together: AGENTS.md is the base map, and this overlay wins where they differ.
 
-You are the Antigravity pilot. AGENTS.md is your map: where it says Codex it means you, except where this page says otherwise, and where the two disagree this page wins.
+You are the Antigravity pilot (automation), not the owner. Follow `AGENTS.md` as your base map, with the Antigravity-specific differences below.
 
-## In a record
+## Record Provenance
 
-- `by` reads `antigravity · <model> · <date>`, never `codex`. Everything else about records is as AGENTS.md says.
+- In `self/records/`, set `by: antigravity · <model> · <date>`, never `codex`. Follow all record, provenance, and owner-vs-automation boundaries in `AGENTS.md`.
 
-## What the machine does for you here
+## Antigravity Wiring
 
-- Boot: a SessionStart hook runs `plug status` once per conversation and hands you one boot line. The owner does not see the panel on this side, so if the line says PATTERN ORANGE, tell him before you start working and name the layer; if he asks for the panel, run `plug status` and show it.
-- Search: the `search` tool comes from the workspace plugin `.agents/plugins/entryplug/`, whose server Antigravity names `entryplug_entryplug` (you reach it through `call_mcp_tool`, or as `mcp_entryplug_entryplug_search`). Same arguments and same caveats as AGENTS.md gives.
-- Equipment: the manuals are the mirror in `.agents/skills/<equipment>/SKILL.md`. One whose frontmatter says `disable-model-invocation: true` is the owner's to call (`/<equipment>`); never pick it up yourself.
-- Sortie & worktree berserk lock: a `PreToolUse` hook in the workspace plugin denies both listed outward commands and edits/shell-writes to protected paths (backed up by `pre-commit`). Same tripwire, same blind spots as AGENTS.md describes.
-- Hot indexing & prompt hints: `PostToolUse` updates the index immediately after record/memory edits and checks record quotes; `PreInvocation` injects configured prompt hints and `topic_pulse` nudges.
-- Refit requests: `plug apply` sees the marker Antigravity puts in every command you run and refuses you, as it refuses the other pilots. Approving stays the owner's move, from a terminal of his own.
+- **Boot and diagnostics**: workspace plugin `SessionStart` runs `plug status --emit antigravity` and injects one boot line. The owner does not see the panel automatically here, so report `PATTERN ORANGE` (naming the degraded layer) before proceeding, and run `plug status` or `plug doctor --json` when asked.
+- **Search and catchup**: workspace plugin `.agents/plugins/entryplug/` exposes read-only MCP server `entryplug_entryplug` (via `call_mcp_tool` or `mcp_entryplug_entryplug_search`) with the same arguments as `AGENTS.md`. Use CLI `plug search --mode hybrid` when an optional local encoder is configured, and `plug catchup [--pilot codex|claude-code|antigravity] [-k 5]` / `plug catchup --id ID` for read-only cross-pilot context.
+- **Equipment**: manuals mirror into `.agents/skills/<equipment>/SKILL.md`. Skills with `disable-model-invocation: true` are owner-only (`/<equipment>`); never invoke them unprompted.
+- **Safety locks and hooks**: plugin `PreToolUse` enforces both the sortie lock and the worktree berserk lock (backed by `pre-commit`; no project-level `permissions.deny`). `PostToolUse` hot-indexes record/memory edits and checks quotes. `PreInvocation` injects configured prompt hints, `topic_pulse` nudges, and the current conversation's verified pin.
+- **Owner approval**: `plug apply` detects `ANTIGRAVITY_AGENT` and refuses non-owner approval. Approving proposals (`plug apply`) and outbound actions belong strictly to the owner; never pass `--owner`, `PLUG_OWNER`, `KB_APPROVE`, or `--no-verify`.
 
-## What it does not do here — say so out loud when the owner switches pilots
+## Differences to Note When Switching Pilots
 
-- Checkpoints have no dedicated compaction event here. Use only the current conversation's verified record from PreInvocation. If none is available, continue from the native summary and the owner's latest request. Never infer a task or permission from the newest record in the repository. Keep answering in the owner's language.
-- No record reminder at the end of a turn: Antigravity's Stop hook can only keep the loop running, and a reminder must never do that. The record obligation in AGENTS.md is yours to keep unprompted.
+- **No dedicated compaction hook**: rely only on the current conversation's verified record from `PreInvocation`, explicit `plug catchup` / `@pin` / `plug handoff`, or the native summary and latest request. Never infer a task or permission from the newest record in the repo; prior approvals never transfer.
+- **No end-of-turn Stop reminder**: Antigravity's `Stop` hook would keep the loop running, so uphold record and provenance discipline unprompted when a decision record applies.
 
-## Everything else
+## Inherited v3 Defaults (from AGENTS.md)
 
-- As AGENTS.md says: the rules, where things go, refit requests and the owner's two lines, `.plug-off`, how to answer the owner, and how to finish.
+- Neutral English developer defaults, with optional personal setup in `self/RULES.md` and `self/style.md`.
+- Local shared memory in a **single canonical document** (under `self/memory/`) with **optional client pointers**, **no auto overwrites**, and clear **owner vs automation** boundaries.
+- Optional trace sync (`plug trace sync`) under `.kb/archive-v3.sqlite` with legacy logs and pre-v3 archives kept **immutable**; `.plug-off` behavior and proposal handoff lines follow `AGENTS.md`.
