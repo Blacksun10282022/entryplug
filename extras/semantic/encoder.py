@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import mmap
 import os
 from pathlib import Path
 import sys
@@ -95,14 +96,6 @@ HIDDEN_OUTPUT_NAMES = (
     "token_embeddings",
     "hidden_states",
     "sequence_output",
-)
-
-NON_DENSE_OUTPUT_HINTS = (
-    "sparse",
-    "lexical",
-    "colbert",
-    "token_weights",
-    "logits",
 )
 
 SUPPORTED_MODEL_INPUTS = frozenset(
@@ -204,15 +197,90 @@ def configure_offline_and_threads(cpu_threads: int) -> None:
 
 def validate_local_file(path_str: str, missing_error: str) -> Path:
     """Validate that a CLI path refers to an existing local file (never a URI)."""
-    if not path_str or "://" in path_str:
+    if not path_str or "://" in path_str or path_str.replace("\\", "/").startswith("//"):
         raise StartupError(missing_error)
     path = Path(path_str)
     try:
-        if not path.is_file():
+        if not path.is_file() or path.resolve().as_posix().startswith("//"):
             raise StartupError(missing_error)
     except OSError as exc:
         raise StartupError(missing_error) from exc
     return path
+
+
+# Only traverse ONNX messages that can contain TensorProto. Length-delimited
+# weights and strings are skipped in place, never searched for byte signatures.
+# Field numbers follow onnx.proto. This checks packaging, not model trust.
+_ONNX_CHILDREN = {
+    "model": {7: "graph", 20: "training", 25: "function"},
+    "training": {1: "graph", 2: "graph"},
+    "function": {7: "node", 11: "attribute"},
+    "graph": {1: "node", 5: "tensor", 15: "sparse"},
+    "node": {5: "attribute"},
+    "attribute": {5: "tensor", 6: "graph", 10: "tensor", 11: "graph", 22: "sparse", 23: "sparse"},
+    "sparse": {1: "tensor", 2: "tensor"},
+    "tensor": {},
+}
+
+
+def _check_onnx(data: mmap.mmap, start: int, end: int, kind: str, depth: int = 0) -> None:
+    if depth > 64:
+        raise StartupError("invalid_model")
+    pos = start
+
+    def varint() -> int:
+        nonlocal pos
+        value = 0
+        for shift in range(0, 64, 7):
+            if pos >= end:
+                break
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise StartupError("invalid_model")
+
+    children = _ONNX_CHILDREN[kind]
+    graph_seen = False
+    while pos < end:
+        field, wire = divmod(varint(), 8)
+        if field == 0 or field >= 1 << 29 or (field in children and wire != 2):
+            raise StartupError("invalid_model")
+        # TensorProto.external_data or a non-default data_location. Reject before
+        # the runtime has a chance to resolve even a local sibling weight file.
+        if kind == "tensor" and (field == 13 or (field == 14 and wire != 0)):
+            raise StartupError("external_weights_unsupported")
+        if wire == 0:
+            value = varint()
+            if kind == "tensor" and field == 14 and value != 0:
+                raise StartupError("external_weights_unsupported")
+        elif wire == 2:
+            length = varint()
+            if length > end - pos:
+                raise StartupError("invalid_model")
+            if field in children:
+                child = children[field]
+                _check_onnx(data, pos, pos + length, child, depth + 1)
+                graph_seen |= child == "graph"
+            pos += length
+        elif wire in (1, 5):
+            pos += 8 if wire == 1 else 4
+        else:
+            raise StartupError("invalid_model")
+    if pos != end or (kind == "model" and not graph_seen):
+        raise StartupError("invalid_model")
+
+
+def require_single_file_model(path: Path) -> None:
+    try:
+        with path.open("rb") as source:
+            if not 0 < os.fstat(source.fileno()).st_size < 2**31:
+                raise StartupError("invalid_model_size")
+            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _check_onnx(data, 0, len(data), "model")
+    except (OSError, ValueError, OverflowError) as exc:
+        raise StartupError("invalid_model") from exc
 
 
 def _require_numpy() -> Any:
@@ -493,56 +561,18 @@ def _output_rank(output_meta: Any) -> Optional[int]:
     return None
 
 
-def _is_non_dense_auxiliary(name_lower: str) -> bool:
-    return any(hint in name_lower for hint in NON_DENSE_OUTPUT_HINTS)
-
-
 def select_output_spec(outputs: Sequence[Any], prefix_mode: str) -> OutputSpec:
-    """Choose the ONNX output tensor for E5 or BGE-M3 dense/hidden models."""
-    if not outputs:
-        raise StartupError("unsupported_model_outputs")
-
-    named = [(str(o.name), str(o.name).lower(), _output_rank(o)) for o in outputs]
-
-    def find_named_dense() -> Optional[OutputSpec]:
-        for target in DENSE_OUTPUT_NAMES:
-            for orig, low, rank in named:
-                if low == target and (rank is None or rank == 2):
-                    return OutputSpec(name=orig, expects_pooled=True)
-        for orig, low, rank in named:
-            if "dense" in low and not _is_non_dense_auxiliary(low) and (rank is None or rank == 2):
-                return OutputSpec(name=orig, expects_pooled=True)
-        return None
-
-    def find_named_hidden() -> Optional[OutputSpec]:
-        for target in HIDDEN_OUTPUT_NAMES:
-            for orig, low, rank in named:
-                if low == target and (rank is None or rank == 3):
-                    return OutputSpec(name=orig, expects_pooled=False)
-        for orig, low, rank in named:
-            if rank == 3 and not _is_non_dense_auxiliary(low):
-                return OutputSpec(name=orig, expects_pooled=False)
-        return None
-
-    def find_fallback_dense() -> Optional[OutputSpec]:
-        for orig, low, rank in named:
-            if rank == 2 and low != "pooler_output" and not _is_non_dense_auxiliary(low):
-                return OutputSpec(name=orig, expects_pooled=True)
-        return None
-
-    if prefix_mode == "none":
-        # BGE-M3 and prefix-free models: prefer explicit dense 2D output when present.
-        chosen = find_named_dense() or find_named_hidden() or find_fallback_dense()
-    else:
-        # E5 models: prefer 3D token hidden states for masked mean pooling.
-        chosen = find_named_hidden() or find_named_dense() or find_fallback_dense()
-
-    if chosen is not None:
-        return chosen
-
-    # Last-resort fallback for single-output non-standard graphs.
-    first_orig, _, first_rank = named[0]
-    return OutputSpec(name=first_orig, expects_pooled=(first_rank == 2))
+    """E5 uses token-level masked means. Other models must export pooled dense vectors."""
+    if prefix_mode == "e5":
+        for name in HIDDEN_OUTPUT_NAMES:
+            for output in outputs:
+                if output.name.lower() == name and _output_rank(output) == 3:
+                    return OutputSpec(name=output.name, expects_pooled=False)
+    for name in DENSE_OUTPUT_NAMES:
+        for output in outputs:
+            if output.name.lower() == name and _output_rank(output) == 2:
+                return OutputSpec(name=output.name, expects_pooled=True)
+    raise StartupError("unsupported_model_outputs")
 
 
 def detect_static_dims(inputs: Sequence[Any]) -> tuple[Optional[int], Optional[int]]:
@@ -804,6 +834,7 @@ class OnnxTextEncoder:
         tok_path = validate_local_file(cfg.tokenizer_path, "tokenizer_not_found")
         model_path = validate_local_file(cfg.model_path, "model_not_found")
 
+        require_single_file_model(model_path)
         np_mod = _require_numpy()
         tokenizer, raw_meta = load_local_tokenizer(tok_path)
 
@@ -887,11 +918,12 @@ class OnnxTextEncoder:
             raise ProtocolError(ERR_INFERENCE_ERROR)
 
         out = np_mod.asarray(raw_outputs[0])
-        if out.shape[0] != len(batch_windows):
+        expected_rank = 2 if self.output_spec.expects_pooled else 3
+        if out.ndim != expected_rank or out.shape[0] != len(batch_windows):
             raise ProtocolError(ERR_INFERENCE_ERROR)
 
         if out.ndim == 3:
-            if out.shape[2] < 1:
+            if self.prefix != "e5" or out.shape[2] < 1:
                 raise ProtocolError(ERR_INFERENCE_ERROR)
             vecs = masked_mean_pool(out, attention_mask, np_mod)
         elif out.ndim == 2:
@@ -1065,7 +1097,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> EncoderConfig:
         "--prefix",
         choices=VALID_PREFIXES,
         default="e5",
-        help="Input prefix mode: e5 ('query: '/'passage: ') or none (e.g. BGE-M3).",
+        help="E5 supports masked mean or dense output. None requires an exported 2D dense output.",
     )
     parser.add_argument(
         "--max-length",
@@ -1102,29 +1134,40 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> EncoderConfig:
     )
 
 
+def protocol_output() -> BinaryIO:
+    """Keep the JSON pipe private, including for libraries writing to OS stdout."""
+    sys.stdout.flush()
+    proto = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    if os.name == "nt":
+        # A Windows DLL can bypass the CRT descriptor table via GetStdHandle.
+        import ctypes
+        import msvcrt
+
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(1))
+        if not ctypes.windll.kernel32.SetStdHandle(-11, handle):
+            raise OSError("stdout redirection failed")
+    return proto
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     cfg = parse_args(argv)
 
     # Preserve binary stdio channels and shield stdout from any library chatter.
     proto_in = sys.stdin.buffer
-    proto_out = sys.stdout.buffer
-    sys.stdout = sys.stderr
-
     try:
-        encoder = OnnxTextEncoder.from_config(cfg)
-    except StartupError as exc:
-        sys.stderr.write(f"startup_error: {exc.error_class}\n")
-        sys.stderr.flush()
-        return 1
-    except Exception:
-        sys.stderr.write("startup_error: internal_error\n")
-        sys.stderr.flush()
-        return 1
-
-    try:
-        return serve_stdio(encoder, proto_in, proto_out)
+        with protocol_output() as proto_out:
+            encoder = OnnxTextEncoder.from_config(cfg)
+            return serve_stdio(encoder, proto_in, proto_out)
     except KeyboardInterrupt:
         return 130
+    except StartupError as exc:
+        sys.stderr.write(f"startup_error: {exc.error_class}\n")
+    except Exception:
+        sys.stderr.write("startup_error: internal_error\n")
+    sys.stderr.flush()
+    return 1
 
 
 if __name__ == "__main__":

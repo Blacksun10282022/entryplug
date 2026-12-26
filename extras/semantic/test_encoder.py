@@ -7,6 +7,7 @@ import io
 import json
 import math
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from typing import Any, Optional, Sequence
@@ -389,6 +390,88 @@ class ProtocolAndCliTests(unittest.TestCase):
         self.assertEqual(parsed[5], {"vectors": [[0.0, 1.0]], "device": "cpu"})
 
 
+class SingleFileAndProtocolTests(unittest.TestCase):
+    def test_require_inline_tensors_in_graphs_attributes_and_functions(self) -> None:
+        def integer(value: int) -> bytes:
+            return bytes([value]) if value < 128 else bytes([128 | value & 127]) + integer(value >> 7)
+
+        def field(number: int, content: bytes) -> bytes:
+            return integer(number * 8 + 2) + integer(len(content)) + content
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "graph.onnx"
+            # TensorProto.raw_data is opaque. Even a byte pattern that looks like
+            # an external pointer in a real weight buffer must not trigger a rejection.
+            external = field(13, field(1, b"location") + field(2, b"weights.bin"))
+            inline = field(9, external * 10) + b"\x70\x00"
+            path.write_bytes(field(7, field(5, inline)))
+            enc.require_single_file_model(path)
+            for tensor in (external, b"\x70\x01"):
+                node = field(5, field(5, tensor))
+                for model in (
+                    field(7, field(5, tensor)),
+                    field(7, field(15, field(1, tensor))),
+                    field(7, field(1, node)),
+                    field(7, field(1, field(5, field(6, field(5, tensor))))),
+                    field(7, b"") + field(25, field(7, node)),
+                    field(7, b"") + field(20, field(1, field(5, tensor))),
+                ):
+                    path.write_bytes(model)
+                    with self.assertRaises(enc.StartupError) as caught:
+                        enc.require_single_file_model(path)
+                    self.assertEqual(caught.exception.error_class, "external_weights_unsupported")
+            for malformed in (b"", b"\x80" * 32, b"\x3a\x01\x7a", b"\x3a\x04\x00", field(1, b"")):
+                path.write_bytes(malformed)
+                with self.assertRaises(enc.StartupError):
+                    enc.require_single_file_model(path)
+
+    def test_external_weights_rejected_before_dependencies_load(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "graph.onnx"
+            path.write_bytes(b"\x3a\x04\x2a\x02\x70\x01")
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", str(_THIS_DIR / "encoder.py"),
+                 "--tokenizer", str(path), "--model", str(path)],
+                capture_output=True, timeout=10, check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"startup_error: external_weights_unsupported", result.stderr)
+
+    def test_only_protocol_json_reaches_the_pipe_despite_native_output(self) -> None:
+        # A subprocess keeps descriptor replacement out of the test runner.
+        script = """
+import encoder, os, sys
+class Worker:
+    device = 'cpu'
+    def __init__(self, cfg):
+        print('python chatter')
+        os.write(1, b'native chatter')
+        if os.name == 'nt':
+            import ctypes
+            win = ctypes.windll.kernel32
+            win.GetStdHandle.restype = ctypes.c_void_p
+            stream = ctypes.c_void_p(win.GetStdHandle(-11))
+            written = ctypes.c_ulong()
+            assert win.WriteFile(stream, b'win32 chatter', 13, ctypes.byref(written), None)
+    def encode(self, texts, kind):
+        return [[1.0] for _ in texts]
+encoder.OnnxTextEncoder.from_config = Worker
+sys.exit(encoder.main(['--tokenizer','synthetic','--model','synthetic']))
+"""
+        run = subprocess.run(
+            [sys.executable, "-B", "-S", "-c", script], cwd=_THIS_DIR,
+            input=b'{"texts":[],"kind":"passage"}\n{"texts":["sample"],"kind":"query"}\n',
+            capture_output=True, timeout=10, check=True,
+        )
+        self.assertIn(b"python chatter", run.stderr)
+        self.assertIn(b"native chatter", run.stderr)
+        if sys.platform == "win32":
+            self.assertIn(b"win32 chatter", run.stderr)
+        lines = [json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual(lines, [{"device":"cpu","vectors":[]}, {"device":"cpu","vectors":[[1.0]]}])
+
+
 class DeviceAndOutputSelectionTests(unittest.TestCase):
     def test_auto_prefers_cuda_and_caps_cpu_threads(self) -> None:
         fake_ort = FakeOrtModule(
@@ -467,10 +550,9 @@ class DeviceAndOutputSelectionTests(unittest.TestCase):
         self.assertEqual(spec, enc.OutputSpec(name="dense_vecs", expects_pooled=True))
 
         bgem3_hidden_only = [FakeNodeArg("last_hidden_state", ["batch", "seq", 1024])]
-        spec2 = enc.select_output_spec(bgem3_hidden_only, "none")
-        self.assertEqual(
-            spec2, enc.OutputSpec(name="last_hidden_state", expects_pooled=False)
-        )
+        # Prefix-free hidden-only exports need model-specific pooling.
+        with self.assertRaises(enc.StartupError):
+            enc.select_output_spec(bgem3_hidden_only, "none")
 
         e5_with_pooler = [
             FakeNodeArg("last_hidden_state", ["batch", "seq", 384]),
@@ -480,10 +562,11 @@ class DeviceAndOutputSelectionTests(unittest.TestCase):
             enc.select_output_spec(e5_with_pooler, "e5"),
             enc.OutputSpec(name="last_hidden_state", expects_pooled=False),
         )
-        self.assertEqual(
-            enc.select_output_spec(e5_with_pooler, "none"),
-            enc.OutputSpec(name="last_hidden_state", expects_pooled=False),
-        )
+        with self.assertRaises(enc.StartupError):
+            enc.select_output_spec(e5_with_pooler, "none")
+        for name in ("pooler_output", "sparse_weights", "logits", "unknown"):
+            with self.assertRaises(enc.StartupError):
+                enc.select_output_spec([FakeNodeArg(name, ["batch", 64])], "none")
 
         both_hidden_and_dense = [
             FakeNodeArg("last_hidden_state", ["batch", "seq", 1024]),
@@ -742,14 +825,14 @@ class NumericalAndEncoderTests(unittest.TestCase):
             tokenizer=tok,
             session=sess_static,
             device="cpu",
-            prefix="none",
+            prefix="e5",
             batch_size=4,
             max_length=12,
             window_overlap=2,
             pad_id=1,
             bos_ids=[0],
             eos_ids=[2],
-            output_spec=enc.select_output_spec(sess_static.get_outputs(), "none"),
+            output_spec=enc.select_output_spec(sess_static.get_outputs(), "e5"),
             static_seq_len=static_seq,
             np_mod=np,
         )

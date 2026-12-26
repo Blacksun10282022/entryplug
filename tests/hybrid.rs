@@ -12,8 +12,9 @@ import json, pathlib, sys
 assert sys.flags.isolated
 with pathlib.Path('starts').open('a') as f:
     f.write('started\n')
-for line in sys.stdin:
+for number, line in enumerate(sys.stdin):
     q = json.loads(line)
+    assert (number == 0) == (q['texts'] == [])  # model startup handshake before any text
     assert all('private-fixture' not in s for s in q['texts'])
     def vector(text):
         if text == 'invalidresponse': return [0,0]

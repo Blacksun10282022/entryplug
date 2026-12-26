@@ -16,7 +16,7 @@ pub(super) type Result<T> = std::result::Result<T, &'static str>;
 pub(super) const MAX_DIM: usize = 4096;
 const BAD_CONFIG: &str = "set absolute trusted ENTRYPLUG_PYTHON, ENTRYPLUG_ENCODER, ENTRYPLUG_TOKENIZER, ENTRYPLUG_MODEL outside the content root";
 const BAD_RESPONSE: &str = "invalid local encoder response";
-const OFFLINE: &str = "local encoder unavailable";
+const OFFLINE: &str = "local encoder unavailable (requires a trusted single-file ONNX model and compatible output)";
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 
 #[derive(PartialEq)]
@@ -60,6 +60,7 @@ impl Settings {
             let meta = fs::metadata(p).map_err(|_| BAD_CONFIG)?;
             stamps.push((meta.modified().map_err(|_| BAD_CONFIG)?, meta.len()));
         }
+        if !(1..(1u64 << 31)).contains(&stamps[3].1) { return Err("use a single-file ONNX model smaller than 2 GiB"); }
         let (prefix, device) = (get("prefix", "e5"), get("device", "auto"));
         let batch = get("batch-size", "16").parse().ok().filter(|n| (1..=64).contains(n)).ok_or("batch-size must be 1..64")?;
         if !matches!(device.as_str(), "auto" | "cpu" | "cuda") || !matches!(prefix.as_str(), "e5" | "none") {
@@ -70,7 +71,7 @@ impl Settings {
 
     fn fingerprint(&self) -> Result<String> {
         let mut digest = Sha256::new();
-        digest.update(b"entryplug-passage-v1/");
+        digest.update(b"entryplug-passage-v2/single-file/e5-mean-or-dense/");
         digest.update(crate::store::SCHEMA_VERSION.as_bytes());
         digest.update(self.prefix.as_bytes());
         for path in &self.paths[1..] {
@@ -104,7 +105,7 @@ impl Drop for Process {
 impl Process {
     fn spawn(s: &Settings) -> Result<Self> {
         let [python, script, tokenizer, model] = &s.paths;
-        let mut child = Command::new(python).args(["-I", "-X", "utf8"]).arg(script)
+        let mut child = Command::new(python).args(["-I", "-B", "-X", "utf8"]).arg(script)
             .current_dir(script.parent().ok_or(BAD_CONFIG)?)
             .arg("--tokenizer").arg(tokenizer).arg("--model").arg(model)
             .arg("--device").arg(&s.device).arg("--prefix").arg(&s.prefix)
@@ -124,6 +125,10 @@ impl Process {
                     || !buf.ends_with(b"\n") || sender.send(buf).is_err() { break; }
             }
         }).map_err(|_| OFFLINE)?;
+        // A bounded empty request completes only after the runtime has loaded the model.
+        // No user text is sent until the worker and selected provider are ready.
+        let ready = process.request(&[], "passage")?;
+        if s.device != "auto" && ready.device != s.device { return Err(BAD_RESPONSE); }
         Ok(process)
     }
 
@@ -132,9 +137,11 @@ impl Process {
         let mut bytes = serde_json::to_vec(&json!({"texts":texts, "kind":kind})).map_err(|_| BAD_RESPONSE)?;
         bytes.push(b'\n');
         self.requests.send((bytes, tx)).map_err(|_| OFFLINE)?;
-        let line = rx.recv_timeout(Duration::from_secs(if kind == "query" { 30 } else { 120 })).map_err(|_| OFFLINE)?;
+        let seconds = if texts.is_empty() { 180 } else if kind == "query" { 30 } else { 120 };
+        let line = rx.recv_timeout(Duration::from_secs(seconds)).map_err(|_| OFFLINE)?;
         let mut result: Reply = serde_json::from_slice(&line).map_err(|_| BAD_RESPONSE)?;
-        if result.vectors.len() != texts.len() || texts.is_empty() || !matches!(result.device.as_str(), "cpu" | "cuda") { return Err(BAD_RESPONSE); }
+        if result.vectors.len() != texts.len() || !matches!(result.device.as_str(), "cpu" | "cuda") { return Err(BAD_RESPONSE); }
+        if texts.is_empty() { return Ok(result); }
         let dim = result.vectors[0].len();
         if !(1..=MAX_DIM).contains(&dim) { return Err(BAD_RESPONSE); }
         for v in &mut result.vectors {
@@ -154,6 +161,7 @@ pub(super) struct Encoder {
 
 impl Encoder {
     pub fn encode(&mut self, texts: &[String], kind: &str) -> Result<Reply> {
+        if texts.is_empty() { return Err(BAD_RESPONSE); }
         if self.process.is_none() { self.process = Some(Process::spawn(&self.settings)?); }
         let result = self.process.as_ref().unwrap().request(texts, kind).and_then(|reply| {
             if self.settings.device == "auto" || reply.device == self.settings.device { Ok(reply) } else { Err(BAD_RESPONSE) }

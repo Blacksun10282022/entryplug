@@ -21,6 +21,12 @@ pip install "numpy>=1.24,<3" "tokenizers>=0.15,<1" "onnxruntime-gpu>=1.17,<2"
 
 For air-gapped machines, pre-download wheels on a staging machine (`pip download -r extras/semantic/requirements.txt -d ./wheels`) and install offline with `--no-index --find-links ./wheels`.
 
+## Supported models and trust boundary
+
+Use a **trusted single-file ONNX export smaller than 2 GiB**. Every tensor must be embedded in the graph. The worker checks tensor metadata before loading the runtime, including initializers, nested graphs, sparse tensors, functions and training graphs. It rejects external weight references without opening their targets. A file with a sibling weight shard is unsupported even when both files are local. This packaging check does not establish whether a model or Python program is trustworthy.
+
+When using `plug`, keep Python, the worker, tokenizer and model in an administrator- or user-controlled directory outside the content project. Supply absolute local paths. Keep these files unchanged during a run. The vector cache fingerprint covers the worker, tokenizer, model bytes, prefix mode and schema. Restart a running MCP server and run `plug vectors build` after deliberately replacing any of them.
+
 ## CLI Usage
 
 ```sh
@@ -32,7 +38,7 @@ python extras/semantic/encoder.py \
   --prefix e5
 ```
 
-BGE-M3 example (no input prefix; uses the model's dense 2D output when exported, or falls back to masked mean pooling over hidden states):
+The following prefix-free example requires a single-file export that already produces a two-dimensional dense sentence vector, such as a quantized BGE-M3 export with `dense_vecs`.
 
 ```sh
 python extras/semantic/encoder.py \
@@ -48,17 +54,19 @@ python extras/semantic/encoder.py \
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--tokenizer PATH` | required | Local `tokenizer.json` file (URI schemes are rejected). |
-| `--model PATH` | required | Local `model.onnx` file (URI schemes are rejected). |
+| `--model PATH` | required | Local single-file ONNX graph with embedded weights, smaller than 2 GiB. |
 | `--device auto\|cuda\|cpu` | `auto` | `auto` prefers `CUDAExecutionProvider` and falls back to `CPUExecutionProvider`; `cuda` requires CUDA; `cpu` forces CPU. |
 | `--batch-size N` | `16` | Upper bound (`1..128`) on token windows per ONNX inference call. |
-| `--prefix e5\|none` | `e5` | `e5` prepends `query: ` or `passage: `; `none` passes raw text (used for BGE-M3). |
+| `--prefix e5\|none` | `e5` | `e5` prepends `query: ` or `passage: `. The `none` mode passes raw text and requires a named 2D dense output. |
 | `--max-length N` | auto (`<= 512`) | Maximum tokens per sliding window (`8..8192`, capped to static model input length if fixed). |
 | `--window-overlap N` | `64` | Token overlap between consecutive sliding windows. |
 | `--threads N` | `min(4, cpus)` | CPU thread cap (`1..16`) applied to ONNX Runtime and BLAS. |
 
 ## Persistent Stdio JSON Protocol
 
-The worker reads UTF-8 JSON lines from `stdin` until EOF and writes **exactly one compact UTF-8 JSON line** (terminated by `\n`) to `stdout` for each input line. Nothing else is ever written to `stdout`.
+The worker reads UTF-8 JSON lines from `stdin` until EOF and writes **exactly one compact UTF-8 JSON line** (terminated by `\n`) to `stdout` for each input line. The worker reserves its output pipe before loading native libraries. Diagnostics from Python, file descriptor 1 and the Windows standard output handle go to standard error.
+
+The Rust adapter starts with an empty passage request and waits up to 180 seconds for model loading and provider selection. An empty vector list indicates readiness. Each subsequent query has a 30-second deadline. Passage batches have a 120-second deadline.
 
 ### Request
 
@@ -104,9 +112,9 @@ Startup failures (missing local files, missing dependencies, `--device cuda` wit
 
 - **No silent truncation**: tokenizer built-in truncation and padding are explicitly disabled on load. Texts longer than the window token budget are split into overlapping sliding token windows so every token is encoded.
 - **E5 prefixing**: under `--prefix e5`, `query: ` or `passage: ` is prepended; when a long text spans multiple windows, the role prefix tokens are preserved on every window.
-- **Right padding and masked mean**: windows are length-sorted into bounded inference batches (`<= --batch-size`), right-padded with the tokenizer's pad token ID, masked with `attention_mask`, and masked-mean pooled in float64.
+- **E5 hidden states** use right padding in length-sorted batches bounded by `--batch-size`. The worker uses `attention_mask` to compute a float64 mean over active tokens. It prefers a named 3D hidden state for E5 and accepts named 2D sentence vectors when hidden states are absent.
 - **Window pooling and L2 normalization**: all windows for a text are pooled in natural order (weighted by active token count) and L2-normalized to unit length.
-- **BGE-M3 dense support**: under `--prefix none`, if the ONNX graph exposes a 2D dense vector output (such as `dense_vecs` or `sentence_embedding`), only that output is requested and pooled across windows before L2 normalization; otherwise masked mean pooling over 3D hidden states is used.
+- **Prefix-free exports** must provide a named 2D dense output, such as `dense_vecs` or `sentence_embedding`. The graph must implement any model-specific pooling, including CLS extraction. A hidden-only graph, classifier logits, sparse vectors and `pooler_output` are rejected. The worker also verifies the actual output rank before combining windows.
 
 ## Offline Unit Tests
 
