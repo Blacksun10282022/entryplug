@@ -75,3 +75,11 @@ pub fn run(cfg:&Config,args:&[String])->i32{
         Err(e)=>{eprintln!("memory: {e}");1}
     }
 }
+
+/// Opt-in once. Only refresh the generated project-local manifest. Client files stay untouched.
+pub(crate) fn refresh(cfg:&Config)->Result<(),String>{
+    if cfg.kb_dir().join("memory-pointers.json").is_file() && !cfg.plug_off(){
+        audit(cfg,&["--pointers".into()])?;
+    }
+    Ok(())
+}

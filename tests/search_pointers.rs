@@ -63,12 +63,6 @@ fn direct_predecessors_survive_every_projection() {
     }
     // The optional encoder fixture uses the actual isolated subprocess protocol, without weights.
     let Some(py)=["python","python3"].iter().find_map(|bin|Command::new(bin).args(["-I","-c","import sys;print(sys.executable)"]).output().ok().filter(|o|o.status.success())) else { return; };
-    // The standalone v2 development branch predates passage_text. Never synthesize it on v3.
-    let db=rusqlite::Connection::open(base.join(".kb/state.sqlite")).unwrap();
-    if db.query_row("SELECT value FROM meta WHERE key='schema_version'",[],|r|r.get::<_,String>(0)).unwrap()=="2" {
-        db.execute_batch("CREATE TABLE passage_text AS SELECT rowid,excerpt AS body FROM chunks").unwrap();
-    }
-    drop(db);
     fs::write(f.0.join("interpreter"),py.stdout).unwrap();
     fs::write(f.0.join("encoder.py"),"import sys,json\nfor line in sys.stdin:\n print(json.dumps({'vectors':[[1,0] for _ in json.loads(line)['texts']],'device':'cpu'}),flush=True)\n").unwrap();
     for name in ["model","tokenizer"] { fs::write(f.0.join(name),"synthetic").unwrap(); }

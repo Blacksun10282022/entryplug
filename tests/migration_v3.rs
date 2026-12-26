@@ -119,6 +119,11 @@ fn memory_comparison_is_read_only_and_candidate_is_not_a_pointer(){
     let refs=fs::read_to_string(b.0.join(".kb/memory-pointers.json")).unwrap();
     assert!(refs.contains("one.md") && !refs.contains("two.md") && !refs.contains("shared body"));
     assert_eq!(fs::read_to_string(c.join("one.md")).unwrap(),"client copy");
+    fs::write(b.0.join("self/memory/three.md"),"fresh body").unwrap();
+    b.ok(&["index"]);
+    let updated=fs::read_to_string(b.0.join(".kb/memory-pointers.json")).unwrap();
+    assert!(updated.contains("three.md") && !updated.contains("fresh body"));
+    assert!(!c.join("three.md").exists());
     assert_eq!(fs::read_to_string(b.0.join("self/memory/one.md")).unwrap(),"shared body");
 }
 

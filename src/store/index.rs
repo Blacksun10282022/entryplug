@@ -303,6 +303,7 @@ pub fn build(cfg: &Config, full: bool, include_books_full: bool) -> Result<Build
         let (_, i, _, _, _, c) = sync_db(cfg, &cfg.books_index_path(), config::walk_books(cfg), &HashSet::new(), false, include_books_full)?; (i, c)
     } else { (0, 0) };
     write_index_md(cfg, &con)?; write_playbooks_indices(cfg)?; mirror_skills(cfg)?;
+    crate::cmd::memory::refresh(cfg)?;
     Ok(BuildStats { indexed_files: indexed, skipped_files: skipped, removed_files: removed, total_docs, total_chunks, books_indexed: bi, books_chunks: bc })
 }
 
@@ -326,6 +327,7 @@ pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
     }
     if rel.starts_with(&format!("{}/records/",cfg.self_rel)){resolve_supersedes(&tx)?;}
     let _ = update_meta_counts(&tx)?; tx.commit().map_err(|e| e.to_string())?;
+    if rel.starts_with(&format!("{}/",cfg.memory_rel)){crate::cmd::memory::refresh(cfg)?;}
     Ok(true)
 }
 
