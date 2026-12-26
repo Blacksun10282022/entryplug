@@ -1,5 +1,17 @@
 # STATUS
 
+## Entry Plug 3.0 · 2026-12-26
+
+See the [local guide](docs/V3.md) for a new installation or a rehearsal in a disposable copy. The entries below this section describe older releases. Their size, line counts and benchmark results belong to those specific builds.
+
+- `plug init <empty-directory>` creates one synthetic developer workspace. Client hooks require the separate project installation step. User-level skill copies require explicit selection.
+- The local message archive and its search projection have separate lifecycles. `plug catchup` reads turns from the archive. Rebuild search with `plug index` after manual sync. Existing daily Markdown is a read-only source.
+- Lexical search remains the default. A separate, optional local encoder enables vector and hybrid modes. Results identify fallback. Search covers choices and outcomes and exposes direct predecessor links.
+- An extension is an independent judgment. Explicit amendments can update review state. Check reminders after upgrading from the earlier extension behavior.
+- `plug doctor` distinguishes verified, failed and unknown evidence. The review digest reports missing denominators and separates archive and daily-export counts.
+
+Run `cargo test --locked --offline` and `cargo build --release --locked --offline` with cached dependencies. Check each installed client's trust, hooks, MCP tools and actual source coverage independently. Keep consistent backups before switching versions.
+
 ## Changed on 2026-12-18 (still v0.2.0 — path normalization, conversation recovery, journal rotation & natural handoff, D104–D106)
 
 Two additions since 2026-12-05 (`3786174` and `630a4cf`):

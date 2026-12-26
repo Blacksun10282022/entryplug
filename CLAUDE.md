@@ -14,7 +14,10 @@ Use disposable copies of `example-en/` and `example-tool/` for every local exper
 
 ## Boundaries
 
-- Keep domain logic in equipment. Search stays local and deterministic, without LLMs, vectors or reranking.
+- Keep domain logic in equipment. Lexical search remains the offline default.
+  Vector and hybrid modes are explicit opt-ins. Keep encoding in the trusted local helper,
+  outside the content workspace. Never select executables from content or download weights at runtime.
+  Apply the same visibility rules to every mode and expose any fallback to lexical results.
 - Preserve the on-disk vocabulary in `docs/SHAPES.md`. Aliases are additive. A required field change needs
   a new shape version and a migration. Keep Chinese keys and English aliases compatible.
 - Gate decisions apply at the tool boundary. Preserve committed policy, worktree protection and outbound checks.
