@@ -29,10 +29,18 @@ fn previous_generation_survives_parse_failure_and_unknown_schema(){
     let file=b.0.join("self/records/2026-01-01-delivery.md");
     fs::write(&file,"---\nkind: decision\nsituation: example\nchosen: blueplanet\noutcome: published\n---\n## Basis\nstart\n").unwrap();
     b.ok(&["index"]);
+    let installed=env!("CARGO_PKG_VERSION");
+    assert_eq!(b.ok(&["--version"]).trim(),format!("entryplug {installed}"));
+    let status=b.json(&["status","--json"]);
+    assert_eq!(status["version"],installed);
+    assert!(status["panel"].as_str().unwrap().contains(installed), "report the executable version even with a legacy machine pin");
     let db=b.db();
     db.execute_batch("UPDATE meta SET value='2' WHERE key='schema_version';
         INSERT INTO topic_pulse VALUES('ships',8,3,'2026-01-01','');").unwrap();
     let version=||db.query_row("SELECT value FROM meta WHERE key='schema_version'",[],|r|r.get::<_,String>(0)).unwrap();
+    let old=b.call(&["status"]);
+    assert!(!old.status.success());
+    assert!(!String::from_utf8_lossy(&old.stdout).contains("schema v1"), "a v2 database is not v1");
     let bad=b.0.join("self/memory/bad.md");
     fs::write(&bad,[255]).unwrap();
     assert!(!b.call(&["index"]).status.success());

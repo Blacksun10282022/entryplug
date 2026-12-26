@@ -14,6 +14,7 @@ const PILOT_ONLY: &str = "(boot line for you, the pilot: never paste it, a hook 
 pub struct LayerStatus { pub key: String, pub label: String, pub ok: bool, pub detail: String }
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
+    pub version: &'static str,
     pub layers: Vec<LayerStatus>, pub plug_off: bool, pub due_line: Option<String>, pub review_line: Option<String>,
     pub sync_rate: f64, pub verdict: String, pub panel: String, pub exit_code: i32,
 }
@@ -26,7 +27,7 @@ fn check_index(cfg: &Config) -> (bool, String, bool) {
     let ip = cfg.index_path();
     if !ip.is_file() { return (false, format!("{} missing — nothing can be searched", cfg.index_rel), false); }
     let con = match store::open_ro(&ip) { Ok(c) => c, Err(e) => return (false, format!("{} unreadable ({})", cfg.index_rel, e), false) };
-    if !store::is_v2_schema(&con) { return (false, format!("{} is legacy schema v1 (run plug index --full)", cfg.index_rel), false); }
+    if !store::is_v2_schema(&con) { return (false, format!("{} needs schema v{} (run plug index --full)", cfg.index_rel, store::SCHEMA_VERSION), false); }
     let docs: i64 = con.query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='docs_count'", [], |r| r.get(0)).unwrap_or(0);
     let t0 = Instant::now();
     if let Err(e) = search::search(cfg, &SearchOpts { queries: vec!["entryplug".into()], scope: "all".into(), k: 3, check_stale: false, ..Default::default() }) {
@@ -128,7 +129,7 @@ pub fn build_report(cfg: &Config) -> StatusReport {
         (!notes.is_empty()).then(|| format!("[--] {}{} — run `plug review`", dots("Review due", 20), notes.join(" · ")))
     }).flatten();
     let mut ls = vec![
-        "ENTRY PLUG — INSERTION SEQUENCE".into(),
+        format!("ENTRY PLUG — INSERTION SEQUENCE · v{}", util::VERSION),
         format!("{} {}{}", mark(layers[0].ok), dots(&layers[0].label, 20), layers[0].detail),
         format!("{} {}{}", mark(layers[1].ok), dots(&layers[1].label, 20), layers[1].detail),
         format!("{} {}{}", mark(layers[2].ok), dots(&layers[2].label, 20), layers[2].detail),
@@ -140,7 +141,7 @@ pub fn build_report(cfg: &Config) -> StatusReport {
     if let Some(d) = &due { ls.push(d.clone()); }
     if let Some(r) = &rev { ls.push(r.clone()); }
     ls.push(verdict.clone());
-    StatusReport { layers, plug_off, due_line: due, review_line: rev, sync_rate, verdict, panel: ls.join("\n"), exit_code: if iu { 0 } else { 1 } }
+    StatusReport { version: util::VERSION, layers, plug_off, due_line: due, review_line: rev, sync_rate, verdict, panel: ls.join("\n"), exit_code: if iu { 0 } else { 1 } }
 }
 
 pub fn run(cfg: &Config, emit: Option<&str>, as_json: bool) -> i32 {
