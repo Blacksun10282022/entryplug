@@ -15,3 +15,5 @@ plug gate <pretool|posttool|prompt|precommit|precompact|stop>
 plug catchup [--pilot <p>] [--session <s>] [--before <timestamp>] [--id <id>] [-k N] [--full] [--json]
 plug memory [--compare <local-directory>] [--details] [--pointers] [--json]
 plug vectors build [--scope tools|logs|memory|corpus|tools,logs|all] [--history] [--python EXE --encoder FILE --model ONNX --tokenizer JSON --device auto|cpu|cuda --prefix e5|none --batch-size N]
+plug doctor [--json | --html <new-file>]
+plug related <record> [--json]

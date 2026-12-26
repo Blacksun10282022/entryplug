@@ -160,7 +160,7 @@ pub fn codex_hooks_json(cfg: &Config, bin: &str) -> Value {
 pub fn antigravity_plugin_files(cfg: &Config, bin: &str) -> BTreeMap<String, Value> {
     let root = util::posix_str(&cfg.root);
     BTreeMap::from([
-        (format!("{}/plugin.json", AGY_PLUGIN), json!({"name": "entryplug"})),
+        (format!("{}/plugin.json", AGY_PLUGIN), json!({"name": "entryplug","version":crate::util::VERSION})),
         (format!("{}/mcp_config.json", AGY_PLUGIN), json!({"mcpServers": {"entryplug": {"command": bin, "args": ["--root", root, "mcp"]}}})),
         (format!("{}/hooks.json", AGY_PLUGIN), json!({
             "sortie-lock": {"PreToolUse": [hgrp(Some(AGY_PRETOOL_MATCHER), mk_cmd(bin, &["gate", "pretool"], false), 30)]},

@@ -44,6 +44,11 @@ fn safe_rule(s:&str)->&str{
     match s {"berserk_lock"|"sortie_lock"|"sortie_except"|"allow"|"quote_verify"|"tools"|"corpus"|"logs"|"books"|"all"|"memory"=>s,_=>""}
 }
 fn safe_class(s:&str)->&str{
+    if let Some((class,op))=s.split_once('/') {
+        if class=="outbound" && op.parse::<usize>().is_ok(){return s;}
+        if matches!(class,"hooks"|"config"|"facts"|"rules"|"style"|"tool"|"custom") &&
+            matches!(op,"patch"|"move"|"copy"|"delete"|"git"|"write"|"script"|"edit"|"redirect"){return s;}
+    }
     match s {"read"|"edit"|"shell"|"outbound"|"protected"|"write"|"redirect"|"patch"|"command"|"run_command"|"Bash"|"Edit"|"Write"|"apply_patch"|"shell_command"=>s,_=>""}
 }
 fn session_token(s:&str)->String{util::sha256_hex(s.as_bytes())[..32].into()}

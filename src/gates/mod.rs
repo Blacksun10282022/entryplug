@@ -1,43 +1,23 @@
 use crate::{config::{self, load_from_hint as load_cfg_from_hint, Config}, domain::{quotes, shapes}, pilots::{self, HookCall, PilotKind}, store::{self, index, telemetry}, util};
 use regex::Regex;
 use serde_json::json;
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::OnceLock, time::{Instant, SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, time::{Instant, SystemTime, UNIX_EPOCH}};
 
 pub(crate) mod pin;
+mod shell;
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "apply_patch"];
 
 fn agy_empty(p: PilotKind) -> i32 { if p == PilotKind::Antigravity { println!("{{}}"); } 0 }
 
 fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
     if std::env::var("KB_APPROVE").ok().as_deref() == Some("1") { return None; }
-    let hooks_pre = format!("{}/", cfg.hooks_rel.trim_matches('/'));
     if EDIT_TOOLS.contains(&call.tool_name.as_str()) || call.command.as_deref().map_or(false, pilots::is_shell_patch) {
         let (policy, _) = cfg.head_policy();
         for rel in call.file_paths.iter().filter_map(|r| config::canonical_rel_inside(&cfg.root, r)) {
-            if config::is_protected(&policy, &rel) || rel.starts_with(&hooks_pre) || rel == cfg.hooks_rel.trim_matches('/') {
-                return Some(format!("berserk lock: {} cannot edit protected path '{}' — write a proposal under {}/pending/ for owner `plug apply`", call.tool_name, rel, cfg.proposals_rel));
-            }
+            if let Some(class)=shell::protected(cfg,&policy,&rel){return Some(format!("{class}/patch"));}
         }
     }
-    // A patch body is not a shell line: its targets were checked above, and a quoted `>` or `rm` in the text it adds is not a write.
-    if let Some(cmd) = call.command.as_ref().filter(|_| call.tool_name != "apply_patch") {
-        // `2>&1`, `2>/dev/null`, `> $null` write nowhere: drop them, or every read that silences stderr reads as a write.
-        static RE_SAFE: OnceLock<Regex> = OnceLock::new(); let cmd = &RE_SAFE.get_or_init(|| Regex::new(r"(?i)\d?>&\d|\d?>>?\s*(?:/dev/null|\$null|nul)\b").unwrap()).replace_all(cmd, " ").into_owned();
-        static RE_MUT: OnceLock<Regex> = OnceLock::new(); static RE_RED: OnceLock<Regex> = OnceLock::new();
-        let spans: Vec<&str> = if RE_MUT.get_or_init(|| Regex::new(r"(?i)(?:\bsed\s+-i|\brm\b|\bRemove-Item|\bmv\b|\bMove-Item|\bcp\b|\bCopy-Item|write_text|write_bytes|shutil\.|git\s+checkout\s+--|git\s+restore)").unwrap()).is_match(cmd) { vec![cmd.as_str()] }
-            else { RE_RED.get_or_init(|| Regex::new(r"(?i)(?:(?:^|[\s0-9])>>?|\b(?:tee|Out-File|Set-Content|Add-Content)\b)[^;&|\r\n]*").unwrap()).find_iter(cmd).map(|m| m.as_str()).collect() };
-        if !spans.is_empty() {
-            let (policy, _) = cfg.head_policy();
-            for span in spans {
-                for tok in span.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')' | '>' | '<')).map(str::trim).filter(|t| !t.is_empty() && !t.starts_with('-')) {
-                    let norm = tok.replace('\\', "/");
-                    if norm.contains(&hooks_pre) || norm.ends_with(cfg.hooks_rel.trim_matches('/')) { return Some(format!("berserk lock: shell command mutates protected path '{}'", norm)); }
-                    if let Some(rel) = config::canonical_rel_inside(&cfg.root, &norm).filter(|r| !r.is_empty() && (config::is_protected(&policy, r) || r.starts_with(&hooks_pre))) { return Some(format!("berserk lock: shell command mutates protected path '{}'", rel)); }
-                }
-            }
-        }
-    }
-    None
+    call.command.as_ref().filter(|_|call.tool_name!="apply_patch").and_then(|cmd|shell::detect(cfg,cmd))
 }
 
 pub fn run_pretool() -> i32 {
@@ -45,15 +25,16 @@ pub fn run_pretool() -> i32 {
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return 0 };
     let sid = call.session_id.as_deref();
-    if let Some(reason) = check_worktree_lock(&cfg, &call) {
-        telemetry::log_span(&cfg, "gate_deny", &reason, call.pilot.name(), "", sid, Some("berserk_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+    if let Some(category) = check_worktree_lock(&cfg, &call) {
+        let reason=format!("berserk lock: protected path [{category}] — use a proposal for owner review");
+        telemetry::log_span(&cfg, "gate_deny", &category, call.pilot.name(), "", sid, Some("berserk_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
         println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
     }
     if cfg.plug_off() { return 0; }
     util::stamp_hook(&cfg.hooks_dir(), "outbound");
     let target_text = call.command.clone().unwrap_or_else(|| serde_json::to_string(&call.raw_args).unwrap_or_default());
     let mut excepted = false;
-    for rule in &cfg.outbound {
+    for (i,rule) in cfg.outbound.iter().enumerate() {
         if Regex::new(&rule.tool).map(|r| r.is_match(&call.tool_name)).unwrap_or(false)
             && (rule.match_re.trim().is_empty() || Regex::new(&rule.match_re).map(|r| r.is_match(&target_text)).unwrap_or(false))
         {
@@ -61,13 +42,13 @@ pub fn run_pretool() -> i32 {
             // (a chained command, a second URL, a pipe); a pattern that does not compile exempts nothing. The other rules still judge the same call.
             if !rule.except.trim().is_empty() && Regex::new(&rule.except).is_ok() && Regex::new(&format!(r"\A(?:{})\z", rule.except)).map(|r| r.is_match(target_text.trim())).unwrap_or(false) { excepted = true; continue; }
             let hint = if rule.except.trim().is_empty() { "" } else { " · this rule's `except` in plug.yaml names the one whole-command shape it lets through" };
-            let reason = format!("sortie lock: {} matched outbound rule ({}) — outward actions need the owner's own hands: {}{}", call.tool_name, rule.tool, target_text.chars().take(100).collect::<String>(), hint);
-            telemetry::log_span(&cfg, "gate_deny", &reason, call.pilot.name(), "", sid, Some("sortie_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+            let reason=format!("sortie lock: matched outbound rule #{} — outward actions need the owner's own hands{hint}",i+1);
+            telemetry::log_span(&cfg, "gate_deny", &format!("outbound/{}",i+1), call.pilot.name(), "", sid, Some("sortie_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
             println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
         }
     }
     if EDIT_TOOLS.contains(&call.tool_name.as_str()) { pin::edit(&cfg, &call, false); }
-    let (rule, detail) = if excepted { ("sortie_except", format!("{}: {}", call.tool_name, target_text.chars().take(100).collect::<String>())) } else { ("allow", call.tool_name.clone()) };
+    let (rule, detail) = if excepted { ("sortie_except", String::from("shell")) } else { ("allow", call.tool_name.clone()) };
     telemetry::log_span(&cfg, "gate_allow", &detail, call.pilot.name(), "", sid, Some(rule), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
     0
 }

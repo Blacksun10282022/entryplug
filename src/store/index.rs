@@ -267,7 +267,7 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     Ok((con,prepared.len()+added,skipped,removed.len()+expired,docs,chunks))
 }
 
-pub(super) fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
+pub(crate) fn walk_indexable(cfg: &Config) -> Vec<WalkFile> {
     dedup_corpus(config::walk(cfg).into_iter().filter(|f| f.area != "checks" && (f.area != "proposal" || f.sub == "pending")).collect())
 }
 
