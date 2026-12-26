@@ -110,11 +110,7 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
     let topic = shapes::fm_str(&p.fm, "topic");
     if wf.area == "dict" || wf.area == "playbook" { edges.extend(p.links.iter().map(|l| (wf.rel.clone(), l.clone(), "link".into()))); }
     else if wf.area == "record" {
-        let refs=|k:&str| {
-            let mut ids=shapes::fm_list(&p.fm,k);
-            ids.extend(shapes::fm_str(&p.fm,k).split([',',';']).map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned));
-            ids
-        };
+        let refs=|k:&str| shapes::fm_refs(&p.fm,k);
         let sup=refs("supersedes").join(", ");
         for k in ["supersedes","extends","amends"] {
             edges.extend(refs(k).into_iter().map(|id|(wf.rel.clone(),id,k.into())));
@@ -210,38 +206,14 @@ fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<
     Ok(())
 }
 
-// The index, review, status and doctor must agree. A qualified but missing
-// reference never falls back to a same-named file elsewhere.
-pub(crate) fn record_target<'a>(raw:&str, records:impl Iterator<Item=(&'a str,&'a str)>) -> Option<usize> {
-    let raw=raw.trim();
-    let label=raw.strip_prefix("[[").and_then(|x|x.strip_suffix("]]")).unwrap_or(raw);
-    let normalized=label.split('|').next()?.trim().replace('\\',"/");
-    let name=normalized.trim_start_matches("./");
-    if name.is_empty() || name.contains(':') || name.split('/').any(|p|matches!(p,""|"."|"..")) {return None;}
-    let stem=name.strip_suffix(".md").or_else(||name.strip_suffix(".MD")).unwrap_or(name);
-    let path=format!("{stem}.md");
-    let suffix=format!("/{path}");
-    let mut hits=records.enumerate().filter(|(_, (file, doc))| {
-        if name.contains('/') { *file==path || file.ends_with(&suffix) }
-        else { *doc==stem || file.ends_with(&suffix) }
-    });
-    let (i,_)=hits.next()?;
-    hits.next().is_none().then_some(i)
-}
-
 fn resolve_supersedes(con:&Connection) -> rusqlite::Result<()> {
     let mut st=con.prepare("SELECT file,doc,supersedes FROM records ORDER BY date,file")?;
     let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     con.execute("UPDATE records SET superseded_by='' WHERE superseded_by<>''",[])?;
     let mut update=con.prepare_cached("UPDATE records SET superseded_by=? WHERE file=?")?;
-    for (i,(newer,_,targets)) in rows.iter().enumerate() {
-        for target in targets.split([',',';']).filter(|s|!s.is_empty()) {
-            let names=rows.iter().map(|(f,d,_)|(f.as_str(),d.as_str()));
-            if let Some(j)=record_target(target,names).filter(|&j|j!=i) {
-                update.execute(params![newer,rows[j].0])?;
-            }
-        }
+    for (i,j) in shapes::supersessions(&rows, |(f,d,s)|(f,d,s)) {
+        update.execute(params![rows[i].0,rows[j].0])?;
     }
     Ok(())
 }

@@ -1,11 +1,11 @@
 use crate::{
     config::Config,
-    domain::shapes::{self, Fm, RecordKind},
+    domain::shapes::{self, RecordKind},
     store,
 };
 use chrono::NaiveDate;
 use regex::Regex;
-use serde_yaml::Value;
+pub(super) use crate::domain::shapes::fm_refs;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -162,35 +162,6 @@ impl TopicMatcher {
     }
 }
 
-pub(super) fn fm_refs(fm: &Fm, key: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    match fm.get(key) {
-        Some(Value::String(s)) => {
-            for part in s.split([',', ';']) {
-                let t = part.trim();
-                if !t.is_empty() && !out.iter().any(|x| x == t) {
-                    out.push(t.to_string());
-                }
-            }
-        }
-        Some(Value::Sequence(seq)) => {
-            for item in seq {
-                let s = match item {
-                    Value::String(v) => v.trim().to_string(),
-                    Value::Number(n) => n.to_string(),
-                    _ => String::new(),
-                };
-                if !s.is_empty() && !out.iter().any(|x| x == &s) {
-                    out.push(s);
-                }
-            }
-        }
-        Some(Value::Number(n)) => out.push(n.to_string()),
-        _ => {}
-    }
-    out
-}
-
 #[derive(Debug, Clone)]
 struct LoadedRecord {
     file: String,
@@ -209,7 +180,7 @@ struct LoadedRecord {
     topic: String,
     tags: Vec<String>,
     status: String,
-    supersedes: Vec<String>,
+    supersedes: String,
     amends: Vec<String>,
     sqlite_superseded: bool,
 }
@@ -378,7 +349,7 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
             topic: shapes::fm_str(&fm, "topic"),
             tags: fm_refs(&fm, "tags"),
             status: shapes::fm_str(&fm, "status"),
-            supersedes: fm_refs(&fm, "supersedes"),
+            supersedes: fm_refs(&fm, "supersedes").join(", "),
             // An extension has its own decision, due date and outcome.
             amends: fm_refs(&fm, "amends"),
             sqlite_superseded: false,
@@ -411,16 +382,6 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
             let sup_by: String = r.get(10)?;
             let topic: String = r.get(11)?;
             let date: String = r.get(12)?;
-            let supersedes = if sup_raw.trim().is_empty() {
-                Vec::new()
-            } else {
-                sup_raw
-                    .split([',', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            };
             Ok(LoadedRecord {
                 file,
                 doc,
@@ -442,7 +403,7 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
                 topic,
                 tags: Vec::new(),
                 status: String::new(),
-                supersedes,
+                supersedes: sup_raw,
                 amends: Vec::new(),
                 sqlite_superseded: !sup_by.trim().is_empty(),
             })
@@ -455,10 +416,10 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
         .collect();
 
     if let Ok(mut est) = con.prepare(
-        "SELECT src, dst, kind FROM edges WHERE kind IN ('supersedes', 'amends')",
+        "SELECT src, dst FROM edges WHERE kind='amends'",
     ) {
-        let edges: Vec<(String, String, String)> = est
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        let edges: Vec<(String, String)> = est
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .ok()
             .into_iter()
             .flatten()
@@ -469,15 +430,11 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
             .enumerate()
             .map(|(i, r)| (r.file.clone(), i))
             .collect();
-        for (src, dst, kind) in edges {
+        for (src, dst) in edges {
             let Some(&idx) = by_file.get(&src) else {
                 continue;
             };
-            if kind == "supersedes" {
-                if !rows[idx].supersedes.iter().any(|x| x == &dst) {
-                    rows[idx].supersedes.push(dst);
-                }
-            } else if !rows[idx].amends.iter().any(|x| x == &dst) {
+            if !rows[idx].amends.iter().any(|x| x == &dst) {
                 rows[idx].amends.push(dst);
             }
         }
@@ -494,7 +451,7 @@ fn load_records(cfg: &Config) -> Vec<LoadedRecord> {
 }
 
 fn resolve_ref(raw: &str, self_idx: usize, recs: &[LoadedRecord]) -> Option<usize> {
-    store::index::record_target(raw, recs.iter().map(|r| (r.file.as_str(), r.doc.as_str())))
+    shapes::record_target(raw, recs.iter().map(|r| (r.file.as_str(), r.doc.as_str())))
         .filter(|&i| i != self_idx)
 }
 
@@ -521,23 +478,18 @@ fn collect_reachable(start: usize, adj: &[Vec<usize>]) -> Vec<usize> {
 
 fn resolve_effective(recs: &[LoadedRecord]) -> Vec<EffectiveRecord> {
     let n = recs.len();
+    let replacements = shapes::supersessions(recs, |r| (&r.file, &r.doc, &r.supersedes));
     let mut superseded = vec![false; n];
+    for &(_, prior) in &replacements { superseded[prior] = true; }
     let mut ext_parents: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (i, r) in recs.iter().enumerate() {
         if r.sqlite_superseded || r.status.eq_ignore_ascii_case("superseded") {
             superseded[i] = true;
         }
-        let mut sup_targets = HashSet::new();
-        for target in &r.supersedes {
-            if let Some(ti) = resolve_ref(target, i, recs) {
-                superseded[ti] = true;
-                sup_targets.insert(ti);
-            }
-        }
         for target in &r.amends {
             if let Some(ti) = resolve_ref(target, i, recs) {
-                if !sup_targets.contains(&ti) && !ext_parents[i].contains(&ti) {
+                if !replacements.contains(&(i, ti)) && !ext_parents[i].contains(&ti) {
                     ext_parents[i].push(ti);
                 }
             }

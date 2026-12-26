@@ -483,3 +483,39 @@ fn nested_posttool_and_prompt_cooldowns_treat_topics_as_data() {
         |row|Ok((row.get(0)?,row.get(1)?))).unwrap();
     assert_eq!(pulse,(1,1));
 }
+
+#[test]
+fn handoffs_recheck_replacements_before_and_after_indexing() {
+    let r=Sandbox::new();
+    r.branch(EAST,"Claude Code","topic: 蓝桥\n");
+    r.call(&["index"],json!({}));
+    for id in ["live","indexed","stale"] {
+        assert!(r.agy(id,"接手蓝桥").contains(EAST));
+    }
+    assert!(r.ask("compact","接手蓝桥").contains(EAST));
+    assert!(r.save("compact").contains(EAST));
+    r.branch(WEST,"codex","topic: 蓝桥\nsupersedes: [records/2026-03-02-orchid-trail-east.md]\n");
+    let check=|s:String|{
+        assert!(s.contains("superseded") && !s.contains(EAST) && !s.contains(WEST),"{s}");
+    };
+    check(r.agy("live","继续"));
+    check(r.resume("compact"));
+    assert!(!r.agy("wrong","接手 Claude Code 的蓝桥").contains(EAST));
+    assert!(r.ask("right","接手蓝桥").contains(WEST));
+    r.call(&["index"],json!({}));
+    check(r.agy("indexed","继续"));
+    check(r.ask("manual",&format!("@pin {EAST}")));
+    fs::remove_file(r.0.join(WEST)).unwrap();
+    check(r.agy("stale","继续"));
+    assert!(!r.agy("live","继续").contains(EAST));
+}
+
+#[test]
+fn unrelated_paths_and_extensions_do_not_retire_a_handoff() {
+    let r=Sandbox::new();
+    r.branch(EAST,"Claude Code","topic: 蓝桥\n");
+    r.branch(WEST,"codex","supersedes: [elsewhere/2026-03-02-orchid-trail-east.md]\nextends: 2026-03-02-orchid-trail-east.md\n");
+    assert!(r.ask("live","接手蓝桥").contains(EAST));
+    r.call(&["index"],json!({}));
+    assert!(r.agy("indexed","接手蓝桥").contains(EAST));
+}
