@@ -270,3 +270,26 @@ fn marker_only_and_incomplete_windows_have_no_invented_rates_or_private_labels()
     assert_eq!(r["observability"]["gate_block_pct"], 100.0);
     assert!(legacy.run(&["review"]).contains("1 zero-hit -,"));
 }
+
+#[test]
+fn parallel_reminders_keep_tied_dates_stable_and_read_unindexed_changes() {
+    let r = Repo::new("exclude: ['self/records/ignored.md']");
+    let note = "---\nkind: note\ntool: none\nsituation: open\ndue: 2001-01-02\n---\n";
+    r.write("self/records/b.md",note);
+    r.write("self/records/a.md",note);
+    r.write("self/records/ignored.md",note);
+    r.run(&["index"]);
+    let due = || r.json(&["status","--json"])["due_line"].as_str().unwrap().to_string();
+    let serial = due();
+    assert!(serial.contains("2 due") && serial.contains("a.md"), "{serial}");
+    for i in 0..140 {
+        r.write(&format!("self/records/filler-{i:03}.md"),
+            &format!("---\nkind: note\ntool: none\nsituation: item {i}\n---\n"));
+    }
+    for _ in 0..3 { assert_eq!(due(), serial); }
+    r.write("self/records/later.md", "---\nkind: note\ntool: none\nsupersedes: [a.md]\n---\n");
+    let after = due();
+    assert!(after.contains("1 due") && after.contains("b.md"), "{after}");
+    r.write("self/records/b.md",&note.replace("due:","outcome: settled\ndue:"));
+    assert!(r.json(&["status","--json"])["due_line"].is_null());
+}

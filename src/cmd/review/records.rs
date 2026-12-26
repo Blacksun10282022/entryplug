@@ -284,6 +284,7 @@ fn first_body_line(body: &str) -> String {
 }
 
 fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
+    use rayon::prelude::*;
     let rdir = cfg.records_dir();
     let mut paths: Vec<PathBuf> = fs::read_dir(&rdir)
         .ok()
@@ -292,26 +293,22 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.symlink_metadata().is_ok_and(|m| m.is_file())
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
         })
         .collect();
     paths.sort();
 
-    let mut out = Vec::new();
-    for path in paths {
-        let rel = cfg.rel(&path);
+    let read = |path: &PathBuf| {
+        if !path.symlink_metadata().ok()?.is_file() { return None; }
+        let rel = cfg.rel(path);
         if cfg.is_excluded(&rel) {
-            continue;
+            return None;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let (Some(fm), body, _) = shapes::split_frontmatter(&text) else {
-            continue;
-        };
+        let text = fs::read_to_string(path).ok()?;
+        let (fm, body, _) = shapes::split_frontmatter(&text);
+        let fm = fm?;
         let doc = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -332,7 +329,7 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
             date.clone()
         };
         let due_raw = shapes::fm_str(&fm, "due");
-        out.push(LoadedRecord {
+        Some(LoadedRecord {
             file: rel,
             doc,
             kind: shapes::record_kind(&fm),
@@ -353,9 +350,17 @@ fn load_live_records(cfg: &Config) -> Vec<LoadedRecord> {
             // An extension has its own decision, due date and outcome.
             amends: fm_refs(&fm, "amends"),
             sqlite_superseded: false,
-        });
+        })
+    };
+    // Preserve sorted path order so reference resolution and tied dates are stable.
+    // Small workspaces avoid launching a pool on each short-lived CLI invocation.
+    if paths.len() >= 128 {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(n).build() {
+            return pool.install(|| paths.par_iter().filter_map(read).collect());
+        }
     }
-    out
+    paths.iter().filter_map(read).collect()
 }
 
 fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
