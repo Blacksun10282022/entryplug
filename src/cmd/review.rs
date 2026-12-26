@@ -3,6 +3,7 @@ mod records;
 pub(super) use records::pending_dates;
 mod telemetry_safe;
 #[cfg(test)]
+#[path = "../../tests/unit/review.rs"]
 mod tests;
 
 use crate::{

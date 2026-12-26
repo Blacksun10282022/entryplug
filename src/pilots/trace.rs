@@ -46,7 +46,7 @@ struct Cursor {
     // Keep the active Claude node digest for implicit continuations. Only
     // rows inserted here may be withdrawn when an ancestor proves to be a child.
     active_node:Option<[u8;32]>,
-    #[serde(skip)] reply:Option<(String,&'static str)>,
+    #[serde(skip)] reply:Vec<(String,&'static str)>,
 }
 impl Cursor {
     fn begin(&mut self,turn:String){
@@ -137,15 +137,20 @@ impl Archive<'_> {
                 .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
         if added {
-            if pilot=="claude-code" {c.reply=Some((id.clone(),if row.role=="assistant"{row.kind}else{"root"}));}
+            if pilot=="claude-code" {c.reply.push((id.clone(),if row.role=="assistant"{row.kind}else{"root"}));}
             if !self.dry && self.legacy.is_some(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;
             if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }
-        } else if pilot=="claude-code" && c.parent==id && !self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND session=?)",params![id,c.session],|r|r.get::<_,bool>(0))? {
-            // A copied fork prompt was deduplicated into another session.
-            c.begin(String::new());
+        } else if pilot=="claude-code" {
+            let existing:Option<(String,String)>=self.db.prepare_cached("SELECT session,body FROM messages WHERE id=?")?
+                .query_row([&id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((session,stored))=existing {
+                let conflict=stored!=body;
+                if conflict {c.reply.push((String::new(),"ambiguous"));}
+                // A copied fork prompt or conflicting UUID reuse cannot claim this turn.
+                if c.parent==id && (session!=c.session || conflict) {c.begin(String::new());}
+            }
         }
         Ok(id)
     }
@@ -201,14 +206,28 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
     let _guard=if dry {None} else {Some(runtime::state_lock(&cfg.kb_dir(),"trace-v3.lock")?)};
     // Old preview archives may contain misattributed messages. Replaying just
     // their cursors cannot remove those rows. Check before any writable open.
+    const LINK_VER:i64=36;
     let mut upgrade_links=false;
     if path.is_file() {
         let saved=crate::store::open_ro(&path)?;
-        let old:bool=saved.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='messages')
-            AND (SELECT count(*) FROM pragma_table_info('trace_links') WHERE name IN ('parent','reply','phase'))<>3",[],|r|r.get(0))?;
-        upgrade_links=old && saved.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trace_links')",[],|r|r.get(0))?;
-        let stale_links=upgrade_links && saved.query_row("SELECT EXISTS(SELECT 1 FROM trace_links)",[],|r|r.get(0))?;
-        if stale_links || old && saved.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE pilot IN ('claude-code','antigravity'))",[],|r|r.get::<_,bool>(0))? {
+        let ver:i64=saved.query_row("PRAGMA user_version",[],|r|r.get(0))?;
+        if ver>LINK_VER || ver<0 {
+            return Err(format!("unsupported archive schema version {ver}; keep it intact and upgrade plug").into())
+        }
+        let (has_msgs,has_links,cols):(bool,bool,i64)=saved.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='messages'),
+             EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trace_links'),
+             (SELECT count(*) FROM pragma_table_info('trace_links') WHERE name IN ('parent','reply','phase'))",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let old=has_msgs && cols!=3;
+        upgrade_links=has_links && cols!=3;
+        let unverified=old || upgrade_links || (has_msgs || has_links) && ver<LINK_VER;
+        let stale_links=unverified && has_links && saved.query_row("SELECT EXISTS(SELECT 1 FROM trace_links)",[],|r|r.get(0))?;
+        if stale_links || unverified && has_msgs && saved.query_row(if old {
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE pilot IN ('claude-code','antigravity'))"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE pilot='claude-code')"
+        },[],|r|r.get::<_,bool>(0))? {
             return Err("unverified preview archive; keep it intact and run trace backfill --from <original-project-root> in a fresh workspace".into())
         }
     }
@@ -226,6 +245,9 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
         db.execute_batch("BEGIN IMMEDIATE")?;
         if upgrade_links {db.execute_batch("ALTER TABLE trace_links ADD COLUMN parent BLOB;
             ALTER TABLE trace_links ADD COLUMN reply TEXT; ALTER TABLE trace_links ADD COLUMN phase TEXT;")?;}
+        if db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?<LINK_VER {
+            db.execute_batch(&format!("PRAGMA user_version={LINK_VER};"))?;
+        }
         if a.legacy.is_some(){db.execute_batch("CREATE TEMP TABLE mirrored(id TEXT PRIMARY KEY)")?;}
     }
     lineage::prepare(&db,dry)?;

@@ -1181,3 +1181,1080 @@ fn old_preview_requires_isolated_rebuild_before_writing() {
         }
     }
 }
+
+#[test]
+fn claude_late_sidechain_revokes_all_markdown_parts_across_sync() {
+    fn all_rows(s: &Sandbox) -> Vec<(String, String, String, String, String)> {
+        let db = s.db();
+        let mut stmt = db
+            .prepare("SELECT id, role, kind, body, status FROM messages ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, String, String, String, String)> = stmt
+            .query_map(params![], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        rows
+    }
+    fn count_body(s: &Sandbox, body: &str) -> i64 {
+        let db = s.db();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE body = ?1",
+                params![body],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        count
+    }
+
+    let s = Sandbox::new("md-late");
+    let file = "md-rev";
+    let log = s.claude(file);
+
+    let v_quote = "> quote-kept-md";
+    let v_comment = "comment-kept-md";
+    let v_parts = [("quote", "quote", v_quote), ("user", "annotation", v_comment)];
+    let x_quote = "> quote-drop-md";
+    let x_comment = "comment-drop-md";
+    let x_parts = [("quote", "quote", x_quote), ("user", "annotation", x_comment)];
+
+    let u = claude_node(&s, file, "u-keep", "user", "");
+    let mut x = claude_node(&s, file, "x-drop", "user", "y-side");
+    x["message"]["content"] = json!(format!("{x_quote}\n{x_comment}"));
+    let r = claude_node(&s, file, "r-drop", "assistant", "x-drop");
+    let mut v = claude_node(&s, file, "v-keep", "user", "");
+    v["message"]["content"] = json!(format!("{v_quote}\n{v_comment}"));
+
+    let u_body = format!("{file}u-keep");
+    let r_body = format!("{file}r-drop");
+    let y_body = format!("{file}y-side");
+    let w_body = format!("{file}w-keep");
+    let kept_plain = [&u_body];
+    let descendants = [&r_body];
+    let post_plain = [&w_body];
+
+    append(&log, &[u, x, r, v]);
+    s.sync();
+
+    let before = all_rows(&s);
+    assert_eq!(
+        before.len(),
+        kept_plain.len() + x_parts.len() + descendants.len() + v_parts.len(),
+        "all valid and pending-parent markdown parts must exist before exclusion: {before:?}"
+    );
+    assert!(before.iter().any(|row| row.1 == "user" && row.3 == u_body));
+    assert!(before.iter().any(|row| row.3 == r_body));
+    for &(role, kind, body) in &v_parts {
+        assert!(
+            before
+                .iter()
+                .any(|row| row.1 == role && row.2 == kind && row.3 == body),
+            "missing valid markdown part ({role}, {kind}, {body}) before exclusion: {before:?}"
+        );
+    }
+    for &(role, kind, body) in &x_parts {
+        assert!(
+            before
+                .iter()
+                .any(|row| row.1 == role && row.2 == kind && row.3 == body),
+            "missing pending markdown part ({role}, {kind}, {body}) before exclusion: {before:?}"
+        );
+    }
+    let kept_before: Vec<_> = before
+        .iter()
+        .filter(|row| row.3 == u_body || v_parts.iter().any(|&(_, _, b)| row.3 == b))
+        .cloned()
+        .collect();
+    assert_eq!(kept_before.len(), kept_plain.len() + v_parts.len());
+
+    let mut y = claude_node(&s, file, "y-side", "user", "");
+    y["isSidechain"] = json!(true);
+    let w = claude_node(&s, file, "w-keep", "user", "");
+    append(&log, &[y, w]);
+    s.sync();
+
+    let after = all_rows(&s);
+    assert_eq!(
+        after.len(),
+        kept_before.len() + post_plain.len(),
+        "only independent prompts should remain after late sidechain exclusion: {after:?}"
+    );
+    for &(_, _, body) in &x_parts {
+        assert_eq!(
+            count_body(&s, body),
+            0,
+            "excluded markdown part survived in messages: {body}"
+        );
+    }
+    assert_eq!(count_body(&s, &r_body), 0, "descendant survived in messages");
+    assert_eq!(
+        count_body(&s, &y_body),
+        0,
+        "sidechain root inserted in messages"
+    );
+    assert!(after.iter().any(|row| row.1 == "user" && row.3 == w_body));
+    let kept_after: Vec<_> = after
+        .iter()
+        .filter(|row| row.3 != w_body)
+        .cloned()
+        .collect();
+    assert_eq!(
+        kept_after, kept_before,
+        "independent prompts and valid markdown parts must keep identical identity and status"
+    );
+
+    let turns = s.turns().to_string();
+    for &(_, _, body) in &x_parts {
+        assert!(
+            !turns.contains(body),
+            "excluded markdown part leaked into catchup turns: {body}"
+        );
+    }
+    assert!(!turns.contains(r_body.as_str()));
+    assert!(!turns.contains(y_body.as_str()));
+}
+
+#[test]
+fn claude_late_sidechain_revokes_all_two_question_parts_across_sync() {
+    fn all_rows(s: &Sandbox) -> Vec<(String, String, String, String, String)> {
+        let db = s.db();
+        let mut stmt = db
+            .prepare("SELECT id, role, kind, body, status FROM messages ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, String, String, String, String)> = stmt
+            .query_map(params![], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        rows
+    }
+    fn count_body(s: &Sandbox, body: &str) -> i64 {
+        let db = s.db();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE body = ?1",
+                params![body],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        count
+    }
+    fn question_envelope(pairs: &[(&str, &str)]) -> String {
+        let items: Vec<Value> = pairs
+            .iter()
+            .map(|&(q, a)| json!({"question": q, "answer": a}))
+            .collect();
+        format!(
+            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            Value::Array(items)
+        )
+    }
+    fn expected_parts<'a>(
+        pairs: &[(&'a str, &'a str)],
+    ) -> Vec<(&'static str, &'static str, &'a str)> {
+        pairs
+            .iter()
+            .flat_map(|&(q, a)| [("quote", "quote", q), ("user", "annotation", a)])
+            .collect()
+    }
+
+    let s = Sandbox::new("qr-late");
+    let file = "qr-rev";
+    let log = s.claude(file);
+
+    let v_pairs = [
+        ("kept-question-one", "kept-answer-one"),
+        ("kept-question-two", "kept-answer-two"),
+    ];
+    let x_pairs = [
+        ("drop-question-one", "drop-answer-one"),
+        ("drop-question-two", "drop-answer-two"),
+    ];
+    let v_parts = expected_parts(&v_pairs);
+    let x_parts = expected_parts(&x_pairs);
+
+    let u = claude_node(&s, file, "u-keep", "user", "");
+    let mut x = claude_node(&s, file, "x-drop", "user", "y-side");
+    x["message"]["content"] = json!(question_envelope(&x_pairs));
+    let r = claude_node(&s, file, "r-drop", "assistant", "x-drop");
+    let mut v = claude_node(&s, file, "v-keep", "user", "");
+    v["message"]["content"] = json!(question_envelope(&v_pairs));
+
+    let u_body = format!("{file}u-keep");
+    let r_body = format!("{file}r-drop");
+    let y_body = format!("{file}y-side");
+    let w_body = format!("{file}w-keep");
+    let kept_plain = [&u_body];
+    let descendants = [&r_body];
+    let post_plain = [&w_body];
+
+    append(&log, &[u, x, r, v]);
+    s.sync();
+
+    let before = all_rows(&s);
+    assert_eq!(
+        before.len(),
+        kept_plain.len() + x_parts.len() + descendants.len() + v_parts.len(),
+        "all valid and pending-parent question-reply parts must exist before exclusion: {before:?}"
+    );
+    assert!(before.iter().any(|row| row.1 == "user" && row.3 == u_body));
+    assert!(before.iter().any(|row| row.3 == r_body));
+    for &(role, kind, body) in &v_parts {
+        assert!(
+            before
+                .iter()
+                .any(|row| row.1 == role && row.2 == kind && row.3 == body),
+            "missing valid question-reply part ({role}, {kind}, {body}) before exclusion: {before:?}"
+        );
+    }
+    for &(role, kind, body) in &x_parts {
+        assert!(
+            before
+                .iter()
+                .any(|row| row.1 == role && row.2 == kind && row.3 == body),
+            "missing pending question-reply part ({role}, {kind}, {body}) before exclusion: {before:?}"
+        );
+    }
+    let kept_before: Vec<_> = before
+        .iter()
+        .filter(|row| row.3 == u_body || v_parts.iter().any(|&(_, _, b)| row.3 == b))
+        .cloned()
+        .collect();
+    assert_eq!(kept_before.len(), kept_plain.len() + v_parts.len());
+
+    let mut y = claude_node(&s, file, "y-side", "user", "");
+    y["isSidechain"] = json!(true);
+    let w = claude_node(&s, file, "w-keep", "user", "");
+    append(&log, &[y, w]);
+    s.sync();
+
+    let after = all_rows(&s);
+    assert_eq!(
+        after.len(),
+        kept_before.len() + post_plain.len(),
+        "only independent prompts should remain after late sidechain exclusion: {after:?}"
+    );
+    for &(_, _, body) in &x_parts {
+        assert_eq!(
+            count_body(&s, body),
+            0,
+            "excluded question-reply part survived in messages: {body}"
+        );
+    }
+    assert_eq!(count_body(&s, &r_body), 0, "descendant survived in messages");
+    assert_eq!(
+        count_body(&s, &y_body),
+        0,
+        "sidechain root inserted in messages"
+    );
+    assert!(after.iter().any(|row| row.1 == "user" && row.3 == w_body));
+    let kept_after: Vec<_> = after
+        .iter()
+        .filter(|row| row.3 != w_body)
+        .cloned()
+        .collect();
+    assert_eq!(
+        kept_after, kept_before,
+        "independent prompts and valid question-reply parts must keep identical identity and status"
+    );
+
+    let turns = s.turns().to_string();
+    for &(_, _, body) in &x_parts {
+        assert!(
+            !turns.contains(body),
+            "excluded question-reply part leaked into catchup turns: {body}"
+        );
+    }
+    assert!(!turns.contains(r_body.as_str()));
+    assert!(!turns.contains(y_body.as_str()));
+}
+
+#[test]
+fn claude_late_sidechain_revocation_keeps_same_text_multipart_sibling() {
+    fn all_rows(s: &Sandbox) -> Vec<(String, String, String, String, String)> {
+        let db = s.db();
+        let mut stmt = db
+            .prepare("SELECT id, role, kind, body, status FROM messages ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, String, String, String, String)> = stmt
+            .query_map(params![], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        rows
+    }
+    fn count_by_id(s: &Sandbox, id: &str) -> i64 {
+        let db = s.db();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        count
+    }
+    fn count_body(s: &Sandbox, body: &str) -> i64 {
+        let db = s.db();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE body = ?1",
+                params![body],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        count
+    }
+
+    let s = Sandbox::new("dup-late");
+    let file = "dup-rev";
+    let log = s.claude(file);
+
+    let quote = "> shared-quote-excerpt";
+    let comment = "shared-comment-note";
+    let md = format!("{quote}\n{comment}");
+    let parts = [("quote", "quote", quote), ("user", "annotation", comment)];
+
+    let u_body = format!("{file}u-keep");
+    let r_body = format!("{file}r-drop");
+    let y_body = format!("{file}y-side");
+    let kept_plain = [&u_body];
+    let descendants = [&r_body];
+
+    let u = claude_node(&s, file, "u-keep", "user", "");
+    let mut v = claude_node(&s, file, "v-keep", "user", "");
+    v["message"]["content"] = json!(&md);
+    append(&log, &[u, v]);
+    s.sync();
+
+    let kept_before = all_rows(&s);
+    assert_eq!(kept_before.len(), kept_plain.len() + parts.len());
+    assert!(kept_before.iter().any(|row| row.1 == "user" && row.3 == u_body));
+    for &(role, kind, body) in &parts {
+        assert!(
+            kept_before
+                .iter()
+                .any(|row| row.1 == role && row.2 == kind && row.3 == body),
+            "missing valid sibling part ({role}, {kind}, {body}): {kept_before:?}"
+        );
+    }
+
+    let mut x = claude_node(&s, file, "x-drop", "user", "y-side");
+    x["timestamp"] = json!("2026-12-09T05:55:01.000Z");
+    x["message"]["content"] = json!(&md);
+    let mut r = claude_node(&s, file, "r-drop", "assistant", "x-drop");
+    r["timestamp"] = json!("2026-12-09T05:55:01.000Z");
+    append(&log, &[x, r]);
+    s.sync();
+
+    let mid = all_rows(&s);
+    assert_eq!(
+        mid.len(),
+        kept_before.len() + parts.len() + descendants.len(),
+        "pending same-text multi-part user and descendant must be stored before exclusion: {mid:?}"
+    );
+    for kept in &kept_before {
+        assert!(mid.contains(kept));
+    }
+    let added: Vec<_> = mid
+        .iter()
+        .filter(|row| !kept_before.iter().any(|k| k.0 == row.0))
+        .cloned()
+        .collect();
+    assert_eq!(added.len(), parts.len() + descendants.len());
+    for &(role, kind, body) in &parts {
+        assert!(
+            added
+                .iter()
+                .any(|row| row.1 == role && row.2 == kind && row.3 == body),
+            "missing pending part ({role}, {kind}, {body}) before exclusion: {added:?}"
+        );
+    }
+    assert!(added.iter().any(|row| row.3 == r_body));
+    let dropped_ids: Vec<String> = added.iter().map(|row| row.0.clone()).collect();
+
+    let mut y = claude_node(&s, file, "y-side", "user", "");
+    y["timestamp"] = json!("2026-12-09T05:55:02.000Z");
+    y["isSidechain"] = json!(true);
+    append(&log, &[y]);
+    s.sync();
+
+    for id in &dropped_ids {
+        assert_eq!(
+            count_by_id(&s, id),
+            0,
+            "excluded multi-part or descendant id survived in messages: {id}"
+        );
+    }
+    assert_eq!(count_body(&s, &r_body), 0, "descendant survived in messages");
+    assert_eq!(
+        count_body(&s, &y_body),
+        0,
+        "sidechain root inserted in messages"
+    );
+
+    let after = all_rows(&s);
+    assert_eq!(
+        after, kept_before,
+        "independent prompt and same-text multi-part sibling must stay untouched"
+    );
+
+    let turns = s.turns().to_string();
+    assert!(!turns.contains(r_body.as_str()));
+    assert!(!turns.contains(y_body.as_str()));
+}
+
+#[test]
+fn claude_quoted_forwarded_automatically_keeps_indecision_over_automation_and_tool_result() {
+    let s = Sandbox::new("claude-indecision");
+    let mut u1 = claude_node(&s, "relay", "u1", "user", "");
+    u1["message"]["content"] = json!(
+        "The notice says 'forwarded automatically', and I am still undecided whether to keep or remove the relay."
+    );
+    let mut a1 = claude_node(&s, "relay", "a1", "assistant", "u1");
+    a1["message"]["content"] = json!("Checking current relay settings.");
+    a1["message"]["stop_reason"] = json!("tool_use");
+    let mut u2 = claude_node(&s, "relay", "u2", "user", "a1");
+    u2["message"]["content"] = json!([{
+        "type": "tool_result",
+        "tool_use_id": "call-1",
+        "content": "TOOL_DECISION: remove the relay immediately."
+    }]);
+    let mut u2b = claude_node(&s, "relay", "u2b", "user", "u2");
+    u2b["message"]["content"] =
+        json!("<tool_result>TAG_DECISION: keep the relay permanently.</tool_result>");
+    let mut a2 = claude_node(&s, "relay", "a2", "assistant", "u2b");
+    a2["message"]["content"] = json!("No change applied; waiting on your call.");
+    let mut u3 = claude_node(&s, "relay", "u3", "user", "a2");
+    u3["rowSource"] = json!("automation");
+    u3["message"]["content"] = json!("AUTO_DECISION: disable the relay now.");
+
+    append(&s.claude("relay"), &[u1, a1, u2, u2b, a2, u3]);
+    s.sync();
+
+    let turns = s.turns();
+    let list = turns.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{turns}");
+    let out = turns.to_string();
+    assert!(out.contains("'forwarded automatically'"), "{out}");
+    assert!(out.contains("still undecided"), "{out}");
+    assert!(!out.contains("TOOL_DECISION"), "{out}");
+    assert!(!out.contains("TAG_DECISION"), "{out}");
+    assert!(!out.contains("AUTO_DECISION"), "{out}");
+}
+
+#[test]
+fn claude_late_sidechain_withdraws_multipart_isolated() {
+    const FORK_UUID: &str = "11111111-1111-4111-8111-111111111111";
+    const SHARED_MD: &str = "> shared quote alpha\nshared comment beta";
+    const FORK_MD: &str = "> fork quote alpha\nfork comment alpha";
+    const QA_XML: &str = r#"<send_user_message_question_reply>[{"question":"q1","answer":"drop ans one"},{"question":"q2","answer":"drop ans two"}]</send_user_message_question_reply>"#;
+    type Row = (String, String, String, String, String, String, String, String);
+
+    let s = Sandbox::new("late-sidechain-multipart");
+    let alpha = s.claude("alpha");
+    let beta = s.claude("beta");
+    let gamma = s.claude("gamma");
+    let node = |file: &str, name: &str, kind: &str, parent: &str, text: &str| {
+        let mut v = claude_node(&s, file, name, kind, parent);
+        v["message"]["content"] = json!(text);
+        v
+    };
+    let side = |file: &str, name: &str| {
+        let mut v = claude_node(&s, file, name, "user", "");
+        v["isSidechain"] = json!(true);
+        v
+    };
+    let rows = || -> Vec<Row> {
+        let db = s.db();
+        let mut st = db
+            .prepare(
+                "SELECT id,session,role,status,kind,body,turn_id,parent_id \
+                 FROM messages ORDER BY id",
+            )
+            .unwrap();
+        let out: Vec<Row> = st
+            .query_map(params![], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        out
+    };
+    let count = |list: &[Row], needle: &str| -> usize {
+        list.iter().filter(|r| r.5.contains(needle)).count()
+    };
+
+    append(
+        &alpha,
+        &[
+            node("alpha", "L9", "user", "", "alpha valid root"),
+            node("alpha", "L9r", "assistant", "L9", "alpha root reply"),
+            node("alpha", "L2", "user", "L9r", SHARED_MD),
+            node("alpha", "L3", "assistant", "L2", "alpha valid reply"),
+            node("alpha", FORK_UUID, "user", "L9", FORK_MD),
+            node("alpha", "L4", "assistant", FORK_UUID, "alpha fork reply"),
+        ],
+    );
+    s.sync();
+    let alpha_rows = rows();
+    assert_eq!(count(&alpha_rows, "shared quote alpha"), 1);
+    assert_eq!(count(&alpha_rows, "shared comment beta"), 1);
+    assert!(
+        alpha_rows
+            .iter()
+            .filter(|r| r.5.contains("shared quote alpha") || r.5.contains("shared comment beta"))
+            .count()
+            >= 2
+    );
+    assert_eq!(count(&alpha_rows, "fork quote alpha"), 1);
+    assert_eq!(count(&alpha_rows, "fork comment alpha"), 1);
+    assert!(
+        alpha_rows
+            .iter()
+            .filter(|r| r.5.contains("fork quote alpha") || r.5.contains("fork comment alpha"))
+            .count()
+            >= 2
+    );
+    assert_eq!(count(&alpha_rows, "alpha valid reply"), 1);
+    assert_eq!(count(&alpha_rows, "alpha fork reply"), 1);
+
+    append(
+        &beta,
+        &[
+            node("beta", "L1", "user", "", "beta keep intro"),
+            node("beta", "L1r", "assistant", "L1", "beta keep intro reply"),
+            node("beta", "L2", "user", "L9", SHARED_MD),
+            node("beta", "L3", "assistant", "L2", "beta drop reply one"),
+            node("beta", "L4", "user", "L3", QA_XML),
+            node("beta", "L5", "assistant", "L4", "beta drop reply two"),
+        ],
+    );
+    append(
+        &gamma,
+        &[
+            node("gamma", "g-keep", "user", "", "gamma keep turn"),
+            node("gamma", "g-keep-r", "assistant", "g-keep", "gamma keep reply"),
+            node("gamma", FORK_UUID, "user", "L9", FORK_MD),
+            node(
+                "gamma",
+                "L2",
+                "user",
+                "L9",
+                "> gamma drop quote\ngamma drop comment",
+            ),
+            node("gamma", "L3", "assistant", "L2", "gamma drop reply"),
+        ],
+    );
+    s.sync();
+    let mid_rows = rows();
+    assert!(alpha_rows.iter().all(|r| mid_rows.contains(r)));
+    assert_eq!(count(&mid_rows, "fork quote alpha"), 1);
+    assert_eq!(count(&mid_rows, "fork comment alpha"), 1);
+    assert_eq!(count(&mid_rows, "shared quote alpha"), 2);
+    assert_eq!(count(&mid_rows, "shared comment beta"), 2);
+    assert_eq!(count(&mid_rows, "beta drop reply one"), 1);
+    assert!(count(&mid_rows, "drop ans one") >= 1);
+    assert!(count(&mid_rows, "drop ans two") >= 1);
+    assert!(
+        mid_rows
+            .iter()
+            .filter(|r| r.5.contains("drop ans one") || r.5.contains("drop ans two"))
+            .count()
+            >= 2
+    );
+    assert_eq!(count(&mid_rows, "beta drop reply two"), 1);
+    assert_eq!(count(&mid_rows, "gamma drop quote"), 1);
+    assert_eq!(count(&mid_rows, "gamma drop comment"), 1);
+    assert_eq!(count(&mid_rows, "gamma drop reply"), 1);
+
+    let mut expected_keep: Vec<Row> = mid_rows
+        .iter()
+        .filter(|r| {
+            alpha_rows.contains(r)
+                || r.5.contains("beta keep intro")
+                || r.5.contains("gamma keep")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(expected_keep.len(), alpha_rows.len() + 4);
+
+    append(
+        &beta,
+        &[
+            node("beta", "L20", "user", "L1r", SHARED_MD),
+            node("beta", "L21", "assistant", "L20", "beta keep tail reply"),
+        ],
+    );
+    s.sync();
+    let before_dry = rows();
+    let beta_v_rows: Vec<Row> = before_dry
+        .iter()
+        .filter(|r| !mid_rows.contains(r))
+        .cloned()
+        .collect();
+    assert_eq!(count(&beta_v_rows, "shared quote alpha"), 1);
+    assert_eq!(count(&beta_v_rows, "shared comment beta"), 1);
+    assert_eq!(count(&beta_v_rows, "beta keep tail reply"), 1);
+    assert!(beta_v_rows.len() >= 3);
+    assert_eq!(count(&before_dry, "shared quote alpha"), 3);
+    assert_eq!(count(&before_dry, "shared comment beta"), 3);
+
+    expected_keep.extend(beta_v_rows);
+    expected_keep.sort_by(|a, b| a.0.cmp(&b.0));
+    let turns_before_dry = s.turns();
+
+    append(
+        &beta,
+        &[
+            side("beta", "L9"),
+            node(
+                "beta",
+                "L6",
+                "user",
+                "L9",
+                "> ordered drop quote\nordered drop comment",
+            ),
+        ],
+    );
+    append(&gamma, &[side("gamma", "L9")]);
+
+    s.run(&["trace", "sync", "--dry-run"]);
+    assert_eq!(rows(), before_dry);
+    assert_eq!(s.turns(), turns_before_dry);
+
+    s.sync();
+    assert_eq!(rows(), expected_keep);
+
+    let turns_after = s.turns().to_string();
+    for keep in [
+        "alpha valid reply",
+        "alpha fork reply",
+        "beta keep intro",
+        "beta keep intro reply",
+        "beta keep tail reply",
+        "gamma keep turn",
+        "gamma keep reply",
+        "shared comment beta",
+        "fork comment alpha",
+    ] {
+        assert!(turns_after.contains(keep), "missing {keep}: {turns_after}");
+    }
+    for drop in [
+        "beta drop reply one",
+        "drop ans one",
+        "drop ans two",
+        "beta drop reply two",
+        "ordered drop quote",
+        "ordered drop comment",
+        "gamma drop quote",
+        "gamma drop comment",
+        "gamma drop reply",
+        "betaL9",
+        "gammaL9",
+    ] {
+        assert!(!turns_after.contains(drop), "leaked {drop}: {turns_after}");
+    }
+
+    s.sync();
+    assert_eq!(rows(), expected_keep);
+}
+
+#[test]
+fn claude_appended_sidechain_reclassifies_prior_ordinary_branch() {
+    type MsgRow = (String, String, String, Option<String>, Option<String>);
+    let msgs = |db: &Connection, sess: Option<&str>| -> Vec<MsgRow> {
+        let mut st = db
+            .prepare(
+                "SELECT id, session, role, parent_id, turn_id FROM messages
+                 WHERE pilot = 'claude-code' AND (?1 IS NULL OR session = ?1)
+                 ORDER BY ordinal",
+            )
+            .unwrap();
+        st.query_map(params![sess], |r| -> rusqlite::Result<MsgRow> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let link = |db: &Connection, reply: &str| -> (String, String) {
+        db.query_row(
+            "SELECT kind, coalesce(lower(hex(owner)), '') FROM trace_links WHERE reply = ?",
+            params![reply],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let attach_link = |db: &Connection, src: &rusqlite::types::Value| -> (String, String) {
+        db.query_row(
+            "SELECT kind, coalesce(lower(hex(owner)), '') FROM trace_links
+             WHERE source = ? AND reply IS NULL",
+            params![src],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let count_kind = |db: &Connection, src: &rusqlite::types::Value, kind: &str| -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM trace_links WHERE source = ? AND kind = ?",
+            params![src, kind],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let source_of = |db: &Connection, reply: &str| -> rusqlite::types::Value {
+        db.query_row(
+            "SELECT source FROM trace_links WHERE reply = ?",
+            params![reply],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let append_only = |path: &Path, rows: &[Value]| -> String {
+        let before = fs::read(path).unwrap();
+        append(path, rows);
+        let after = fs::read(path).unwrap();
+        assert!(after.len() > before.len());
+        assert_eq!(&after[..before.len()], before.as_slice());
+        String::from_utf8(after[before.len()..].to_vec()).unwrap()
+    };
+
+    let s = Sandbox::new("append-sidechain-reclassify");
+    let ctrl = s.claude("ctrl");
+    let subj = s.claude("subj");
+
+    // Independent normal control source: ordinary attachment chain with no sidechain redeclaration.
+    append(
+        &ctrl,
+        &[
+            claude_node(&s, "ctrl", "cu0", "user", ""),
+            claude_node(&s, "ctrl", "cs0", "attachment", "cu0"),
+            claude_node(&s, "ctrl", "ca0", "assistant", "cu0"),
+            claude_node(&s, "ctrl", "cu1", "user", "cs0"),
+            claude_node(&s, "ctrl", "ca1", "assistant", "cu1"),
+        ],
+    );
+    s.sync();
+    let (ctrl_sess, cu0, ca0, cu1, ca1, ctrl_src) = {
+        let db = s.db();
+        let r = msgs(&db, None);
+        assert_eq!(r.len(), 4);
+        assert!(r.iter().all(|x| x.1 == r[0].1));
+        assert_eq!(r[1].2, "assistant");
+        assert_eq!(r[1].3.as_deref(), Some(r[0].0.as_str()));
+        assert_eq!(r[1].4.as_deref(), Some(r[0].0.as_str()));
+        assert_eq!(r[3].2, "assistant");
+        assert_eq!(r[3].3.as_deref(), Some(r[2].0.as_str()));
+        assert_eq!(r[3].4.as_deref(), Some(r[2].0.as_str()));
+        let src = source_of(&db, &r[0].0);
+        (
+            r[0].1.clone(),
+            r[0].0.clone(),
+            r[1].0.clone(),
+            r[2].0.clone(),
+            r[3].0.clone(),
+            src,
+        )
+    };
+
+    // Subject source: first declare s0 as ordinary attachment under u0, with u1 -> a1 under s0.
+    append(
+        &subj,
+        &[
+            claude_node(&s, "subj", "u0", "user", ""),
+            claude_node(&s, "subj", "s0", "attachment", "u0"),
+            claude_node(&s, "subj", "a0", "assistant", "u0"),
+            claude_node(&s, "subj", "u1", "user", "s0"),
+            claude_node(&s, "subj", "a1", "assistant", "u1"),
+        ],
+    );
+    s.sync();
+    let (subj_sess, u0, a0, u1, a1, subj_src) = {
+        let db = s.db();
+        let r: Vec<MsgRow> = msgs(&db, None)
+            .into_iter()
+            .filter(|x| x.1 != ctrl_sess)
+            .collect();
+        assert_eq!(r.len(), 4);
+        assert!(r.iter().all(|x| x.1 == r[0].1));
+        assert_eq!(r[1].2, "assistant");
+        assert_eq!(r[1].3.as_deref(), Some(r[0].0.as_str()));
+        assert_eq!(r[1].4.as_deref(), Some(r[0].0.as_str()));
+        assert_eq!(r[3].2, "assistant");
+        assert_eq!(r[3].3.as_deref(), Some(r[2].0.as_str()));
+        assert_eq!(r[3].4.as_deref(), Some(r[2].0.as_str()));
+        let src = source_of(&db, &r[0].0);
+        assert_ne!(src, ctrl_src);
+        assert_eq!(attach_link(&db, &src), ("prompt".into(), r[0].0.clone()));
+        assert_eq!(link(&db, &r[2].0), ("prompt".into(), r[2].0.clone()));
+        assert_eq!(link(&db, &r[3].0), ("prompt".into(), r[2].0.clone()));
+        (
+            r[0].1.clone(),
+            r[0].0.clone(),
+            r[1].0.clone(),
+            r[2].0.clone(),
+            r[3].0.clone(),
+            src,
+        )
+    };
+    let t1 = s.turns();
+    assert_eq!(t1.as_array().unwrap().len(), 4);
+    let t1s = t1.to_string();
+    for tok in [
+        "ctrlcu0", "ctrlca0", "ctrlcu1", "ctrlca1", "subju0", "subja0", "subju1", "subja1",
+    ] {
+        assert!(t1s.contains(tok), "missing {tok} before sidechain append");
+    }
+
+    // Forward-only append (preserving all prior bytes, never rewriting in place): same uuid s0 with explicit isSidechain=true.
+    assert!(!fs::read_to_string(&subj).unwrap().contains("isSidechain"));
+    let mut s0_child = claude_node(&s, "subj", "s0", "attachment", "u0");
+    s0_child["isSidechain"] = json!(true);
+    let tail = append_only(&subj, &[s0_child]);
+    let parsed_tail: Value = serde_json::from_str(tail.trim()).unwrap();
+    assert_eq!(parsed_tail["uuid"], "s0");
+    assert_eq!(parsed_tail["isSidechain"], true);
+    assert_eq!(fs::read_to_string(&subj).unwrap().lines().count(), 6);
+    s.sync();
+
+    {
+        let db = s.db();
+        let sr = msgs(&db, Some(&subj_sess));
+        assert_eq!(
+            sr.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            vec![u0.as_str(), a0.as_str()]
+        );
+        assert_eq!(sr[1].3.as_deref(), Some(u0.as_str()));
+        assert_eq!(sr[1].4.as_deref(), Some(u0.as_str()));
+        assert_eq!(attach_link(&db, &subj_src), ("child".into(), String::new()));
+        assert_eq!(link(&db, &u1), ("child".into(), String::new()));
+        assert_eq!(link(&db, &a1), ("child".into(), String::new()));
+        assert_eq!(link(&db, &u0), ("prompt".into(), u0.clone()));
+        assert_eq!(link(&db, &a0), ("prompt".into(), u0.clone()));
+        assert_eq!(count_kind(&db, &subj_src, "child"), 3);
+        assert_eq!(count_kind(&db, &subj_src, "ambiguous"), 0);
+
+        let cr = msgs(&db, Some(&ctrl_sess));
+        assert_eq!(
+            cr.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            vec![cu0.as_str(), ca0.as_str(), cu1.as_str(), ca1.as_str()]
+        );
+        assert_eq!(attach_link(&db, &ctrl_src), ("prompt".into(), cu0.clone()));
+        assert_eq!(count_kind(&db, &ctrl_src, "prompt"), 5);
+        assert_eq!(count_kind(&db, &ctrl_src, "child"), 0);
+        assert_eq!(count_kind(&db, &ctrl_src, "ambiguous"), 0);
+    }
+    let t2 = s.turns();
+    assert_eq!(t2.as_array().unwrap().len(), 3);
+    let t2s = t2.to_string();
+    for tok in ["ctrlcu0", "ctrlca0", "ctrlcu1", "ctrlca1", "subju0", "subja0"] {
+        assert!(t2s.contains(tok), "missing {tok} after sidechain append");
+    }
+    assert!(!t2s.contains("subju1") && !t2s.contains("subja1"));
+
+    // Followup implicit assistant (no parentUuid): must not attach to u1 (attaches to u0); normal control attaches to cu1.
+    let mut imp = claude_node(&s, "subj", "i0", "assistant", "");
+    imp["timestamp"] = json!("2026-12-09T05:56:00.000Z");
+    let mut ctrl_imp = claude_node(&s, "ctrl", "ci0", "assistant", "");
+    ctrl_imp["timestamp"] = json!("2026-12-09T05:56:00.000Z");
+    let _ = append_only(&subj, &[imp]);
+    let _ = append_only(&ctrl, &[ctrl_imp]);
+    s.sync();
+
+    {
+        let db = s.db();
+        let sr = msgs(&db, Some(&subj_sess));
+        assert_eq!(sr.len(), 3);
+        assert_eq!(sr[0].0, u0);
+        assert_eq!(sr[1].0, a0);
+        let i0 = &sr[2];
+        assert_ne!(i0.0, u1);
+        assert_ne!(i0.0, a1);
+        assert_eq!(i0.2, "assistant");
+        assert_ne!(i0.3.as_deref(), Some(u1.as_str()));
+        assert_ne!(i0.4.as_deref(), Some(u1.as_str()));
+        assert_eq!(i0.3.as_deref(), Some(u0.as_str()));
+        assert_eq!(i0.4.as_deref(), Some(u0.as_str()));
+        assert_eq!(link(&db, &i0.0), ("prompt".into(), u0.clone()));
+        assert_eq!(count_kind(&db, &subj_src, "child"), 3);
+        assert_eq!(count_kind(&db, &subj_src, "ambiguous"), 0);
+
+        let cr = msgs(&db, Some(&ctrl_sess));
+        assert_eq!(cr.len(), 5);
+        assert_eq!(
+            cr[..4].iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            vec![cu0.as_str(), ca0.as_str(), cu1.as_str(), ca1.as_str()]
+        );
+        let ci0 = &cr[4];
+        assert_eq!(ci0.2, "assistant");
+        assert_eq!(ci0.3.as_deref(), Some(cu1.as_str()));
+        assert_eq!(ci0.4.as_deref(), Some(cu1.as_str()));
+        assert_eq!(link(&db, &ci0.0), ("prompt".into(), cu1.clone()));
+        assert_eq!(count_kind(&db, &ctrl_src, "prompt"), 6);
+        assert_eq!(count_kind(&db, &ctrl_src, "child"), 0);
+        assert_eq!(count_kind(&db, &ctrl_src, "ambiguous"), 0);
+    }
+    let t3 = s.turns();
+    let t3_items = t3.as_array().unwrap();
+    assert_eq!(t3_items.len(), 3);
+    let t3s = t3.to_string();
+    assert!(!t3s.contains("subju1") && !t3s.contains("subja1"));
+    assert!(t3_items.iter().any(|t| {
+        let txt = t.to_string();
+        txt.contains("subju0") && txt.contains("subji0")
+    }));
+    assert!(t3_items.iter().any(|t| {
+        let txt = t.to_string();
+        txt.contains("ctrlcu1") && txt.contains("ctrlci0")
+    }));
+}
+
+#[test]
+fn claude_uuid_return_replay_conflict_and_recovery() {
+    let s = Sandbox::new("uuid-return-conflict");
+    let other = s.home.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let msg = |file: &str, uuid: &str, kind: &str, parent: &str, cwd: &Path, body: &str| {
+        let mut v = claude_node(&s, file, uuid, kind, parent);
+        v["cwd"] = json!(cwd);
+        v["message"]["content"] = json!(body);
+        v
+    };
+    append(&s.claude("pos"), &[
+        msg("pos", "u1", "user", "", &s.root, "body-ok-original"),
+        msg("pos", "b1", "user", "", &other, "body-ok-foreign"),
+        msg("pos", "u1", "user", "", &s.root, "body-ok-original"),
+        msg("pos", "r1", "assistant", "u1", &s.root, "body-ok-reply"),
+    ]);
+    append(&s.claude("exp"), &[
+        msg("exp", "u2", "user", "", &s.root, "body-exp-original"),
+        msg("exp", "b2", "user", "", &other, "body-exp-foreign"),
+        msg("exp", "u2", "user", "", &s.root, "body-exp-diverged"),
+        msg("exp", "r2", "assistant", "u2", &s.root, "body-exp-reply"),
+        msg("exp", "u3", "user", "", &s.root, "body-next-prompt"),
+        msg("exp", "r3", "assistant", "u3", &s.root, "body-next-reply"),
+    ]);
+    append(&s.claude("imp"), &[
+        msg("imp", "u4", "user", "", &s.root, "body-imp-original"),
+        msg("imp", "b4", "user", "", &other, "body-imp-foreign"),
+        msg("imp", "u4", "user", "", &s.root, "body-imp-diverged"),
+        msg("imp", "r4", "assistant", "", &s.root, "body-imp-reply"),
+    ]);
+    s.sync();
+    let turns: Vec<String> = s.turns().as_array().unwrap().iter().map(|t| t.to_string()).collect();
+    let db = s.db();
+    let norm = |c: &str| format!("CASE typeof(\"{c}\") WHEN 'blob' THEN lower(hex(\"{c}\")) ELSE coalesce(CAST(\"{c}\" AS TEXT),'') END");
+    let tables: Vec<String> = {
+        let mut st = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND coalesce(sql,'') NOT LIKE 'CREATE VIRTUAL TABLE%'").unwrap();
+        let out = st.query_map(params![], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect();
+        out
+    };
+    let query = tables.into_iter().find_map(|t| {
+        let mut ci = db.prepare(&format!("PRAGMA table_info(\"{t}\")")).unwrap();
+        let cols: Vec<(String, i64)> = ci.query_map(params![], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?))).unwrap().map(Result::unwrap).collect();
+        if !cols.iter().any(|(c, _)| c == "parent_id") { return None; }
+        let id_col = cols.iter().find(|(c, _)| c == "id").or_else(|| cols.iter().find(|(_, pk)| *pk == 1))?.0.as_str();
+        let pred = cols.iter().map(|(c, _)| format!("instr(coalesce(CAST(\"{c}\" AS TEXT),''),?1)>0")).collect::<Vec<_>>().join(" OR ");
+        let hit: i64 = db.query_row(&format!("SELECT count(*) FROM \"{t}\" WHERE {pred}"), params!["body-ok-original"], |r| r.get::<_, i64>(0)).unwrap();
+        (hit > 0).then(|| format!("SELECT {},{} FROM \"{t}\" WHERE {pred}", norm(id_col), norm("parent_id")))
+    }).expect("archive table with parent_id");
+    let rows = |needle: &str| -> Vec<(String, String)> {
+        let mut st = db.prepare(&query).unwrap();
+        let out = st.query_map(params![needle], |r| {
+            Ok((r.get::<_, String>(0)?.to_ascii_lowercase(), r.get::<_, String>(1)?.to_ascii_lowercase()))
+        }).unwrap().map(Result::unwrap).collect();
+        out
+    };
+    for foreign in ["body-ok-foreign", "body-exp-foreign", "body-imp-foreign"] {
+        assert!(rows(foreign).is_empty() && !turns.iter().any(|t| t.contains(foreign)), "foreign leaked: {foreign}");
+    }
+    for (prompt, reply) in [("body-ok-original", "body-ok-reply"), ("body-next-prompt", "body-next-reply")] {
+        let (p, r) = (rows(prompt), rows(reply));
+        assert_eq!((p.len(), r.len()), (1, 1), "{prompt}/{reply}");
+        assert!(!p[0].0.is_empty() && r[0].1 == p[0].0, "{reply} -> {prompt}");
+        assert!(turns.iter().any(|t| t.contains(prompt) && t.contains(reply)), "missing turn {prompt}/{reply}");
+    }
+    for (orig, div, rep) in [
+        ("body-exp-original", "body-exp-diverged", "body-exp-reply"),
+        ("body-imp-original", "body-imp-diverged", "body-imp-reply"),
+    ] {
+        let (p, r) = (rows(orig), rows(rep));
+        let div_ids: Vec<String> = rows(div).into_iter().map(|(id, _)| id).collect();
+        assert_eq!((p.len(), r.len()), (1, 1), "{orig}/{rep}");
+        assert!(!p[0].0.is_empty() && r[0].1 != p[0].0, "{rep} misattributed to {orig}");
+        assert!(r[0].1.is_empty() || div_ids.contains(&r[0].1), "{rep} parent {:?}", r[0].1);
+        assert!(!turns.iter().any(|t| t.contains(orig) && t.contains(rep)), "bad turn {orig}/{rep}");
+    }
+}
+
+
+#[test]
+fn preview_archive_guard_edges() {
+    let s = Sandbox::new("guard-future-ver");
+    let _ = s.rollout();
+    s.sync();
+    {
+        let db = s.db();
+        db.execute_batch("PRAGMA user_version = 37;").unwrap();
+    }
+    let out = s.command(&["trace", "sync"]).output().unwrap();
+    assert!(!out.status.success());
+    {
+        let db = s.db();
+        let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 37);
+        db.execute_batch("DROP TABLE IF EXISTS trace_links; CREATE TABLE trace_links(x TEXT);")
+            .unwrap();
+    }
+    let out = s.command(&["trace", "sync"]).output().unwrap();
+    assert!(!out.status.success());
+    {
+        let db = s.db();
+        let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let has_x: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trace_links') WHERE name='x')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, 37);
+        assert!(has_x);
+    }
+}

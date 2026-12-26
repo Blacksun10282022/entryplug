@@ -29,7 +29,9 @@ impl Links {
         Ok(())
     }
     fn save(&self,a:&mut Archive,c:&mut Cursor,uuid:&str,parent:Option<[u8;32]>,mut kind:&str,owner:&str)->Fallible<()> {
-        let (reply,phase)=c.reply.take().unzip();
+        let mut replies=std::mem::take(&mut c.reply);
+        let primary=replies.iter().rposition(|(id,_)|id==&c.parent).or_else(||replies.len().checked_sub(1));
+        let (reply,phase)=primary.map(|i|replies.swap_remove(i)).unzip();
         let Some(node)=digest(uuid).or_else(||reply.as_ref().map(|r|Sha256::digest(format!("reply\0{r}")).into())) else{return Ok(())};
         let mut owner=hex::decode(owner)?;
         let key=params![self.0,c.segment,node];
@@ -38,23 +40,30 @@ impl Links {
         let conflict=previous.is_some();
         if let Some((prior_parent,prior_kind,prior_owner))=previous {
             if prior_parent==parent && prior_kind==kind && prior_owner==owner && reply.is_none() {return Ok(())}
-            // Conflicting definitions never elect a winner, even on a later replay.
-            kind="ambiguous";owner.clear();
+            // Child evidence stays sticky; other conflicts never elect a winner.
+            kind=if prior_kind=="child" || kind=="child" {"child"} else {"ambiguous"};owner.clear();
             a.db.execute("UPDATE trace_links SET parent=NULL,reply=coalesce(reply,?),phase=coalesce(phase,?)
                 WHERE source=? AND segment=? AND node=?",params![reply,phase,self.0,c.segment,node])?;
         } else {
             a.db.prepare_cached("INSERT OR REPLACE INTO trace_links VALUES(?,?,?,?,?,?,?,?)")?
                 .execute(params![self.0,node,c.segment,owner,kind,parent,reply,phase])?;
         }
-        if kind=="pending" || !conflict && !a.db.prepare_cached(
+        let propagate=kind!="pending" && (conflict || a.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM trace_links WHERE source=? AND segment=? AND parent=?)")?
-            .query_row(key,|r|r.get::<_,bool>(0))? {return Ok(())}
+            .query_row(key,|r|r.get::<_,bool>(0))?);
+        for (extra,p) in replies {
+            let part:[u8;32]=Sha256::digest(format!("part\0{}\0{extra}",c.segment)).into();
+            a.db.prepare_cached("INSERT OR REPLACE INTO trace_links VALUES(?,?,?,?,?,?,?,?)")?
+                .execute(params![self.0,part,c.segment,owner,kind,node,extra,if p=="root"{"part"}else{p}])?;
+        }
+        if kind=="ambiguous" && c.active_node==Some(node) {c.begin(String::new());}
+        if !propagate {return Ok(())}
         // CROSS JOIN makes each step start at the frontier, then probe the
         // reverse index. UNION bounds cycles. Update by primary key, never
         // rescan a whole segment for a late edge. A prompt owns a new turn,
         // but cannot grant itself permission to escape a child transcript.
         let mut q=a.db.prepare_cached("WITH RECURSIVE affected(node) AS (
-            SELECT ?3 UNION SELECT t.node FROM affected a CROSS JOIN trace_links t
+            SELECT ?3 UNION SELECT t.node FROM affected a CROSS JOIN trace_links t INDEXED BY trace_parent
               ON t.source=?1 AND t.segment=?2 AND t.parent=a.node AND (?5='child' OR t.phase IS NOT 'root'))
             UPDATE trace_links SET owner=?4,kind=?5 WHERE (source,node) IN (SELECT ?1,node FROM affected)
             RETURNING reply,phase")?;
@@ -99,6 +108,14 @@ impl Links {
         let cwd=parse::field(v,"cwd");
         let id=parse::field(v,"sessionId");
         let switched=!id.is_empty() && safe_id(id)!=c.session;
+        if !switched {
+            if let Some(node)=digest(uuid) {
+                if a.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM trace_links WHERE source=? AND segment=? AND node=? AND kind='child')")?
+                    .query_row(params![self.0,c.segment,node],|r|r.get::<_,bool>(0))? {
+                    a.coverage.children+=1;return Ok(())
+                }
+            }
+        }
         if cwd.is_empty() && kind=="outside" {return self.save(a,c,uuid,None,"outside","")}
         *trusted=root.is_empty() || if cwd.is_empty() {*trusted && !switched} else {sources::norm(cwd)==root};
         if !*trusted || switched {
@@ -115,13 +132,20 @@ impl Links {
         }
         let incoming=if explicit {(owner,kind=="automation" && !switched)} else {active.clone()};
         c.set_owner(&incoming);
+        c.reply.clear();
         parse::consume(a,"claude-code",c,v,locator)?;
+        if c.reply.iter().any(|p|p.1=="ambiguous") {
+            c.reply.retain(|p|p.1!="ambiguous");
+            if v["type"]=="assistant" {c.set_owner(&active);} else {c.begin(String::new());}
+            return self.save(a,c,uuid,None,"ambiguous","")
+        }
         let inherited=c.parent==incoming.0;
         let edge=if switched {None} else if inherited && !explicit {c.active_node} else {parent};
         if !inherited {c.active_node=digest(uuid);}
         let state=if c.parent.is_empty() {"pending"} else if c.automated_parent {"automation"} else {"prompt"};
+        let keep=c.active_node;
         self.save(a,c,uuid,edge,state,&c.parent.clone())?;
-        if inherited {c.set_owner(&active);}
+        if inherited && (keep.is_none() || c.active_node==keep) {c.set_owner(&active);}
         Ok(())
     }
 }
