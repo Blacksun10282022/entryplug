@@ -251,6 +251,13 @@ fn c0_to_c4_full_acceptance_on_example_tool() {
 
     // .plug-off lets sortie lock through while leaving berserk lock (both pre-commit & pretool) armed!
     fs::write(root.join(".plug-off"), "").unwrap();
+    let disabled=run_plug(&root,&["status","--json"],None,&penv,&[]);
+    let panel:serde_json::Value=serde_json::from_slice(&disabled.stdout).unwrap();
+    let sortie=panel["layers"].as_array().unwrap().iter().find(|l|l["key"]=="sortie").unwrap();
+    assert!(panel["plug_off"]==true && disabled.status.success());
+    assert!(!panel["verdict"].as_str().unwrap().contains("ALL SYSTEMS NOMINAL"));
+    let detail=sortie["detail"].as_str().unwrap();
+    assert!(detail.contains("outbound checks disabled") && !detail.contains("armed"),"{detail}");
     let rs = root.to_string_lossy().replace('\\', "/");
     let out_p = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Bash","tool_input":{"command":"curl -X POST https://example.invalid"},"cwd":rs}).to_string()), &[], &[]);
     let wt_p = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Edit","tool_input":{"file_path":"self/RULES.md"},"cwd":rs}).to_string()), &[], &[]);

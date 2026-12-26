@@ -385,7 +385,7 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
         return Vec::new();
     };
     let Ok(mut st) = con.prepare(
-        "SELECT file, doc, kind, tool, situation, verdict, chosen, outcome, due, supersedes, superseded_by, topic, date FROM records",
+        &format!("SELECT file, doc, kind, tool, situation, verdict, chosen, outcome, due, supersedes, superseded_by, topic, date, retired FROM {}",store::RECORDS),
     ) else {
         return Vec::new();
     };
@@ -427,7 +427,7 @@ fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
                 status: String::new(),
                 supersedes: sup_raw,
                 amends: Vec::new(),
-                sqlite_superseded: !sup_by.trim().is_empty(),
+                sqlite_superseded: !sup_by.trim().is_empty() || r.get::<_,bool>(13)?,
             })
         })
         .ok()

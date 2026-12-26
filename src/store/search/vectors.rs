@@ -28,8 +28,8 @@ fn cache_path(cfg: &Config) -> Result<PathBuf> {
 
 // Restrict the source itself. In particular, virtual archive entries need no host path lookup.
 fn eligible(sql: &mut String, opts: &SearchOpts) -> Vec<rusqlite::types::Value> {
-    sql.push_str(" JOIN files f ON f.file=c.file LEFT JOIN records r ON r.file=c.file
-        WHERE f.area!='facts' AND c.kind!='facts' AND c.scope IN ('tools','logs','corpus')");
+    sql.push_str(&format!(" JOIN files f ON f.file=c.file LEFT JOIN {} r ON r.file=c.file
+        WHERE f.area!='facts' AND c.kind!='facts' AND c.scope IN ('tools','logs','corpus')",store::RECORDS));
     let mut values = Vec::new();
     filters(sql, &mut values, opts, false);
     values
@@ -201,7 +201,7 @@ fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, 
         }
     }
     if heaps[0].is_empty() { return Err("no current vectors for these filters, run plug vectors build"); }
-    let mut read = con.prepare(&format!("{COLUMNS}{DECISION}, {EXTENSION} FROM chunks c LEFT JOIN records r ON r.file=c.file WHERE c.rowid=?")).map_err(|_| INDEX)?;
+    let mut read = con.prepare(&format!("{COLUMNS}{DECISION}, {EXTENSION} FROM chunks c LEFT JOIN {} r ON r.file=c.file WHERE c.rowid=?",store::RECORDS)).map_err(|_| INDEX)?;
     heaps.into_iter().map(|heap| {
         heap.into_sorted_vec().into_iter().map(|Reverse((_, Reverse(id)))|
             read.query_row([id], read_row).map_err(|_| INDEX)).collect()

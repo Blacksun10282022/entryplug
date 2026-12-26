@@ -115,6 +115,9 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
     else if wf.area == "record" {
         let refs=|k:&str| shapes::fm_refs(&p.fm,k);
         let sup=refs("supersedes").join(", ");
+        if shapes::fm_str(&p.fm,"status").eq_ignore_ascii_case("superseded") {
+            edges.push((wf.rel.clone(),"superseded".into(),"status".into()));
+        }
         for k in ["supersedes","extends","amends"] {
             edges.extend(refs(k).into_iter().map(|id|(wf.rel.clone(),id,k.into())));
         }
@@ -269,13 +272,14 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     // Some inputs depend on other files. A policy change can revoke a quoted
     // proposal target or a long-message attachment without touching its parent.
     let policies=cfg.exclude_res.iter().map(|r|r.as_str()).collect::<Vec<_>>().join("\0");
-    let stamp=util::sha256_hex(policies.as_bytes());
+    // Reproject existing v3 records once to include their own retirement status.
+    let stamp=format!("2:{}",util::sha256_hex(policies.as_bytes()));
     let prior=tx.query_row("SELECT COALESCE((SELECT value FROM meta WHERE key='projection_policy'),'')",[],|r|r.get::<_,String>(0))
         .map_err(|e|e.to_string())?;
     let stale=stale_spills(cfg,&tx).map_err(|e|e.to_string())?;
     let (mut to_parse, mut skipped) = (Vec::new(), 0);
     for wf in files {
-        let recheck=(prior!=stamp && matches!(wf.area.as_str(),"proposal"|"log")) || (prior.is_empty() && wf.area=="record");
+        let recheck=(prior!=stamp && matches!(wf.area.as_str(),"proposal"|"log")) || (!prior.starts_with("2:") && wf.area=="record");
         if !recheck && !stale.contains(&wf.rel) && existing.get(&wf.rel).is_some_and(|(m,n,sub)|(*m,*n)==(wf.mtime_ns,wf.size) && *sub==wf.sub) {skipped+=1;} else {to_parse.push(wf);}
     }
     tx.execute("INSERT OR REPLACE INTO meta VALUES('projection_policy',?)",[stamp]).map_err(|e|e.to_string())?;
@@ -411,16 +415,16 @@ fn write_index_md(cfg: &Config, con: &Connection) -> Result<(), String> {
         if remaining>0 {push(format!("_+{remaining} available via plug search._"),true);}
         push(String::new(), true);
     }
-    let mut rst = con.prepare("SELECT file, date, tool, kind, situation, verdict FROM records WHERE superseded_by = '' ORDER BY date DESC, file DESC").map_err(|e| e.to_string())?;
+    let mut rst = con.prepare(&format!("SELECT file, date, tool, kind, situation, verdict FROM {} WHERE superseded_by = '' AND NOT retired ORDER BY date DESC, file DESC",store::RECORDS)).map_err(|e| e.to_string())?;
     let recs: Vec<(String, String, String, String, String, String)> = rst.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
     if !recs.is_empty() {
-        push(format!("## Active Records ({} heads)", recs.len()), true);
+        push(format!("## Visible records with no visible replacement ({})", recs.len()), true);
         let mut shown = 0;
         for (f, d, t, k, s, v) in &recs {
             if !push(format!("- {} `{}` [{}] ({}) — {}", d, f, t, k, compact_excerpt(if v.is_empty() { s } else { v })), false) { break; }
             shown += 1;
         }
-        if shown < recs.len() { lines.push(format!("\n_... +{} older active records in `{}` (query via `plug search` / MCP)_", recs.len() - shown, cfg.index_rel)); }
+        if shown < recs.len() { lines.push(format!("\n_... +{} older visible records in `{}` (query via `plug search` / MCP)_", recs.len() - shown, cfg.index_rel)); }
     }
     lines.push(String::new());
     write_page(cfg,&cfg.index_md_path(),&lines.join("\n"),false)

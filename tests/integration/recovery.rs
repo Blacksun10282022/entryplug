@@ -321,6 +321,32 @@ fn takeover_separates_the_named_author_from_the_receiving_client() {
 }
 
 #[test]
+fn handoffs_respect_visible_replacements_and_explicit_retirement() {
+    let r=Sandbox::new();
+    let config=r.0.join("plug.yaml");
+    let visible=fs::read_to_string(&config).unwrap();
+    let prompt="接手 Codex 的 Orchid Trail";
+    r.branch(EAST,"codex","");
+    r.branch(WEST,"codex","supersedes: 2026-03-02-orchid-trail-east.md\n");
+    r.call(&["index"],json!({}));
+    assert!(r.ask("one",prompt).contains(WEST));
+    fs::write(&config,format!("{visible}\nexclude: ['{WEST}']\n")).unwrap();
+    for args in [vec!["index"],vec!["index","--full"]] {
+        r.call(&args,json!({}));
+        let answer=r.ask("two",prompt);
+        assert!(answer.contains(EAST) && !answer.contains(WEST) && answer.contains("visible records"),"{answer}");
+    }
+    fs::write(&config,&visible).unwrap();
+    assert!(!r.save("two").contains(EAST));
+    assert!(r.ask("three",prompt).contains(WEST));
+    fs::write(&config,format!("{visible}\nexclude: ['{WEST}']\n")).unwrap();
+    r.branch(EAST,"codex","status: superseded\n");
+    assert!(!r.ask("four",prompt).contains(EAST));
+    r.call(&["index"],json!({}));
+    assert!(!r.ask("five",&format!("@pin {EAST}")).contains("Explicit handoff"));
+}
+
+#[test]
 fn natural_handoff_uses_live_active_records_and_strict_project_words() {
     let r=Sandbox::new();
     r.branch(EAST,"codex","");

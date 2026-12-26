@@ -32,6 +32,8 @@ pub(crate) fn source_state(cfg: &Config, con: &Connection, scope:&str) -> rusqli
 }
 
 fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>,scope:&str) -> rusqlite::Result<(HashSet<String>,Option<String>)> {
+    let old_records=files.iter().any(|f|f.area=="record") && !con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='projection_policy' AND value LIKE '2:%')",[],|r|r.get::<_,bool>(0))?;
     let mut live: HashMap<_,_> = files.into_iter().map(|f| (f.rel.clone(), f)).collect();
     let area=match scope {
         "memory"=>"area='memory'", "logs"=>"area='log'", "proposals"=>"area='proposal'", "corpus"=>"area='corpus'",
@@ -44,6 +46,7 @@ fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>,scope:
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
         if let Some(source) = live.remove(&file) {
+            if old_records && source.area=="record" {changes+=1;continue;}
             if source.area=="log" && row.get::<_,String>(4)?.trim_end_matches('?')!=source.sub {changes+=1;continue;}
             if (source.mtime_ns,source.size)==info { visible.insert(file);continue; }
             let digest: String = row.get(3)?;
@@ -101,7 +104,7 @@ fn filters(sql: &mut String, vals: &mut Vec<SqlVal>, opts: &SearchOpts, is_books
         if opts.scope == "memory" { sql.push_str(" AND c.scope='tools' AND c.file IN (SELECT file FROM files WHERE area='memory')"); }
         else if opts.scope == "tools,logs" { sql.push_str(" AND c.scope IN ('tools','logs')"); }
         else if opts.scope != "all" { sql.push_str(" AND c.scope = ?"); vals.push(SqlVal::Text(opts.scope.clone())); }
-        if !opts.history { sql.push_str(" AND (r.superseded_by IS NULL OR r.superseded_by = '') AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy','log:duplicate')"); }
+        if !opts.history { sql.push_str(" AND (r.file IS NULL OR (r.superseded_by = '' AND NOT r.retired)) AND c.kind NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending','log:legacy','log:duplicate')"); }
     }
     for (col, val) in [("c.tool = ?", &opts.tool), ("c.kind = ?", &opts.kind), ("c.date >= ?", &opts.date_from), ("c.date != '' AND c.date <= ?", &opts.date_to)] {
         if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) { sql.push_str(" AND "); sql.push_str(col); vals.push(SqlVal::Text(v.into())); }
@@ -113,21 +116,21 @@ const COLUMNS: &str = "SELECT c.id, c.doc, c.title, c.file, c.lstart, c.lend, c.
 const DECISION: &str = ", COALESCE(r.verdict,''), COALESCE(r.outcome,''), COALESCE(r.supersedes,''), COALESCE(r.chosen,'')";
 // Append a named column so the original decision and archive digest offsets stay stable.
 // A direct scalar edge cannot multiply hits or import text from another record.
-const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension, COALESCE(r.superseded_by,'') AS replaced_by";
+const EXTENSION: &str = "COALESCE((SELECT e.dst FROM edges e WHERE e.src=r.file AND e.kind='extends' ORDER BY e.rowid LIMIT 1),'') AS direct_extension, COALESCE(r.superseded_by,'') AS replaced_by, r.retired AS retired";
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchRow> {
     Ok(SearchRow {
         id: r.get(0)?, doc: r.get(1)?, title: r.get(2)?, file: r.get(3)?, lstart: r.get(4)?, lend: r.get(5)?,
         pos: r.get(6)?, scope: r.get(7)?, tool: r.get(8)?, kind: r.get(9)?, date: r.get(10)?, series: r.get(11)?,
         excerpt: r.get(12)?, verdict: r.get(13)?, outcome: r.get(14)?, supersedes: r.get(15)?, chosen: r.get(16)?,
-        extends: r.get("direct_extension")?, superseded_by: r.get("replaced_by")?, record_status: None,
+        extends: r.get("direct_extension")?, superseded_by: r.get("replaced_by")?, record_status: r.get::<_,Option<bool>>("retired")?.map(|retired| if retired {"superseded"} else {"visible"}),
     })
 }
 
 fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &SearchOpts, is_books: bool, limit: usize) -> Result<Vec<SearchRow>, String> {
     let mut sql = if is_books {
-        format!("{COLUMNS}, '', '', '', '', '', '' AS direct_extension, '' AS replaced_by FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
+        format!("{COLUMNS}, '', '', '', '', '', '' AS direct_extension, '' AS replaced_by, NULL AS retired FROM fts JOIN chunks c ON c.rowid = fts.rowid WHERE fts MATCH ?")
     } else {
-        format!("{COLUMNS}{DECISION}, CASE WHEN c.file LIKE 'archive-v3/%' THEN (SELECT sha1 FROM files WHERE file=c.file) ELSE '' END, {EXTENSION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN records r ON r.file = c.file WHERE fts MATCH ?")
+        format!("{COLUMNS}{DECISION}, CASE WHEN c.file LIKE 'archive-v3/%' THEN (SELECT sha1 FROM files WHERE file=c.file) ELSE '' END, {EXTENSION} FROM fts JOIN chunks c ON c.rowid = fts.rowid LEFT JOIN {} r ON r.file = c.file WHERE fts MATCH ?",store::RECORDS)
     };
     let mut vals: Vec<SqlVal> = vec![SqlVal::Text(fts_expr.into())];
     filters(&mut sql, &mut vals, opts, is_books);
@@ -244,7 +247,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
             hash.is_ok_and(|sha|std::fs::read(cfg.root.join(path)).is_ok_and(|b|crate::util::sha1_hex(&b)==sha))
         });
         if !verified { r.superseded_by.clear(); }
-        r.record_status=Some(if verified {"superseded"}else{"unverified"});
+        r.record_status=Some(if verified || r.record_status==Some("superseded") {"superseded"}else{"unverified"});
     }
     if opts.record_telemetry && cfg.kb_dir().is_dir() {
         let scope = opts.scope.as_str();
@@ -259,6 +262,8 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
 }
 
 fn append_pointers(line: &mut String, r: &SearchRow) {
+    if r.record_status==Some("superseded") && r.superseded_by.is_empty() { line.push_str(" | status: superseded"); }
+    if r.record_status==Some("visible") { line.push_str(" | visible in this index"); }
     if r.record_status==Some("unverified") { line.push_str(" | supersession unverified (refresh the index)"); }
     for (label, target) in [("supersedes", r.supersedes.trim()), ("extends", r.extends.trim()), ("superseded_by", r.superseded_by.trim())] {
         if !target.is_empty() { line.push_str(&format!(" | {label}: {target}")); }

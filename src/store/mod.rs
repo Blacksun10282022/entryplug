@@ -9,6 +9,11 @@ use std::path::Path;
 
 pub const SCHEMA_VERSION: &str = "3";
 
+// A record may retire itself without naming a successor. Keep that declaration
+// separate from the reverse link, which exists only while its source is visible.
+pub(crate) const RECORDS: &str = "(SELECT records.*, EXISTS(SELECT 1 FROM edges
+    WHERE src=records.file AND kind='status' AND dst='superseded') AS retired FROM records)";
+
 pub fn open_rw(path: &Path) -> Result<Connection, String> {
     if let Some(p) = path.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
     let existed = path.is_file();

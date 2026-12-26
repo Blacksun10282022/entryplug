@@ -84,7 +84,8 @@ fn check_sortie(cfg: &Config) -> (bool, String) {
     if inst.is_empty() { return (false, "no pilot hooks wired (run plug init --pilot all)".into()); }
     let probs: Vec<String> = inst.iter().flat_map(|a| a.issues.iter().cloned()).collect();
     if !probs.is_empty() { return (false, probs.join("; ")); }
-    (true, format!("armed ({}){}", inst.iter().map(|a| a.pilot.name()).collect::<Vec<_>>().join("+"), if cfg.plug_off() { " (passing through: .plug-off)" } else { "" }))
+    let pilots=inst.iter().map(|a| a.pilot.name()).collect::<Vec<_>>().join("+");
+    (true, if cfg.plug_off() { format!("installed ({pilots}), outbound checks disabled (.plug-off)") } else { format!("armed ({pilots})") })
 }
 
 pub fn build_report(cfg: &Config) -> StatusReport {
@@ -109,9 +110,10 @@ pub fn build_report(cfg: &Config) -> StatusReport {
     let bad: Vec<&LayerStatus> = layers.iter().filter(|l| !l.ok).collect();
     let sync_rate = 100.0 * (layers.len() - bad.len()) as f64 / layers.len() as f64;
     let repo = cfg.root.file_name().and_then(|s| s.to_str()).unwrap_or("UNIT").to_uppercase();
-    let verdict = if bad.is_empty() { format!("SYNC RATE {:.1}% — ALL SYSTEMS NOMINAL. {}, LIFT OFF.", sync_rate, repo) }
-        else { format!("SYNC RATE {:.1}% — PATTERN ORANGE: {} degraded", sync_rate, bad.iter().map(|l| l.label.as_str()).collect::<Vec<_>>().join(" · ")) };
     let plug_off = cfg.plug_off();
+    let verdict = if plug_off && bad.is_empty() { "PLUG OFF — Search and outbound checks disabled. Protected edits remain locked.".into() }
+        else if bad.is_empty() { format!("SYNC RATE {:.1}% — ALL SYSTEMS NOMINAL. {}, LIFT OFF.", sync_rate, repo) }
+        else { format!("SYNC RATE {:.1}% — PATTERN ORANGE: {} degraded", sync_rate, bad.iter().map(|l| l.label.as_str()).collect::<Vec<_>>().join(" · ")) };
     let stats = (!plug_off).then(|| super::review::reminder_stats(cfg));
     let due = stats.as_ref().and_then(|s| {
         let first = s.first_due.as_deref()?;
