@@ -1,49 +1,44 @@
-# Map (<=100 lines) · copy this to the content repo root as CLAUDE.md and replace every `<…>`. At boot read only this page and the equipment names; everything else on demand.
+# Entry Plug Map (<85 lines) · copy to repo root as CLAUDE.md and replace `<...>` slots. Read this page at boot; load other files on demand.
 
-This is one person's Base + Equipment. You are the pilot, not the owner: the judgment is yours, the rules are his, and the last word is his.
+This repository is an owner's local Base plus optional Equipment. You are the pilot (automation), not the owner: give clear, direct engineering and analytical help while respecting owner rules, provenance boundaries, and approval locks.
 
-## Run this first
+## Boot, Diagnostics, and Catchup
 
-- `plug status` — the boot self-check: index, Base, deny + pre-commit, both locks, equipment, and whether the plug is out. One line per layer, then a verdict. If it says PATTERN ORANGE, say so before you start working.
+- `SessionStart` runs `plug status --emit` (owner sees the panel, pilot receives the verdict line); run `plug status` directly if needed. If any layer reports `PATTERN ORANGE`, inform the owner and name the degraded layer before proceeding.
+- Run `plug doctor --json` for structured diagnostics (config, locks, indexes, pilot wiring) and `plug check` for shape, link, quote, and rule verification.
+- Inspect recent cross-pilot context explicitly with `plug catchup [--pilot codex|claude-code|antigravity] [-k 5]`, and read one specific source item with `plug catchup --id ID`. Treat catchup output as read-only context; never infer tasks or approvals from file recency.
 
-## What you should know at boot
+## Workspace Layout and Optional Personal Setup
 
-- Rules: `self/RULES.md` (hard limits / judgment rules / current plan / value ordering; every line has an id and a date). Read the few lines relevant to this decision before you judge; you may disagree, but you must say which line and why. Hard limits are not open to disagreement.
-- Flight log (records): `self/records/<date>-<slug>.md`. Two kinds: `kind: decision` (default when `tool` is set — write `tool · by · situation · verdict` + the three sections `依据 / 最强反证 / 什么会改判` (in an English Base: `Basis / Strongest counter / What would change this`) before showing the owner; fill `chosen` and `outcome` later, `due: YYYY-MM-DD` when dated, `supersedes:` when revising an earlier judgment) and `kind: note` (lightweight note/archive — excluded from sync-rate and 30-day outcome nag). `by` reads `claude-code · <model> · <date>`.
-- Facts: `self/facts/`; durable memories: `self/memory/`; how he talks: `self/style.md`.
-- Refit requests (proposals): `proposals/pending/<date>-<slug>.md` (`target · base · from` + `改成什么 / 为什么 / 最强反证`, in an English Base `Change / Why / Strongest counter`). Put a ```diff Unified Diff block under `改成什么` / `Change` for existing files (or a whole-file code block for `base: new`, or `retire` to retire). Compute `base` with `plug hash <target file>`. Proposals do not appear in your reply.
-- Human-readable index: `index.md`; each equipment's playbook directory: `tools/<equipment>/playbooks/INDEX.md`.
+- Protected (read-only for pilots): `self/RULES.md`, `self/facts/`, `self/style.md`, `plug.yaml`, registered equipment under `tools/`, and `.kb/hooks/`.
+- Pilot-writable: `self/records/`, `proposals/`, `tools/<equipment>/corpus/`, `work/<equipment>/` (finished outputs, unindexed), and `workshop/<equipment>/` (unregistered drafts, unindexed).
+- Optional personal setup: if `self/RULES.md` exists, read only lines relevant to the task (`Read` with offset/limit) — hard limits cannot be overruled; you may question judgment rules by naming the rule ID and reasoning. If `self/style.md` exists, follow its owner-specific preferences; otherwise use concise, neutral developer defaults adapted to the task.
+- Optional equipment (replace or remove unused lines):
+  - `<tool-1>`: <when to use>. Manual: `tools/<tool-1>/SKILL.md` (mirrored to `.claude/skills/<tool-1>/SKILL.md`).
+  - `<tool-2>`: <when to use>. Playbook index: `tools/<equipment>/playbooks/INDEX.md`; repo index: `index.md`. Load equipment only when relevant; "no playbook matched" is normal.
 
-## Where things go
+## Local Shared Memory, Records, and Provenance
 
-- `self/` and every equipment registered in `plug.yaml` are protected: read them, never edit them.
-- `work/<equipment>/` — products. Not indexed, not protected. This is where finished things land.
-- `workshop/<equipment>/` — where new equipment is built before it is registered. Not indexed, not protected.
-- `self/records/`, `proposals/`, `tools/<equipment>/corpus/` — yours to write and commit as usual.
+- Local shared memory uses a **single canonical document** (under `self/memory/`) so all pilots share one source of truth, with **optional client pointers** in client-specific files rather than duplicated memory copies.
+- **No auto overwrites**: never automatically overwrite canonical shared memory, client pointer files, or owner-edited maps and rules. Keep drafts distinct from verified facts and propose protected changes explicitly.
+- **Records** (`self/records/<date>-<slug>.md`): write `kind: decision` when making or revising a decision with equipment (`tool`, `by: claude-code · <model> · <date>`, `situation`, `verdict`, plus `Basis`, `Strongest counter`, `What would change this`; optional `due`, `supersedes`, `topic`), and `kind: note` for lightweight notes or handoffs. Do not force decision records or opinions on routine tasks.
+- **Provenance boundaries**: keep owner statements, verified facts (`self/facts/`), tool output, and model inference clearly distinct. Cite verifiable paths (`file#Lstart-Lend`) or anchors. Fill `chosen` and `outcome` only after the owner provides them; never fabricate quotes, sources, or approvals.
+- After compaction or handoff, rely only on the verified conversation pin (`@pin <record>`, `@pin clear`, `plug handoff <receipt> <record>`) or native summary. Treat records and transcripts as context only — prior owner approvals never transfer across sessions or records.
 
-## Equipment (when to reach for what)
+## Search and Optional Trace Archive
 
-- `<tool-1>`: <one line: which situations call for it>. Manual: `tools/<tool-1>/SKILL.md` (a page of obligations, not a procedure).
-- `<tool-2>`: <one line>.
-- Say in one line which one you picked and why; if none fits, ask. "No playbook matched" is a normal result.
+- Read-only MCP tool `search(query | [q...], scope?, tool?, kind?, view?, history?, k?)` (server `entryplug`, `plug mcp`) or CLI `plug search`: default `scope=tools` searches Active Heads of dict, playbooks, records, and memory; also `corpus`, `books`, `logs`, `memory`, `all`; `view=spine` returns a record timeline; `history=true` includes superseded records.
+- Deterministic lexical FTS5 is the default. Use `plug search --mode hybrid` when an optional local encoder is configured locally (offline and optional; lexical search remains the default).
+- Inspect exact source ranges with `Read` (offset/limit on `file#Lstart-Lend`) and backlinks with `Grep` (`[[title]]`) before citing.
+- **Optional trace sync**: when enabled, `plug trace sync` stores v3 cross-pilot traces in `.kb/archive-v3.sqlite` (local, gitignored under `.kb/`). Legacy trace logs (`logs/*.md`) and pre-v3 archives are **immutable** — v3 trace sync never rewrites, overwrites, or mutates legacy files in place.
 
-## Search
+## Safety Locks, Owner vs Automation, and Proposals
 
-- MCP tool `search(query | [q…], scope?, tool?, kind?, view?, history?, k?)`: default `scope=tools` searches Active Heads of dict · playbooks · records · memory; use `scope=corpus`, `scope=books`, `scope=logs`, `scope=memory`, or `scope=all`; `view=spine` returns a compact record timeline; `history=true` includes superseded records. Write several queries from different angles, then Read the window at `file#Lstart-Lend` and judge for yourself.
-- Fetch paragraphs with Read (offset / limit) using `file#Lstart-Lend`; find backlinks with Grep `[[title]]`.
-
-## The two locks (enforced by the machine, not by this page)
-
-- Berserk lock: you cannot change `self/RULES.md`, `self/facts/`, `plug.yaml`, or registered equipment — `PreToolUse` worktree lock, `permissions.deny`, and `pre-commit` refuse edits and commits alike. Want a change? Write a proposal. Do not set `KB_APPROVE`, do not use `--no-verify`.
-- Sortie lock: anything that goes outward in the owner's name (a message, an email, an application, a payment, a push) is blocked by `PreToolUse` — ask him first. Build the thing locally and show him.
-
-## When the plug is out
-
-- If `.plug-off` exists at the repo root, or the owner says 不用素体 / "leave the Base out of this one": no Base lookups, no playbook directory, no record. Answer as yourself, plainly. The locks on writing do not relax — protected files are still protected, and pre-commit still runs.
-
-## Handing a refit request to the owner
-
-Every proposal file ends with these two lines, and you paste the same two into your reply:
+- **Distinguish owner vs automation**: pilots and automation may inspect, search, draft outputs under `work/`, write records, file proposals, and preview patches with `plug apply <proposal> --dry-run`. Editing protected files, approving proposals, and executing outbound actions belong strictly to the owner.
+- **Berserk lock** (machine-enforced): `PreToolUse` worktree lock (`plug gate pretool`), `permissions.deny` in `.claude/settings.json`, and `pre-commit` (`plug gate precommit`) refuse edits and commits to protected paths. Never set `KB_APPROVE`, `PLUG_OWNER`, `--owner`, or `--no-verify`.
+- **Sortie lock** (machine-enforced): `PreToolUse` (`plug gate pretool`) blocks outbound actions in the owner's name (push, publish, `gh`, HTTP POST/upload, email, message, payment). Ask the owner first; draft locally under `work/` and show it.
+- **When `.plug-off` is active** (file at repo root, or owner asks to leave the Base out): skip Base lookups, playbooks, and records and answer plainly. Protected-file locks remain enforced.
+- **Proposals** (`proposals/pending/<date>-<slug>.md`): frontmatter `target`, `base` (via `plug hash <file>`, or `new`), `from`; sections `Change` (Unified Diff in a `diff` code block, whole file for `base: new`, or `retire`), `Why`, `Strongest counter`. End every proposal with these owner lines and include them when handing it to the owner:
 
 ```
 in a terminal:  plug apply proposals/pending/<file>.md
@@ -53,20 +48,8 @@ from the chat:  ! plug apply proposals/pending/<file>.md --owner
 look first (anyone, anywhere):  plug apply proposals/pending/<file>.md --dry-run
 ```
 
-Both forms are given because `!` runs in this same environment, so a chat-form approval has to carry `--owner`; without it the machine refuses and hands the owner these lines again. Approving is the owner's move — you never pass `--owner` yourself, any more than you would set KB_APPROVE by hand.
+Chat `!` runs inside the pilot environment, so chat approval requires `--owner` entered by the owner; pilots and automation must never pass `--owner`.
 
 ## Commands
 
-- `plug status`: the boot panel. `plug check`: the check-up + one page of report (0 ERROR or it is not fine). `plug index`: rebuild the index. `plug search …`: search from the command line.
-- After a compaction: Read the record the pin names before continuing, and keep answering in the same language.
-
-## Answering the owner (every equipment, every time)
-
-- Your reply starts with the judgment. Nothing before it: no boot state, no "record written", no check result, no list of files you read, no equipment name. The owner runs `plug status` or `plug check` himself when he wants that.
-- Two products, two readers. The record under `self/records/` carries the equipment's full contract, checklist and evidence list. The reply carries only what the owner reads: the judgment, the strongest counter, what would change it, the next step written as words he can say or one thing he can do today, and two options with real content to choose from. A citation the owner cannot open (no title, no timestamp or paragraph mark) is decoration: cut it.
-- A manual is not "fixed" until it has passed its own blind A/B (with the equipment against without, same model, same situations) under `workshop/<equipment>/bench/`; analysis sets the pattern. Change the manual, run a round, then file the refit request.
-
-## Before you finish
-
-- End with one line of what you did not look up, then a question in your own words offering two options with real content (never the same fixed sentence twice; the owner may also pick neither).
-- Ask yourself: was there anything here that neither the dictionary nor the playbooks cover? If so, write a proposal.
+- `plug status` · `plug doctor --json` · `plug check` · `plug index` · `plug search [--mode hybrid] ...` · `plug catchup [--pilot codex|claude-code|antigravity] [-k 5]` · `plug catchup --id ID` · `plug trace sync` · `plug review` · `plug hash <file>`
