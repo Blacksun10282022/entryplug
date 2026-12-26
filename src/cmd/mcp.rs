@@ -13,6 +13,8 @@ fn tool_schema() -> Value {
             "properties": {
                 "query": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
                 "scope": {"type": "string", "enum": ["tools", "corpus", "books", "logs", "memory", "all"], "default": "tools"},
+                "mode": {"type": "string", "enum": ["lexical", "hybrid", "vector"], "default": "lexical", "description":"Local vectors require a prebuilt cache. Falls back to lexical if unavailable."},
+                "format": {"type": "string", "enum": ["text", "json"], "default": "text"},
                 "tool": {"type": "string"}, "kind": {"type": "string"}, "date_from": {"type": "string"},
                 "date_to": {"type": "string"}, "series": {"type": "string"},
                 "history": {"type": "boolean", "default": false},
@@ -52,10 +54,14 @@ pub fn handle_message(cfg: &Config, msg: &Value) -> (Option<Value>, Option<Value
                 view: gs("view").unwrap_or_else(|| "compact".into()),
                 k: a.get("k").and_then(|v| v.as_u64()).unwrap_or(8) as usize,
                 per_doc: a.get("per_doc").and_then(|v| v.as_u64()).unwrap_or(2) as usize,
-                check_stale: true, record_telemetry: true,
+                check_stale: true, record_telemetry: true, mode: gs("mode").unwrap_or_else(|| "lexical".into()),
             };
-            match search::search(cfg, &opts) {
-                Ok(res) => (Some(json!({"content": [{"type": "text", "text": search::format_rows(&res)}], "isError": false})), None),
+            // A long-running server must honor new exclusions and index locations immediately.
+            match crate::config::load(&cfg.root).and_then(|fresh| search::search(&fresh, &opts)) {
+                Ok(res) => {
+                    let text = if a["format"] == "json" { json!(res).to_string() } else { search::format_rows(&res) };
+                    (Some(json!({"content": [{"type": "text", "text": text}], "isError": false})), None)
+                }
                 Err(e) => (Some(json!({"content": [{"type": "text", "text": e}], "isError": true})), None),
             }
         }

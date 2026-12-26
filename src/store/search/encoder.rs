@@ -1,0 +1,171 @@
+//! A trusted, local helper. Neither the search DB nor an MCP request can name executable code.
+use crate::config::Config;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, SystemTime};
+
+pub(super) type Result<T> = std::result::Result<T, &'static str>;
+pub(super) const MAX_DIM: usize = 4096;
+const BAD_CONFIG: &str = "set absolute trusted ENTRYPLUG_PYTHON, ENTRYPLUG_ENCODER, ENTRYPLUG_TOKENIZER, ENTRYPLUG_MODEL outside the content root";
+const BAD_RESPONSE: &str = "invalid local encoder response";
+const OFFLINE: &str = "local encoder unavailable";
+const MAX_REPLY: u64 = 16 * 1024 * 1024;
+
+#[derive(PartialEq)]
+struct Settings {
+    paths: [PathBuf; 4],
+    stamps: Vec<(SystemTime, u64)>,
+    prefix: String,
+    device: String,
+    batch: usize,
+}
+
+fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\") || path.to_string_lossy().starts_with("//") {
+        return Err(BAD_CONFIG);
+    }
+    let real = fs::canonicalize(path).map_err(|_| BAD_CONFIG)?;
+    if !real.is_file() || real.starts_with(root) || (cfg!(windows) && real.to_string_lossy().to_lowercase().starts_with(&(root.to_string_lossy().to_lowercase() + "\\"))) {
+        return Err(BAD_CONFIG);
+    }
+    // Preserve a virtualenv's python symlink. Launch with an isolated import path and trusted cwd.
+    Ok(path.to_owned())
+}
+
+impl Settings {
+    fn read(cfg: &Config, flags: &HashMap<&str, &str>) -> Result<Self> {
+        let root = fs::canonicalize(&cfg.root).map_err(|_| BAD_CONFIG)?;
+        let get = |name: &str, default: &str| {
+            flags.get(name).map(|v| v.to_string())
+                .or_else(|| std::env::var(format!("ENTRYPLUG_{}",name.to_ascii_uppercase().replace('-', "_"))).ok())
+                .unwrap_or_else(|| default.to_string())
+        };
+        let file = |k| local_file(&root, Path::new(&get(k, "")));
+        let paths = [file("python")?, file("encoder")?, file("tokenizer")?, file("model")?];
+        let mut stamps = Vec::new();
+        for p in &paths {
+            let meta = fs::metadata(p).map_err(|_| BAD_CONFIG)?;
+            stamps.push((meta.modified().map_err(|_| BAD_CONFIG)?, meta.len()));
+        }
+        let (prefix, device) = (get("prefix", "e5"), get("device", "auto"));
+        let batch = get("batch-size", "16").parse().ok().filter(|n| (1..=64).contains(n)).ok_or("batch-size must be 1..64")?;
+        if !matches!(device.as_str(), "auto" | "cpu" | "cuda") || !matches!(prefix.as_str(), "e5" | "none") {
+            return Err("invalid --device or --prefix");
+        }
+        Ok(Self { paths, stamps, prefix, device, batch })
+    }
+
+    fn fingerprint(&self) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(b"entryplug-passage-v1/");
+        digest.update(crate::store::SCHEMA_VERSION.as_bytes());
+        digest.update(self.prefix.as_bytes());
+        for path in &self.paths[1..] {
+            let mut file = File::open(path).map_err(|_| BAD_CONFIG)?;
+            let mut part = Sha256::new();
+            io::copy(&mut file, &mut part).map_err(|_| BAD_CONFIG)?;
+            digest.update(part.finalize());
+        }
+        Ok(hex::encode(digest.finalize()))
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Reply {
+    pub vectors: Vec<Vec<f32>>,
+    pub device: String,
+}
+
+struct Process {
+    child: Child,
+    requests: SyncSender<(Vec<u8>, SyncSender<Vec<u8>>)>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Process {
+    fn spawn(s: &Settings) -> Result<Self> {
+        let [python, script, tokenizer, model] = &s.paths;
+        let mut child = Command::new(python).args(["-I", "-X", "utf8"]).arg(script)
+            .current_dir(script.parent().ok_or(BAD_CONFIG)?)
+            .arg("--tokenizer").arg(tokenizer).arg("--model").arg(model)
+            .arg("--device").arg(&s.device).arg("--prefix").arg(&s.prefix)
+            .arg("--batch-size").arg(s.batch.to_string())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().map_err(|_| OFFLINE)?;
+        let mut input = child.stdin.take().ok_or(OFFLINE)?;
+        let mut output = BufReader::new(child.stdout.take().ok_or(OFFLINE)?);
+        let (requests, rx) = mpsc::sync_channel::<(Vec<u8>, SyncSender<Vec<u8>>)>(1);
+        let process = Self { child, requests };
+        // A stalled write as well as a stalled read is subject to the caller's timeout.
+        std::thread::Builder::new().spawn(move || {
+            for (data, sender) in rx {
+                let mut buf = Vec::new();
+                if input.write_all(&data).and_then(|_| input.flush()).is_err()
+                    || output.by_ref().take(MAX_REPLY).read_until(b'\n', &mut buf).is_err()
+                    || !buf.ends_with(b"\n") || sender.send(buf).is_err() { break; }
+            }
+        }).map_err(|_| OFFLINE)?;
+        Ok(process)
+    }
+
+    fn request(&self, texts: &[String], kind: &str) -> Result<Reply> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut bytes = serde_json::to_vec(&json!({"texts":texts, "kind":kind})).map_err(|_| BAD_RESPONSE)?;
+        bytes.push(b'\n');
+        self.requests.send((bytes, tx)).map_err(|_| OFFLINE)?;
+        let line = rx.recv_timeout(Duration::from_secs(if kind == "query" { 30 } else { 120 })).map_err(|_| OFFLINE)?;
+        let mut result: Reply = serde_json::from_slice(&line).map_err(|_| BAD_RESPONSE)?;
+        if result.vectors.len() != texts.len() || texts.is_empty() || !matches!(result.device.as_str(), "cpu" | "cuda") { return Err(BAD_RESPONSE); }
+        let dim = result.vectors[0].len();
+        if !(1..=MAX_DIM).contains(&dim) { return Err(BAD_RESPONSE); }
+        for v in &mut result.vectors {
+            let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+            if !norm.is_finite() || norm == 0. || v.len() != dim { return Err(BAD_RESPONSE); }
+            for x in v { *x = (f64::from(*x) / norm) as f32; }
+        }
+        Ok(result)
+    }
+}
+
+pub(super) struct Encoder {
+    settings: Settings,
+    pub fingerprint: String,
+    process: Option<Process>,
+}
+
+impl Encoder {
+    pub fn encode(&mut self, texts: &[String], kind: &str) -> Result<Reply> {
+        if self.process.is_none() { self.process = Some(Process::spawn(&self.settings)?); }
+        let result = self.process.as_ref().unwrap().request(texts, kind);
+        if result.is_err() { self.process = None; }
+        result
+    }
+}
+
+// The stdio MCP server is serial. Keep one worker warm across calls, never storing queries.
+thread_local! { static CLIENT: RefCell<Option<Encoder>> = const { RefCell::new(None) }; }
+pub(super) fn using<T>(cfg: &Config, flags: &HashMap<&str, &str>, f: impl FnOnce(&mut Encoder) -> Result<T>) -> Result<T> {
+    let settings = Settings::read(cfg, flags)?;
+    CLIENT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|cached| cached.settings != settings) {
+            let fingerprint = settings.fingerprint()?;
+            *slot = Some(Encoder { settings, fingerprint, process: None });
+        }
+        f(slot.as_mut().unwrap())
+    })
+}
+pub fn shutdown() { CLIENT.with_borrow_mut(|slot| *slot = None); }
