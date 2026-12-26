@@ -317,3 +317,31 @@ fn archive_rows_are_filtered_before_the_sql_candidate_budget() {
     db.execute("DELETE FROM messages WHERE id LIKE 'revoked%'",[]).unwrap();
     assert_eq!(search()["rows"][0]["file"],"archive-v3/survivor.md");
 }
+
+#[test]
+fn physical_archive_exclusion_revokes_a_custom_cache_root_before_reindexing() {
+    let f=Fixture::new();
+    let config=f.base.join("plug.yaml");
+    let original=fs::read_to_string(&config).unwrap().replace(".kb/state.sqlite","local/state.sqlite");
+    fs::write(&config,&original).unwrap();
+    Fixture::ok(f.command().env("PLUG_TRACE_SOURCES","").args(["trace","sync"]).output().unwrap());
+    let db=rusqlite::Connection::open(f.base.join("local/archive-v3.sqlite")).unwrap();
+    db.execute("INSERT INTO messages VALUES('physical','codex','one','2026-01-02T10:00:24','user',
+        'physicalarchiveentry','complete','prompt',1,'fixture','','')",[]).unwrap();
+    f.index();
+    let query=||f.json(&["search","physicalarchiveentry","--scope","logs","--json","--no-stale"]);
+    let catchup=||f.command().args(["catchup","--id","physical","--json"]).output().unwrap();
+    assert_eq!(query()["total"],1);
+    assert!(Fixture::ok(catchup()).contains("physicalarchiveentry"));
+    for excluded in ["local/archive-v3.sqlite","archive-v3/messages.md"] {
+        fs::write(&config,format!("{original}\nexclude: ['{excluded}']\n")).unwrap();
+        assert_eq!(query()["total"],0);
+        let call=catchup();
+        assert!(!call.status.success() && call.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&call.stderr).contains("current policy"));
+    }
+    f.index();
+    fs::write(config,original).unwrap();
+    assert_eq!(query()["total"],0, "the excluded projection must be gone");
+    assert!(Fixture::ok(catchup()).contains("physicalarchiveentry"),"native history is preserved");
+}

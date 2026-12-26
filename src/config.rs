@@ -149,6 +149,14 @@ impl Config {
     pub fn hooks_dir(&self) -> PathBuf { self.root.join(&self.hooks_rel) }
     pub fn pin_path(&self) -> PathBuf { self.root.join(&self.pin_rel) }
     pub fn kb_dir(&self) -> PathBuf { self.index_path().parent().unwrap_or(&self.root).to_path_buf() }
+    pub fn readable_archive(&self) -> Result<PathBuf, &'static str> {
+        let path = self.kb_dir().join("archive-v3.sqlite");
+        if self.plug_off() || self.is_excluded("archive-v3/messages.md") || self.is_excluded(&self.rel(&path)) {
+            return Err("archive not available under current policy");
+        }
+        if path.is_symlink() { return Err("unsafe archive link"); }
+        Ok(path)
+    }
     pub fn logs_dir(&self) -> Option<PathBuf> { self.logs_rel.as_ref().map(|r| util::resolve_existing_or_lexical(&self.root.join(r))) }
     pub fn plug_off(&self) -> bool { self.root.join(".plug-off").exists() }
     pub fn shape_ok(&self) -> bool { SUPPORTED_SHAPES.contains(&self.shape_version) }
@@ -291,7 +299,7 @@ pub fn walk(cfg: &Config) -> Vec<WalkFile> {
         collect_dir(&ldir, false, &["md"], &mut buf);
         for (p, mtime_ns, size) in buf.drain(..) {
             if let Some(rel) = p.file_name().and_then(|s| s.to_str()).filter(|n| n.len() == 13 && n.as_bytes()[4] == b'-' && n.as_bytes()[7] == b'-').map(|n| format!("logs/{}", n)) {
-                if cfg.is_excluded(&rel){continue;}
+                if cfg.is_excluded(&rel) || cfg.is_excluded(&cfg.rel(&p)){continue;}
                 out.push(WalkFile { path: p, rel, area: "log".into(), sub: "logs".into(), tool: String::new(), mtime_ns, size });
             }
         }

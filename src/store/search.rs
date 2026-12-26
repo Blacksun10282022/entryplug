@@ -66,9 +66,9 @@ struct Visibility<'a> {
 }
 impl<'a> Visibility<'a> {
     fn new(cfg: &'a Config, hidden: HashSet<String>, scope: &str) -> Self {
-        let archive = if matches!(scope,"logs"|"all"|"tools,logs") && !cfg.plug_off() && !cfg.is_excluded("archive-v3/messages.md") {
-            let path = cfg.kb_dir().join("archive-v3.sqlite");
-            if path.is_symlink() { None } else { store::open_ro(&path).ok().filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok()) }
+        let archive = if matches!(scope,"logs"|"all"|"tools,logs") {
+            cfg.readable_archive().ok().and_then(|p| store::open_ro(&p).ok())
+                .filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok())
         } else { None };
         Self { cfg, hidden, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
     }
@@ -103,7 +103,7 @@ impl<'a> Visibility<'a> {
         let Some(root) = self.cfg.logs_dir() else { return false; };
         let dir = root.join("粘贴");
         let path = dir.join(format!("{hash}.txt"));
-        if dir.is_symlink() || path.is_symlink() || !path.is_file() { return false; }
+        if self.cfg.is_excluded(&self.cfg.rel(&path)) || dir.is_symlink() || path.is_symlink() || !path.is_file() { return false; }
         let Ok(file) = std::fs::File::open(path) else { return false; };
         let mut body=String::new();
         const LIMIT: u64 = 64*1024*1024;

@@ -19,9 +19,7 @@ fn read_row(row:&rusqlite::Row,full:bool)->rusqlite::Result<Value>{
 }
 
 pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
-    if cfg.plug_off() || cfg.is_excluded("archive-v3/messages.md"){return Err("archive not available under current policy".into());}
-    let path=cfg.kb_dir().join("archive-v3.sqlite");
-    if path.is_symlink(){return Err("unsafe archive link".into());}
+    let path=cfg.readable_archive()?;
     let db=store::open_ro(&path).map_err(|_|"archive unavailable; run plug trace sync")?;
     db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|e|e.to_string())?;
     let s=|k:&str|a[k].as_str().unwrap_or("");

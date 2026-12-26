@@ -104,10 +104,10 @@ pub(super) fn project(cfg:&Config, db:&Connection)->Result<(usize,usize),String>
         let rows=st.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
         rows.collect::<Result<_,_>>().map_err(err)?
     };
-    let path=cfg.kb_dir().join("archive-v3.sqlite");
     let mut n=0;
-    if path.is_file() && !path.is_symlink() && !cfg.plug_off() && !cfg.is_excluded("archive-v3/messages.md") && !cfg.is_excluded(&cfg.rel(&path)) {
+    if let Some(path)=cfg.readable_archive().ok().filter(|p| p.is_file()) {
         let a=store::open_ro(&path)?;
+        a.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(err)?;
         let mut stmt=a.prepare("SELECT id,pilot,at,role,kind,body,status FROM messages WHERE role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation') AND body<>'' ORDER BY rowid").map_err(err)?;
         let mut rows=stmt.query([]).map_err(err)?;
         while let Some(r)=rows.next().map_err(err)? {
