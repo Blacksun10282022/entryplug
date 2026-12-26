@@ -77,7 +77,8 @@ fn flush(con: &Connection, encoder: &mut Encoder, batch: &mut Vec<Passage>, stat
 fn build(cfg: &Config, opts: &SearchOpts, encoder: &mut Encoder) -> Result<Stats> {
     let source = store::open_ro(&cfg.index_path()).map_err(|_| INDEX)?;
     source.execute_batch("BEGIN").map_err(|_| INDEX)?;
-    let access = Visibility { cfg, hidden: super::inactive_files(cfg, &source).map_err(|_| INDEX)? };
+    if !store::is_v2_schema(&source) { return Err(INDEX); }
+    let access = Visibility::new(cfg, super::source_state(cfg, &source).map_err(|_| INDEX)?.0, &opts.scope);
     let mut cache = store::open_rw(&cache_path(cfg)?).map_err(|_| CACHE)?;
     cache.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS info (id INTEGER PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL);
@@ -106,6 +107,7 @@ fn build(cfg: &Config, opts: &SearchOpts, encoder: &mut Encoder) -> Result<Stats
             if !access.allows(&file) { continue; }
             let mut p = Passage { rowid:r.get(0).map_err(|_| INDEX)?, file, sha1:r.get(2).map_err(|_| INDEX)?,
                 chunk:r.get(3).map_err(|_| INDEX)?, start:r.get(4).map_err(|_| INDEX)?, scope:r.get(7).map_err(|_| INDEX)?, text:String::new() };
+            if !access.current(&p.file,&p.sha1) { continue; }
             seen.execute([p.rowid]).map_err(|_| CACHE)?;
             if reusable.exists(params![p.rowid,p.file,p.sha1,p.chunk,p.start,p.scope,stats.dimension.saturating_mul(4)]).map_err(|_| CACHE)? {
                 stats.reused += 1;
@@ -169,7 +171,7 @@ fn scores(bytes: &[u8], queries: &[Vec<f32>], scratch: &mut Vec<f32>) -> Result<
 }
 
 fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, queries: &[Vec<f32>]) -> Result<Vec<Vec<SearchRow>>> {
-    let mut sql = String::from("SELECT c.rowid,c.file,v.data FROM chunks c JOIN dense.vectors v
+    let mut sql = String::from("SELECT c.rowid,c.file,v.data,f.sha1 FROM chunks c JOIN dense.vectors v
         ON v.rowid=c.rowid AND v.file=c.file AND v.chunk=c.id AND v.start=c.lstart");
     let values = eligible(&mut sql, opts);
     sql.push_str(" AND v.sha1=f.sha1");
@@ -183,11 +185,16 @@ fn rank(access: &Visibility, con: &Connection, opts: &SearchOpts, limit: usize, 
         let rowid: i64 = row.get(0).map_err(|_| CACHE)?;
         let bytes = row.get_ref(2).map_err(|_| CACHE)?.as_blob().map_err(|_| CACHE)?;
         scores(bytes, queries, &mut scratch)?;
+        let mut checked = false;
         for (q, heap) in queries.iter().zip(&mut heaps) {
             let dot = q.iter().zip(&scratch).map(|(a,b)| a*b).sum::<f32>();
             let rank = Reverse(((dot.clamp(-1.,1.) + 1.).to_bits(), Reverse(rowid)));
-            if heap.len() < limit { heap.push(rank); }
-            else if rank < *heap.peek().unwrap() { *heap.peek_mut().unwrap() = rank; }
+            if heap.len() == limit && rank >= *heap.peek().unwrap() { continue; }
+            if !checked {
+                if !access.current(file,row.get_ref(3).map_err(|_| CACHE)?.as_str().map_err(|_| CACHE)?) { break; }
+                checked = true;
+            }
+            if heap.len() < limit { heap.push(rank); } else { *heap.peek_mut().unwrap() = rank; }
         }
     }
     if heaps[0].is_empty() { return Err("no current vectors for these filters, run plug vectors build"); }
@@ -215,10 +222,24 @@ pub(super) fn retrieve(access: &Visibility, con: &Connection, opts: &SearchOpts,
     })
 }
 
+fn literal(text: &str, needle: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.match_indices(needle).any(|(at,_)| {
+        let end = at+needle.len();
+        !(needle.as_bytes()[0].is_ascii_alphanumeric() && at>0 && lower.as_bytes()[at-1].is_ascii_alphanumeric()
+          || needle.as_bytes()[needle.len()-1].is_ascii_alphanumeric() && end<lower.len() && lower.as_bytes()[end].is_ascii_alphanumeric())
+    })
+}
+
 // Reciprocal rank fusion is invariant to model score scale. Count a chunk once per source
 // even when both the strict BM25 and the OR fallback find it. Protect literal matches.
 pub(super) fn fuse(raw: &str, lexical: Vec<SearchRow>, vector: Vec<SearchRow>) -> Vec<SearchRow> {
     let needle = raw.trim().to_lowercase();
+    // Opaque identifiers have no useful neighborhood. Preserve explicit pure vector search.
+    if needle.len() >= 12 && needle.bytes().all(|b|b.is_ascii_alphanumeric()) &&
+        needle.bytes().any(|b|b.is_ascii_digit()) && needle.bytes().any(|b|b.is_ascii_alphabetic()) {
+        return lexical;
+    }
     let mut indices = HashMap::new();
     let mut rows = Vec::<(bool, f64, SearchRow)>::new();
     for (items, weight) in [(lexical, 1.05), (vector, 1.0)] {
@@ -231,7 +252,7 @@ pub(super) fn fuse(raw: &str, lexical: Vec<SearchRow>, vector: Vec<SearchRow>) -
             if let Some(existing) = rows.get_mut(slot) { existing.1 += score; }
             else {
                 let exact = !needle.is_empty() && [&row.title,&row.id,&row.excerpt,&row.chosen,&row.verdict,&row.outcome]
-                    .iter().any(|v| v.to_lowercase().contains(&needle));
+                    .iter().any(|v| literal(v, &needle));
                 rows.push((exact,score,row));
             }
         }
