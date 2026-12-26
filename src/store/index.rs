@@ -370,6 +370,20 @@ pub fn index_one_file(cfg: &Config, rel: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+// Configurable reports cannot replace sources or grow through a linked target.
+pub(crate) fn write_page(cfg:&Config, path:&Path, text:&str, append:bool) -> Result<(),String> {
+    let rel=cfg.rel(path);
+    if !plain_path(&cfg.root,&rel) || path!=cfg.root.join(&rel) || cfg.is_excluded(&rel) || config::classify_rel(cfg,&rel).is_some()
+        || config::is_protected(&cfg.policy(),&rel) || config::is_protected(&cfg.head_policy().0,&rel) {
+        return Err("report path is unsafe, protected, excluded or a source file".into());
+    }
+    let mut body=if append && path.try_exists().map_err(|e|e.to_string())? {
+        fs::read_to_string(path).map_err(|e|e.to_string())?
+    } else {String::new()};
+    body.push_str(text);
+    store::runtime::publish_bytes(path,body.as_bytes()).map_err(|e|e.to_string())
+}
+
 fn write_index_md(cfg: &Config, con: &Connection) -> Result<(), String> {
     let mut lines = vec![format!("# {} — Active-Heads Index · entryplug {}", cfg.root.file_name().and_then(|s| s.to_str()).unwrap_or("repo"), util::VERSION), String::new()];
     let mut used = lines[0].len() + 2;
@@ -404,7 +418,7 @@ fn write_index_md(cfg: &Config, con: &Connection) -> Result<(), String> {
         if shown < recs.len() { lines.push(format!("\n_... +{} older active records in `{}` (query via `plug search` / MCP)_", recs.len() - shown, cfg.index_rel)); }
     }
     lines.push(String::new());
-    util::write_lf(&cfg.index_md_path(), &lines.join("\n")).map_err(|e| e.to_string())
+    write_page(cfg,&cfg.index_md_path(),&lines.join("\n"),false)
 }
 
 fn write_playbooks_indices(cfg: &Config) -> Result<(), String> {
@@ -413,7 +427,7 @@ fn write_playbooks_indices(cfg: &Config) -> Result<(), String> {
     for t in &cfg.tools {
         let pdir = t.dir.join("playbooks");
         let dest=pdir.join("INDEX.md");
-        if !pdir.is_dir() || pdir.is_symlink() || dest.is_symlink() || cfg.is_excluded(&cfg.rel(&dest)) { continue; }
+        if !plain_path(&cfg.root,&cfg.rel(&dest)) || !pdir.is_dir() || cfg.is_excluded(&cfg.rel(&dest)) { continue; }
         let mut ps: Vec<_> = fs::read_dir(&pdir).ok().into_iter().flatten().flatten().map(|e| e.path()).collect();
         ps.sort();
         let rows: Vec<_> = ps.into_iter().filter_map(|p| {
@@ -423,7 +437,7 @@ fn write_playbooks_indices(cfg: &Config) -> Result<(), String> {
             let title = shapes::fm_str(&fm, "title");
             Some((n.clone(), if title.is_empty() { n } else { title }, shapes::fm_str(&fm, "stance"), shapes::fm_str(&fm, "situation")))
         }).collect();
-        util::write_lf(&dest, &entries::render_playbooks_index(&t.name, &rows, &pending)).map_err(|e| e.to_string())?;
+        store::runtime::publish_bytes(&dest, entries::render_playbooks_index(&t.name, &rows, &pending).as_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -451,7 +465,6 @@ pub(crate) fn plain_path(root:&Path, rel:&str) -> bool {
 }
 
 pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
-    use std::io::Write;
     let err=|e:std::io::Error|e.to_string();
     let policy=cfg.policy();
     let (head,_)=cfg.head_policy();
@@ -511,15 +524,7 @@ pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>true,
             Err(e)=>return Err(e.to_string()),
         };
-        if changed {
-            fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
-            // Publish by replacement, never truncate a file with other hard links.
-            let tmp=dest.with_extension(format!("{}.{}.tmp",std::process::id(),chrono::Utc::now().timestamp_micros()));
-            let mut f=fs::File::create_new(&tmp).map_err(err)?;
-            let res=f.write_all(&bytes).and_then(|_|f.sync_all());
-            drop(f);
-            res.and_then(|_|fs::rename(&tmp,&dest)).inspect_err(|_|{let _=fs::remove_file(&tmp);}).map_err(err)?;
-        }
+        if changed {store::runtime::publish_bytes(&dest,&bytes).map_err(err)?;}
         next.insert(rel,digest);
     }
     for (rel,digest) in prior {
