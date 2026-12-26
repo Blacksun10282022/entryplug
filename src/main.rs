@@ -7,15 +7,13 @@ mod store;
 mod util;
 
 use crate::store::search::{self, SearchOpts};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process;
 
-fn load_cfg(root_arg: Option<&str>) -> Result<config::Config, String> {
-    let root = match root_arg {
-        Some(r) => PathBuf::from(r),
-        None => std::env::var("PLUG_ROOT").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from).map(Ok).unwrap_or_else(|| config::find_root(None))?,
-    };
-    config::load(&root)
+const USAGE: &str = include_str!("usage.txt");
+fn usage_for(verb: &str) -> Option<&'static str> {
+    let name = if verb == "outbound" { "gate" } else { verb };
+    USAGE.lines().find(|line| line.split_ascii_whitespace().nth(1) == Some(name))
 }
 
 fn flag_val<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
@@ -25,7 +23,7 @@ fn flag_val<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() || raw[0] == "-h" || raw[0] == "--help" {
-        println!("plug {} — single-binary local cognitive kernel\nUsage: plug [--root <dir>] <index|search|mcp|status|check|apply|init|eval|hash|trace|review|gate> [args]", util::VERSION);
+        println!("plug {} — single-binary local cognitive kernel\nUsage: plug [--root <dir>] <command> [args]\n{USAGE}", util::VERSION);
         return;
     }
     if raw[0] == "-V" || raw[0] == "--version" { println!("entryplug {}", util::VERSION); return; }
@@ -38,20 +36,7 @@ fn main() {
     if args.is_empty() { return; }
     let (verb, rest) = (args[0].as_str(), &args[1..]);
     if rest.iter().any(|a| a == "-h" || a == "--help") {
-        let u = match verb {
-            "index" => "plug index [--full] [--books]",
-            "search" => "plug search <q...> [--scope tools|corpus|books|logs|memory|all] [--tool T] [--kind K] [--date-from D] [--date-to D] [--series S] [--view compact|spine] [-k N] [--per-doc N] [--history] [--no-stale] [--json]",
-            "mcp" => "plug mcp", "status" => "plug status [--emit [pilot]] [--json]",
-            "check" => "plug check [--quiet] [--no-expire] [--contact claude-code|codex|antigravity]",
-            "apply" => "plug apply <proposal> [--dry-run] [--owner] [--reject <reason>]",
-            "init" => "plug init [--pilot claude-code|codex|antigravity|both|all] [--link-skills] [--print]",
-            "eval" => "plug eval [--scope <scope>] [-k N] <goldset>", "hash" => "plug hash <file>",
-            "trace" => "plug trace sync [--pilot <p>] [--dry-run]",
-            "review" => "plug review [--since 7d|30d|2w] [--topic <t>] [--json] [--otel] [--full] [--mark-reviewed]",
-            "gate" | "outbound" => "plug gate <pretool|posttool|prompt|precommit|precompact|stop>",
-            _ => "plug [--root <dir>] <index|search|mcp|status|check|apply|init|eval|hash|trace|review|gate> [args]",
-        };
-        println!("usage: {}", u); return;
+        println!("usage: {}", usage_for(verb).unwrap_or(USAGE)); return;
     }
 
     let code = match verb {
@@ -68,7 +53,8 @@ fn main() {
             None => { eprintln!("usage: plug hash <file>"); 1 }
         },
         _ => {
-            let cfg = match load_cfg(root_arg.as_deref()) { Ok(c) => c, Err(e) => { eprintln!("plug: {}", e); process::exit(1); } };
+            let loaded = root_arg.as_deref().map_or_else(|| config::load_from_hint(None), |s| config::load(Path::new(s)));
+            let cfg = match loaded { Ok(c) => c, Err(e) => { eprintln!("plug: {}", e); process::exit(1); } };
             match verb {
                 "handoff" => gates::pin::resolve(&cfg,rest),
                 "index" => match store::index::build(&cfg, rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--books")) {
@@ -100,7 +86,7 @@ fn main() {
                 }
                 "mcp" => cmd::mcp::serve(&cfg),
                 "status" => cmd::status::run(&cfg, rest.iter().position(|a| a == "--emit").map(|idx| rest.get(idx + 1).filter(|s| !s.starts_with('-')).map(String::as_str).unwrap_or("claude-code")), rest.iter().any(|a| a == "--json")),
-                "check" => cmd::check::run(&cfg, rest.iter().any(|a| a == "--quiet"), rest.iter().any(|a| a == "--no-expire"), flag_val(rest, &["--contact"])),
+                "check" => cmd::check::run(&cfg, rest),
                 "apply" => match rest.iter().enumerate().find(|(idx, a)| !a.starts_with('-') && (*idx == 0 || rest[idx - 1] != "--reject")).map(|(_, a)| a.as_str()) {
                     Some(p) => cmd::apply::run(&cfg, p, flag_val(rest, &["--reject"]), rest.iter().any(|a| a == "--dry-run"), rest.iter().any(|a| a == "--owner")),
                     None => { eprintln!("usage: plug apply <proposal>"); 1 }

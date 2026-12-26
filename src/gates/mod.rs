@@ -1,4 +1,4 @@
-use crate::{config::{self, Config}, domain::{quotes, shapes}, pilots::{self, HookCall, PilotKind}, store::{self, index, telemetry}, util};
+use crate::{config::{self, load_from_hint as load_cfg_from_hint, Config}, domain::{quotes, shapes}, pilots::{self, HookCall, PilotKind}, store::{self, index, telemetry}, util};
 use regex::Regex;
 use serde_json::json;
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::OnceLock, time::{Instant, SystemTime, UNIX_EPOCH}};
@@ -6,10 +6,6 @@ use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::OnceLock, time:
 pub(crate) mod pin;
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "apply_patch"];
 
-fn load_cfg_from_hint(cwd: Option<&str>) -> Result<Config, String> {
-    if let Ok(r) = std::env::var("PLUG_ROOT") { if !r.trim().is_empty() { return config::load(Path::new(&r)); } }
-    config::load(&config::find_root(cwd.map(Path::new))?)
-}
 fn agy_empty(p: PilotKind) -> i32 { if p == PilotKind::Antigravity { println!("{{}}"); } 0 }
 
 fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {

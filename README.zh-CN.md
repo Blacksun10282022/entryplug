@@ -30,7 +30,7 @@ entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出
 有三样东西被衡量，用三种不同的方法，从不并成一个数：
 
 - 检索跑在一个**公开黄金集**上，50 个用例，谁都能重跑：recall@10 是 0.98（中文 0.96，英文 1.00）。
-- 封锁、并发热索引与架构红线通过 **`cargo test --offline`**（25/25 条 Rust 集成与棘轮测试，并在 Claude Code / Codex / Antigravity 三实机上通过四步 `plug check --contact`）。
+- 用 `cargo test --locked --offline` 验证封锁、并发、会话恢复和隐私检查。实际安装的驾驶员分别跑 `plug check --contact <pilot>`。
 - 一个**私有盲测**跑在主人自己的处境上，以哈希登记：盲选在全部六个处境都选了带装备的那份，对四个不同的驾驶员各自如此（95% 区间 0.61 到 1.00）。
 
 ## 它做什么（全都在机器里；内容从不在这儿）
@@ -40,7 +40,8 @@ entryplug 是一根插栓，它让编码 agent 从某一个人写下的判断出
 | `plug index [--full] [--books]` | 用 rayon 并行遍历内容仓，校验形状，以纯 CJK 二元组 + 小写 ASCII 写入 Schema v2 `.kb/state.sqlite`（无内容双列 FTS5，标题 20× 权重）与可选冷库 `.kb/books.sqlite`；生成受上限约束（<=50 KB）的 Active-Heads `index.md`、各装备 `playbooks/INDEX.md`，并镜像说明书到驾驶员 skills 目录 |
 | `plug search` / MCP `search` | 严格只读（`SQLITE_OPEN_READ_ONLY`）：多查询轮转合并、别名展开，支持 `tools` / `corpus` / `books` / `logs` / `memory` / `all` 范围，默认只返 Active Heads（`--history` 含历史被取代记录），支持 `--view compact\|spine` 及日期/系列/装备过滤。**不做重排**；MCP 永不写盘，索引过期时在结果首行显式告警 |
 | `plug status [--emit] [--json]` | 开机自检（7 层：索引、素体、AT-Field、暴走封锁、出击封锁及精确 matcher 审计、Worktree 相对 `HEAD` 漂移、装备舱）外加 `.plug-off`、`Records due` 与 `Review due` 提示行。仅索引层不可用时以非零退出 |
-| `plug check [--contact <pilot>]` | 体检：逐行 ERROR / WARNING、形状 v1/v2 校验、引文与规则编号核验、已跟踪洁净 `checks/*.py`、30 天提案过期归档、仅统计决策记录的 `self/数字.md`（联动 `.kb/blind.jsonl` 盲测承诺），以及四步 `--contact` 冒烟测试 |
+| `plug check [--no-numbers] [--no-expire]` | 检查格式、引文、规则编号、地图页和已追踪且未改动的装备检查脚本。加 `--no-numbers` 保留数字页和握手记录，加 `--no-expire` 保留过期待批提案。单独运行 `plug check --contact <pilot>` 会写入该端四步检查结果。 |
+| `plug handoff <receipt> <relative-record-path>` | 在接收方的会话中确认接手哪条记录。凭条只能用一次，先前的授权留在原会话。 |
 | `plug apply <proposal>` | 仅限主人的改装审批：校验 `base` 短哈希，支持 ```diff Unified Diff（新增文件用 `base: new` 全文或 `retire` 退役），引入新 ERROR 或提交失败自动完整回滚，`--only` 原子提交并重建索引；修改 `plug.yaml` 时自动同步已装驾驶员配置 |
 | `plug gate <subcommand>` | 内置原生钩子（`pretool` / `posttool` / `prompt` / `precommit` / `precompact` / `stop`）：三驾驶员统一工作区暴走锁 + 出击封锁、并发 WAL 单文件热索引 + 盲测承诺 + 快速引文核验、跨驾驶员 `prompt_hints` 与 `topic_pulse` |
 | `plug trace sync` | 从 Claude Code / Codex / Antigravity 的 JSONL 会话日志按字节偏移增量抽取对话（按仓名过滤，脱敏密钥/私钥/密码/卡号/证件号，超长粘贴分流到 `粘贴/`），落盘 `logs/` 并供 `scope=logs` 检索 |

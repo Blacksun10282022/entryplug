@@ -15,7 +15,6 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 const HOOKS: &[&str] = &["precommit", "outbound", "precompact", "stop"];
-const VERBS: &[&str] = &["index", "check", "apply", "eval", "search", "status", "init", "mcp", "hash", "gate", "trace", "review", "outbound"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Finding { pub level: String, pub code: String, pub file: String, pub msg: String, pub at: String }
@@ -201,7 +200,7 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
     for mn in ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] {
         if let Ok(txt) = fs::read_to_string(cfg.root.join(mn)) {
             if re_lie.is_match(&txt) { pw(&mut out, "map_claim", mn, "map falsely claims sortie lock cannot veto".into()); }
-            for c in re_verb.captures_iter(&txt) { if !VERBS.contains(&&c[1]) { pw(&mut out, "path", mn, format!("unknown command plug {}", &c[1])); } }
+            for c in re_verb.captures_iter(&txt) { if crate::usage_for(&c[1]).is_none() { pw(&mut out, "path", mn, format!("unknown command plug {}", &c[1])); } }
         }
     }
     match fs::read_to_string(cfg.index_md_path()) {
@@ -283,9 +282,15 @@ pub fn format_findings(errors: &[Finding], warnings: &[Finding]) -> String {
     errors.iter().chain(warnings.iter()).map(|f| format!("{} {} {} · {} [{}]", f.level, f.code, f.file, f.msg, f.at)).collect::<Vec<_>>().join("\n")
 }
 
-pub fn run(cfg: &Config, quiet: bool, no_expire: bool, contact: Option<&str>) -> i32 {
-    if let Some(pilot) = contact { return run_contact(cfg, pilot); }
-    let res = check_repo(cfg, !no_expire, true, true);
+pub fn run(cfg: &Config, args: &[String]) -> i32 {
+    let has = |flag: &str| args.iter().any(|s| s == flag);
+    if has("--contact") {
+        let Some(pilot) = crate::flag_val(args, &["--contact"]) else { eprintln!("check --contact needs a pilot"); return 1; };
+        if has("--no-numbers") { eprintln!("check --contact writes the numbers page. Omit --no-numbers."); return 1; }
+        return run_contact(cfg, pilot);
+    }
+    let quiet = has("--quiet");
+    let res = check_repo(cfg, !has("--no-expire"), true, !has("--no-numbers"));
     if !quiet { println!("entryplug check · {} · machine {} · errors {} · warnings {}", util::now_hm(), util::VERSION, res.errors.len(), res.warnings.len()); }
     let body = format_findings(&res.errors, &res.warnings);
     if !body.is_empty() { println!("{}", body); } else if !quiet { println!("all clean (0 errors, 0 warnings)"); }

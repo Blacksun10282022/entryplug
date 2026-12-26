@@ -17,7 +17,7 @@ pub struct ToolDecl {
 #[derive(Debug, Clone, Deserialize, Default)] pub struct PilotSkills { #[serde(default)] pub skills: String, #[serde(default)] pub user_skills: String }
 #[derive(Debug, Clone, Deserialize)] pub struct OutboundRule { pub tool: String, #[serde(rename = "match", default)] pub match_re: String, #[serde(default)] pub except: String }
 #[derive(Debug, Clone, Deserialize)] pub struct PromptHint { pub id: String, pub pattern: String, pub hint: String, #[serde(default = "d_cool")] pub cooldown_hours: f64 }
-#[derive(Debug, Clone)] pub struct Policy { pub protected: Vec<String>, pub unprotected: Vec<String>, pub protect: Vec<String>, pub tools: Vec<(String, String)> }
+#[derive(Debug, Clone)] pub struct Policy { protected: Vec<Regex>, unprotected: Vec<Regex> }
 #[derive(Debug, Clone)] pub struct WalkFile { pub path: PathBuf, pub rel: String, pub area: String, pub sub: String, pub tool: String, pub mtime_ns: i64, pub size: i64 }
 
 fn d_cool() -> f64 { 3.0 }
@@ -101,6 +101,11 @@ fn fill_defaults(cfg: &mut Config, root: PathBuf) {
     for t in &mut cfg.tools { if t.path.is_empty() { t.path = format!("tools/{}", t.name); } t.dir = root.join(&t.path); }
 }
 
+pub fn load_from_hint(cwd: Option<&str>) -> Result<Config, String> {
+    if let Ok(r) = std::env::var("PLUG_ROOT") { if !r.trim().is_empty() { return load(Path::new(&r)); } }
+    load(&find_root(cwd.map(Path::new))?)
+}
+
 pub fn load(root: &Path) -> Result<Config, String> {
     let root = util::resolve_existing_or_lexical(root);
     let raw = std::fs::read_to_string(root.join("plug.yaml")).map_err(|_| format!("plug.yaml not found at {}", util::posix_str(&root)))?;
@@ -155,7 +160,19 @@ impl Config {
         let (rs, ps) = (util::posix_str(&self.root), util::posix_str(&abs));
         if cfg!(windows) && ps.to_lowercase().starts_with(&(rs.to_lowercase() + "/")) { ps[rs.len() + 1..].into() } else { ps }
     }
-    pub fn policy(&self) -> Policy { Policy { protected: self.protected.clone(), unprotected: self.unprotected.clone(), protect: self.protect.clone(), tools: self.tools.iter().map(|t| (t.name.clone(), t.path.trim_matches('/').replace('\\', "/"))).collect() } }
+    // Compile once per policy read. Only the exact tools/** entry under protected expands to registered roots.
+    fn policy(&self) -> Policy {
+        let mut rules = self.protect.clone();
+        for p in &self.protected {
+            if p != "tools/**" { rules.push(p.clone()); continue; }
+            for t in &self.tools {
+                let dir = t.path.trim_matches('/').replace('\\', "/");
+                rules.extend([format!("{dir}/**"), dir]);
+            }
+        }
+        let compile = |patterns: &[String]| patterns.iter().filter_map(|p| compile_glob(p)).collect();
+        Policy { protected: compile(&rules), unprotected: compile(&self.unprotected) }
+    }
     pub fn head_policy(&self) -> (Policy, bool) {
         let Some(mut hc) = util::git_ro(&self.root, &["show", "HEAD:plug.yaml"]).and_then(|r| serde_yaml::from_str::<Config>(&r).ok()) else { return (self.policy(), false) };
         fill_defaults(&mut hc, self.root.clone()); (hc.policy(), true)
@@ -176,13 +193,10 @@ pub fn compile_glob(pattern: &str) -> Option<Regex> {
     re.push('$');
     Regex::new(&re).ok()
 }
-pub fn glob_match(pattern: &str, text: &str) -> bool { compile_glob(pattern).map(|r| r.is_match(text.replace('\\', "/").trim_start_matches("./"))).unwrap_or(false) }
-
 pub fn is_protected(policy: &Policy, rel: &str) -> bool {
-    let rp = rel.replace('\\', "/"); let rp = rp.trim_start_matches("./");
-    if policy.unprotected.iter().any(|p| glob_match(p, rp)) { return false; }
-    if policy.protect.iter().any(|p| glob_match(p, rp)) { return true; }
-    policy.protected.iter().any(|pat| if pat == "tools/**" { policy.tools.iter().any(|(_, tp)| glob_match(&format!("{}/**", tp), rp) || glob_match(tp, rp)) } else { glob_match(pat, rp) })
+    let path = rel.replace('\\', "/");
+    let matches = |p: &Regex| p.is_match(path.trim_start_matches("./"));
+    !policy.unprotected.iter().any(matches) && policy.protected.iter().any(matches)
 }
 
 pub fn canonical_rel_inside(root: &Path, candidate: &str) -> Option<String> {

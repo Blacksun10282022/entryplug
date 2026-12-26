@@ -99,6 +99,74 @@ fn trust_codex_hooks(root: &Path, codex_home: &Path) {
 
 fn setup_example(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) { setup_repo(tag, "example-tool") }
 
+#[test]
+fn help_and_map_check_agree_without_rewriting_contact_history() {
+    let (base, root, _, _) = setup_example("help-check");
+    let run = |args: &[&str]| run_plug(&root, args, None, &[], &[]);
+    let nums = root.join("self/数字.md");
+    let original = b"first contact fixture\n";
+    fs::write(&nums, original).unwrap();
+    let help = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    let mut manual = String::new();
+    for cmd in ["index", "search", "mcp", "status", "check", "apply", "init", "eval", "hash", "trace", "review", "handoff", "gate"] {
+        let line = String::from_utf8(run(&[cmd, "--help"]).stdout).unwrap();
+        assert!(line.starts_with(&format!("usage: plug {cmd}")), "{line}");
+        assert!(help.lines().any(|l| Some(l) == line.trim().strip_prefix("usage: ")));
+        manual.push_str(&format!("plug {cmd}\n"));
+    }
+    assert!(help.contains("plug handoff <receipt> <relative-record-path>"));
+    assert!(help.contains("--no-numbers"));
+    fs::write(root.join("AGENTS.md"), format!("{manual}plug outbound\nplug misspelled\n")).unwrap();
+    let check = run(&["check", "--quiet", "--no-numbers", "--no-expire"]);
+    let text = String::from_utf8(check.stdout).unwrap();
+    assert!(check.status.success() && text.contains("unknown command plug misspelled"), "{text}");
+    assert_eq!(text.matches("unknown command plug").count(), 1, "{text}");
+    for bad in [&["check", "--contact"][..], &["check", "--contact", "codex", "--no-numbers"]] {
+        assert!(!run(bad).status.success());
+    }
+    assert_eq!(fs::read(&nums).unwrap(), original);
+    assert!(run(&["check", "--no-expire"]).status.success());
+    assert_ne!(fs::read(&nums).unwrap(), original);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn bulk_precommit_obeys_custom_globs_and_reloads_the_committed_rules() {
+    let base = mktemp("bulk-policy");
+    let root = base.join("example");
+    fs::create_dir(&root).unwrap();
+    let policy = root.join("plug.yaml");
+    fs::copy(repo_root().join("example-tool/plug.yaml"), &policy).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..], &["config", "user.name", "test"],
+        &["config", "user.email", "t@example.com"], &["add", "plug.yaml"], &["commit", "-qm", "initial fixture"],
+    ] {
+        assert!(git(&root, args).status.success());
+    }
+    let allowed = |paths: &str| {
+        let out = run_plug(&root, &["gate", "precommit"], None, &[("PLUG_STAGED", paths)], &["GIT_INDEX_FILE"]);
+        if !out.status.success() {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("protected path"));
+        }
+        out.status.success()
+    };
+    let batch = (0..400).map(|n| format!("work/item-{n}.md\n")).collect::<String>();
+    assert!(allowed(&format!("{batch}tools/other/manual.md\ntools/sunzi/corpus/book.md")));
+    for p in ["tools/sunzi", "tools/sunzi/manual.md", "./self/style.md", r"self\facts\entry.md", "plug.yaml"] {
+        assert!(!allowed(&format!("{batch}{p}")), "{p}");
+    }
+    let mut yaml = fs::read_to_string(&policy).unwrap();
+    yaml.push_str("\nprotect: ['drafts/?.md', 'work/**', 'tools/**']\n");
+    fs::write(&policy, yaml).unwrap();
+    assert!(allowed("drafts/a.md\ntools/other/manual.md"));
+    assert!(git(&root, &["add", "plug.yaml"]).status.success());
+    assert!(git(&root, &["commit", "-qm", "second fixture"]).status.success());
+    assert!(!allowed("drafts/a.md"));
+    assert!(!allowed("tools/other/manual.md"));
+    assert!(allowed("drafts/ab.md\nwork/a.md\ntools/other/corpus/book.md"));
+    fs::remove_dir_all(base).unwrap();
+}
+
 fn setup_repo(tag: &str, example: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let base = mktemp(tag);
     let root = base.join("content");
