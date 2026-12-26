@@ -1,0 +1,117 @@
+# extras/semantic · Optional Offline ONNX Embedding Helper
+
+External, optional embedding worker for Entry Plug v3. It runs as a separate Python subprocess invoked by the Rust adapter and keeps the Rust core (`plug` + SQLite FTS5) completely free of ML or Python runtime dependencies.
+
+This helper performs **text-to-vector encoding only**. It contains no retrieval, ranking, or index storage code, and it operates strictly on local model files with no network access.
+
+## Installation
+
+Create an isolated Python 3.9+ environment and install the CPU runtime:
+
+```sh
+python -m venv .venv-semantic
+pip install -r extras/semantic/requirements.txt
+```
+
+For CUDA acceleration, install `onnxruntime-gpu` in place of `onnxruntime` (never install both in the same environment):
+
+```sh
+pip install "numpy>=1.24,<3" "tokenizers>=0.15,<1" "onnxruntime-gpu>=1.17,<2"
+```
+
+For air-gapped machines, pre-download wheels on a staging machine (`pip download -r extras/semantic/requirements.txt -d ./wheels`) and install offline with `--no-index --find-links ./wheels`.
+
+## CLI Usage
+
+```sh
+python extras/semantic/encoder.py \
+  --tokenizer ./models/multilingual-e5-small/tokenizer.json \
+  --model ./models/multilingual-e5-small/model.onnx \
+  --device auto \
+  --batch-size 16 \
+  --prefix e5
+```
+
+BGE-M3 example (no input prefix; uses the model's dense 2D output when exported, or falls back to masked mean pooling over hidden states):
+
+```sh
+python extras/semantic/encoder.py \
+  --tokenizer ./models/bge-m3/tokenizer.json \
+  --model ./models/bge-m3/model.onnx \
+  --device auto \
+  --batch-size 16 \
+  --prefix none
+```
+
+### Arguments
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--tokenizer PATH` | required | Local `tokenizer.json` file (URI schemes are rejected). |
+| `--model PATH` | required | Local `model.onnx` file (URI schemes are rejected). |
+| `--device auto\|cuda\|cpu` | `auto` | `auto` prefers `CUDAExecutionProvider` and falls back to `CPUExecutionProvider`; `cuda` requires CUDA; `cpu` forces CPU. |
+| `--batch-size N` | `16` | Upper bound (`1..128`) on token windows per ONNX inference call. |
+| `--prefix e5\|none` | `e5` | `e5` prepends `query: ` or `passage: `; `none` passes raw text (used for BGE-M3). |
+| `--max-length N` | auto (`<= 512`) | Maximum tokens per sliding window (`8..8192`, capped to static model input length if fixed). |
+| `--window-overlap N` | `64` | Token overlap between consecutive sliding windows. |
+| `--threads N` | `min(4, cpus)` | CPU thread cap (`1..16`) applied to ONNX Runtime and BLAS. |
+
+## Persistent Stdio JSON Protocol
+
+The worker reads UTF-8 JSON lines from `stdin` until EOF and writes **exactly one compact UTF-8 JSON line** (terminated by `\n`) to `stdout` for each input line. Nothing else is ever written to `stdout`.
+
+### Request
+
+```json
+{"texts":["synthetic query example"],"kind":"query"}
+```
+
+```json
+{"texts":["first synthetic passage","second synthetic passage"],"kind":"passage"}
+```
+
+### Success Response
+
+```json
+{"vectors":[[0.125,-0.25,...]],"device":"cpu"}
+```
+
+- `vectors`: one L2-normalized float vector per input text, in request order (`[]` for `"texts": []`).
+- `device`: actual active provider, `"cpu"` or `"cuda"`.
+
+### Error Response
+
+```json
+{"error":"invalid_kind"}
+```
+
+Errors always use a fixed class identifier and **never echo request inputs, exception messages, or paths**:
+
+- `invalid_utf8` — input line or string contains invalid UTF-8 / lone surrogates.
+- `invalid_json` — line is not valid JSON.
+- `invalid_request` — top-level JSON value is not an object.
+- `invalid_kind` — `kind` is missing or not `"query"` / `"passage"`.
+- `invalid_texts` — `texts` is missing, not an array, or contains non-string elements.
+- `batch_too_large` — `texts` exceeds the per-request count bound (`128`).
+- `input_too_large` — line bytes (`4 MiB`), single text length (`131,072` chars), total request chars (`1,048,576`), or expanded sliding windows (`2,048`) exceed bounds.
+- `tokenization_error` — local tokenizer raised an error.
+- `inference_error` — ONNX Runtime failed or returned invalid/non-finite outputs.
+- `internal_error` — unexpected internal error.
+
+Startup failures (missing local files, missing dependencies, `--device cuda` without CUDA) write a fixed-class `startup_error: <class>` line to `stderr`, write nothing to `stdout`, and exit non-zero.
+
+## Encoding Behavior
+
+- **No silent truncation**: tokenizer built-in truncation and padding are explicitly disabled on load. Texts longer than the window token budget are split into overlapping sliding token windows so every token is encoded.
+- **E5 prefixing**: under `--prefix e5`, `query: ` or `passage: ` is prepended; when a long text spans multiple windows, the role prefix tokens are preserved on every window.
+- **Right padding and masked mean**: windows are length-sorted into bounded inference batches (`<= --batch-size`), right-padded with the tokenizer's pad token ID, masked with `attention_mask`, and masked-mean pooled in float64.
+- **Window pooling and L2 normalization**: all windows for a text are pooled in natural order (weighted by active token count) and L2-normalized to unit length.
+- **BGE-M3 dense support**: under `--prefix none`, if the ONNX graph exposes a 2D dense vector output (such as `dense_vecs` or `sentence_embedding`), only that output is requested and pooled across windows before L2 normalization; otherwise masked mean pooling over 3D hidden states is used.
+
+## Offline Unit Tests
+
+The unit test suite uses synthetic fakes and requires no model files or network access:
+
+```sh
+python -m unittest discover -s extras/semantic
+```
