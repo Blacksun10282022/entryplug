@@ -13,7 +13,7 @@ use std::path::Path;
 const INDEX_MD_CAP: usize = 36_000;
 
 #[derive(Debug, Clone)]
-pub struct ChunkRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: usize, pub lend: usize, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub original:Option<String>, pub passage: String, pub excerpt: String, pub title_tokens: String, pub tokens: String }
+pub struct ChunkRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: usize, pub lend: usize, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub original:Option<String>, pub passage: String, pub excerpt: String, pub title_tokens: String, pub tokens: String, pub lexical: bool }
 #[derive(Debug, Clone)]
 pub struct RecordRow { pub file: String, pub doc: String, pub kind: String, pub tool: String, pub by: String, pub situation: String, pub verdict: String, pub chosen: String, pub outcome: String, pub due: String, pub supersedes: String, pub topic: String, pub date: String, pub has_four: i64, pub cites_record: i64, pub rule_refs: String, pub quote_all: i64 }
 #[derive(Debug, Clone)]
@@ -31,7 +31,7 @@ fn infer_date(rel: &str) -> String {
 }
 #[allow(clippy::too_many_arguments)]
 fn push_chunk(out: &mut Vec<ChunkRow>, id: String, doc: &str, title: &str, file: &str, lstart: usize, lend: usize, pos: String, scope: &str, tool: &str, kind: &str, date: &str, series: &str, excerpt: String, title_tokens: String, tokens: String) {
-    out.push(ChunkRow { id, doc: doc.into(), title: title.into(), file: file.into(), lstart, lend: lend.max(lstart), pos, scope: scope.into(), tool: tool.into(), kind: kind.into(), date: date.into(), series: series.into(), original:None, passage: excerpt.clone(), excerpt, title_tokens, tokens });
+    out.push(ChunkRow { id, doc: doc.into(), title: title.into(), file: file.into(), lstart, lend: lend.max(lstart), pos, scope: scope.into(), tool: tool.into(), kind: kind.into(), date: date.into(), series: series.into(), original:None, passage: excerpt.clone(), excerpt, title_tokens, tokens, lexical: true });
 }
 #[allow(clippy::too_many_arguments)]
 fn chunk_lines(text: &str, base: usize, doc: &str, title: &str, file: &str, scope: &str, tool: &str, kind: &str, date: &str, series: &str, title_tok: &str, out: &mut Vec<ChunkRow>) {
@@ -146,15 +146,17 @@ pub fn prepare_file(cfg: &Config, wf: &WalkFile, rule_ids: &HashSet<String>) -> 
         if wf.area == "proposal" && !matches!(shapes::canon_heading(h.split(['（', '(']).next().unwrap_or(&h).trim()), "为什么" | "最强反证") { continue; }
         let bs = ls.join("\n"); let tr = bs.trim();
         if tr.is_empty() && h.is_empty() { continue; }
-        let mut lstart=fm_lines+sb+1;
-        let mut tail=bs.as_str();
+        let (mut lstart, mut tail, mut first) = (fm_lines+sb+1, bs.as_str(), true);
         loop {
             let cut=tail.char_indices().nth(640).map_or(tail.len(), |(i,_)|i);
             let piece=&tail[..cut];
             let passage=if h.is_empty(){piece.to_string()}else{format!("{h}\n{piece}")};
             seq+=1;
-            push_chunk(&mut chunks,format!("{doc}#{seq}"),&doc,&title,&wf.rel,lstart,lstart+piece.lines().count().saturating_sub(1),h.clone(),scope,&tool,&kind,&date,&topic,compact_excerpt(&passage),if seq==1 {htt.clone()}else{String::new()},tokenize::tokenize_text(&passage));
-            chunks.last_mut().unwrap().passage=if seq==1 {format!("{}\n{}",header.trim(),passage)}else{passage};
+            let (lexical, lend, toks) = if std::mem::take(&mut first) { (true, lstart+ls.len().saturating_sub(1), tokenize::tokenize_text(&format!("{}\n{}", h, tr))) } else { (false, lstart+piece.lines().count().saturating_sub(1), String::new()) };
+            push_chunk(&mut chunks,format!("{doc}#{seq}"),&doc,&title,&wf.rel,lstart,lend,h.clone(),scope,&tool,&kind,&date,&topic,compact_excerpt(&passage),if seq==1 {htt.clone()}else{String::new()},toks);
+            let chunk=chunks.last_mut().unwrap();
+            chunk.lexical=lexical;
+            chunk.passage=if seq==1 {format!("{}\n{}",header.trim(),passage)}else{passage};
             if cut==tail.len(){break;}
             let next=piece.char_indices().rev().nth(63).unwrap().0;
             lstart+=piece[..next].matches('\n').count();
@@ -192,14 +194,14 @@ fn insert_prepared(con: &Connection, pf: &PreparedFile, st_tbl: bool) -> Result<
             if let Some(key)=&c.original{stmt.execute(params![c.doc,c.file,key,pf.area=="archive"]).map_err(|e|e.to_string())?;}
         }
     }
-    let mut ic = con.prepare_cached("INSERT INTO chunks(id, doc, title, file, lstart, lend, pos, scope, tool, kind, date, series, excerpt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)").map_err(|e| e.to_string())?;
+    let mut ic = con.prepare_cached("INSERT INTO chunks(id, doc, title, file, lstart, lend, pos, scope, tool, kind, date, series, excerpt, lexical) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)").map_err(|e| e.to_string())?;
     let mut ifts = con.prepare_cached("INSERT INTO fts(rowid, title_tokens, tokens) VALUES(?1, ?2, ?3)").map_err(|e| e.to_string())?;
     let mut ip=con.prepare_cached("INSERT INTO passage_text(rowid,body) VALUES(?1,?2)").map_err(|e|e.to_string())?;
     for c in &pf.chunks {
-        ic.execute(params![c.id, c.doc, c.title, c.file, c.lstart as i64, c.lend as i64, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt]).map_err(|e| e.to_string())?;
+        ic.execute(params![c.id, c.doc, c.title, c.file, c.lstart as i64, c.lend as i64, c.pos, c.scope, c.tool, c.kind, c.date, c.series, c.excerpt, c.lexical]).map_err(|e| e.to_string())?;
         let rowid=con.last_insert_rowid();
         ip.execute(params![rowid,c.passage]).map_err(|e|e.to_string())?;
-        ifts.execute(params![rowid, c.title_tokens, c.tokens]).map_err(|e| e.to_string())?;
+        if c.lexical { ifts.execute(params![rowid, c.title_tokens, c.tokens]).map_err(|e| e.to_string())?; }
     }
     if st_tbl {
         if let Some(r) = &pf.record {
@@ -255,7 +257,7 @@ fn sync_db(cfg: &Config, db_path: &Path, files: Vec<WalkFile>, rule_ids: &HashSe
     let version=if initialized {
         tx.query_row("SELECT value FROM meta WHERE key='schema_version'",[],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?
     }else{String::new()};
-    if initialized && !matches!(version.as_str(),"1"|"2"|store::SCHEMA_VERSION){return Err("unknown index schema; refusing to downgrade".into());}
+    if initialized && !matches!(version.as_str(),"1"|"2"|"3"|store::SCHEMA_VERSION){return Err("unknown index schema; refusing to downgrade".into());}
     let need_full=full || version!=store::SCHEMA_VERSION;
     if need_full {
         tx.execute_batch("DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS passage_text;

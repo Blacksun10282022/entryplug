@@ -76,7 +76,7 @@ fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> r
     let passages=count(db,"SELECT COUNT(*) FROM passage_text")?;
     let missing=count(db,"SELECT COUNT(*) FROM chunks c LEFT JOIN passage_text p ON p.rowid=c.rowid
         LEFT JOIN files f ON f.file=c.file WHERE p.body IS NULL OR p.body='' OR f.file IS NULL")?;
-    let unsearchable=count(db,"SELECT COUNT(*) FROM (SELECT rowid FROM chunks EXCEPT SELECT rowid FROM fts)")?;
+    let unsearchable=count(db,"SELECT COUNT(*) FROM chunks c FULL JOIN fts ON c.rowid=fts.rowid WHERE c.lexical IS NOT (fts.rowid IS NOT NULL)")?;
     let duplicates=count(db,"SELECT COUNT(*) FROM (SELECT 1 FROM chunks GROUP BY file,id HAVING COUNT(*)>1)")?;
     let off=cfg.plug_off();
     let hide_archive=off || cfg.is_excluded("archive-v3/messages.md");
@@ -113,7 +113,7 @@ fn projection(cfg:&Config, db:&Connection, files:Vec<WalkFile>, books:bool) -> r
         if file.area=="log" && (sub.trim_end_matches('?')!=file.sub || spills.contains(&file.rel)) {changed+=1;continue;}
         match digest(&file.path) { Ok(raw)=>changed+=usize::from(raw!=hash), Err(_)=>unreadable+=1 }
     }
-    let corrupt=!store::is_v2_schema(db) || actual!=searchable || actual!=passages || missing+unsearchable>0;
+    let corrupt=!store::is_v2_schema(db) || actual!=passages || missing+unsearchable>0;
     Ok(vec![
         check(if books {"books_usability"}else{"index_usability"},if books {"Book passages"}else{"Search passages"},state(corrupt,false),
             &[("chunks",actual),("searchable",searchable),("passages",passages),("broken links",missing+unsearchable)], rebuild),

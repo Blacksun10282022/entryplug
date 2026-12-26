@@ -48,7 +48,7 @@ fn previous_generation_survives_parse_failure_and_unknown_schema(){
     assert_eq!(db.query_row("SELECT chosen FROM records",[],|r|r.get::<_,String>(0)).unwrap(),"blueplanet");
     fs::remove_file(bad).unwrap();
     b.ok(&["index"]);
-    assert_eq!(version(),"3");
+    assert_eq!(version(),"4");
     for term in ["blueplanet","published"] {
         let hit=b.json(&["search",term,"--json"]);
         assert_eq!(hit["rows"][0]["chosen"],"blueplanet");
@@ -171,4 +171,38 @@ fn identical_daily_export_is_hidden_when_native_evidence_exists(){
     db.execute("DELETE FROM messages",[]).unwrap();
     b.ok(&["index"]);
     assert_eq!(hit()["rows"][0]["file"],"logs/2026-01-02.md");
+}
+
+// Regression: incremental delete/edit/reprojection must not drift BM25 via stale FTS5 stats.
+#[test]
+fn fts_bm25_no_drift_after_incremental_rewrite() {
+    let put = |b: &Base, rel: &str, s: &str| fs::write(b.0.join(rel), s).unwrap();
+    let gamma = format!("# Pier Ledger\n\n{}\n", "tackle pulley winch rope ".repeat(2));
+    let active = [
+        ("self/records/short.md", "# Harbor Brief\n\nlantern beacon signal\n".to_string()),
+        ("self/records/long.md", format!("# Harbor Dossier\n\nlantern {}\n", "ballast timber manifest cargo ".repeat(18))),
+        ("self/records/alpha.md", format!("# Wharf Ledger\n\n{}\n", "anchor mooring cable crane ".repeat(10))),
+        ("self/records/beta.md", format!("# Berth Ledger\n\n{}\n", "rudder compass sextant keel ".repeat(10))),
+        ("self/records/gamma.md", gamma.clone()),
+        ("self/memory/memo.md", "# Dock Memo\n\nquay tide channel\n".to_string()),
+    ];
+    let (drifted, clean) = (Base::new("fts-drift"), Base::new("fts-clean"));
+    for (rel, body) in &active { put(&drifted, rel, body); put(&clean, rel, body); }
+    put(&drifted, "self/records/extra.md", &format!("# Old Manifest\n\n{}\n", "freight invoice ledger vessel ".repeat(30)));
+    put(&drifted, "self/records/gamma.md", &format!("# Pier Ledger\n\n{}\n", "tackle pulley winch rope ".repeat(24)));
+    drifted.ok(&["index"]);
+    fs::remove_file(drifted.0.join("self/records/extra.md")).unwrap();
+    put(&drifted, "self/records/gamma.md", &gamma);
+    drifted.db().execute("DELETE FROM meta WHERE key='projection_policy'", params![]).unwrap();
+    drifted.ok(&["index"]);
+    clean.ok(&["index"]);
+    let bm25 = |b: &Base| -> Vec<f64> {
+        let db = b.db();
+        let mut st = db.prepare("SELECT bm25(fts,20.0,1.0) AS s FROM fts WHERE fts MATCH ?1 ORDER BY s").unwrap();
+        let rows: Vec<f64> = st.query_map(params!["lantern"], |r| r.get::<_, f64>(0)).unwrap().map(Result::unwrap).collect();
+        rows
+    };
+    let (got, want) = (bm25(&drifted), bm25(&clean));
+    assert!(want.len() >= 2 && want.windows(2).all(|w| (w[1] - w[0]).abs() > 1e-3), "need distinct BM25 matches: {want:?}");
+    assert!(got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "BM25 score drift after incremental delete/edit/reprojection: got={got:?} want={want:?}");
 }
