@@ -1,6 +1,4 @@
-use crate::config::Config;
-use crate::domain::tokenize;
-use crate::store::{self, telemetry};
+use crate::{config::Config, domain::tokenize, store::{self, telemetry}};
 use rusqlite::{params_from_iter, types::Value as SqlVal, Connection};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -41,8 +39,7 @@ fn projection_state(con: &Connection, files: Vec<crate::config::WalkFile>,scope:
     };
     let mut stmt = con.prepare(&format!("SELECT file,mtime_ns,size,sha1,sub FROM files WHERE area!='archive' AND {area}"))?;
     let mut rows = stmt.query([])?;
-    let mut visible = HashSet::new();
-    let mut changes=0;
+    let (mut visible,mut changes) = (HashSet::new(),0);
     while let Some(row) = rows.next()? {
         let file: String = row.get(0)?;
         let info: (i64,i64) = (row.get(1)?,row.get(2)?);
@@ -136,19 +133,23 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
     filters(&mut sql, &mut vals, opts, is_books);
     if is_books || opts.scope == "corpus" { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) LIMIT ?"); }
     else { sql.push_str(" ORDER BY bm25(fts, 20.0, 1.0) * (CASE WHEN c.scope='tools' AND c.kind IN ('memory:verified','memory:caution','rules','manual') THEN 1.35 WHEN c.scope='tools' AND (c.kind='memory' OR c.kind LIKE 'memory:%') THEN 1.20 ELSE 1.0 END) * (CASE WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-30 days') THEN 1.10 WHEN c.scope IN ('tools','logs') AND c.date >= date('now','-90 days') THEN 1.04 ELSE 1.0 END) LIMIT ?"); }
-    // A revoked native row, detached book or missing legacy spill must not spend
-    // one of the available slots. Stream as far as the first N permitted matches.
-    vals.push(SqlVal::Integer(-1));
-
+    // Bound the first sort. If exclusions used any of a full batch's
+    // slots, restart under the same snapshot with the original unbounded
+    // ordering. Never splice pages across a tie or count a denied hit.
     let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
-    let mut hits=Vec::new();
-    let rows=st.query_map(params_from_iter(vals), |r| Ok((read_row(r)?, r.get::<_,String>(17)?))).map_err(|e|format!("search query: {e}"))?;
-    for item in rows {
-        let (r,digest)=item.map_err(|e|format!("search row: {e}"))?;
-        if access.allows(&r.file) && (is_books || access.current(&r.file,&digest,&r.pos)) {hits.push(r);}
-        if hits.len()>=limit {break;}
+    let mut cap=limit as i64;
+    loop {
+        let (mut hits,mut scanned)=(Vec::new(),0);
+        let rows=st.query_map(params_from_iter(vals.iter().chain([&SqlVal::Integer(cap)])), |r| Ok((read_row(r)?, r.get::<_,String>(17)?))).map_err(|e|format!("search query: {e}"))?;
+        for item in rows {
+            let (r,digest)=item.map_err(|e|format!("search row: {e}"))?;
+            scanned+=1;
+            if access.allows(&r.file) && (is_books || access.current(&r.file,&digest,&r.pos)) {hits.push(r);}
+            if hits.len()==limit {return Ok(hits);}
+        }
+        if scanned<limit || cap<0 {return Ok(hits);}
+        cap=-1;
     }
-    Ok(hits)
 }
 
 pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {

@@ -312,6 +312,16 @@ fn archive_rows_are_filtered_before_the_sql_candidate_budget() {
     assert!(first["rows"][0]["file"].as_str().unwrap().contains("revoked"));
     let cfg=f.base.join("plug.yaml");
     let original=fs::read_to_string(&cfg).unwrap();
+    // The 240 leaders tie. Compare the bounded pass with a budget larger
+    // than the entire result, then hide only its first row to force a refill.
+    let full=f.json(&["search","archivebudget","--scope","logs","--json","--no-stale","-k","12"]);
+    assert_eq!(full["total"],241);
+    assert_eq!(first["rows"][0],full["rows"][0]);
+    let top=full["rows"][0]["file"].as_str().unwrap();
+    fs::write(&cfg,format!("{original}\nexclude: ['{top}']\n")).unwrap();
+    let refilled=search();
+    assert_eq!(refilled["total"],200);
+    assert_eq!(refilled["rows"][0],full["rows"][1]);
     fs::write(&cfg,format!("{original}\nexclude: ['archive-v3/revoked*']\n")).unwrap();
     assert_eq!(search()["rows"][0]["file"],"archive-v3/survivor.md");
     fs::write(cfg,original).unwrap();
