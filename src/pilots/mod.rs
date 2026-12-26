@@ -273,24 +273,14 @@ pub fn audit_pilot(cfg: &Config, pilot: PilotKind) -> PilotAudit {
 }
 
 pub fn precommit_path(root: &Path) -> PathBuf {
-    let git_dir = std::fs::read_to_string(root.join(".git")).ok().and_then(|s| s.strip_prefix("gitdir:").map(|r| r.trim().to_string()))
-        .map(|gd| { let p = PathBuf::from(gd); if p.is_absolute() { p } else { root.join(p) } }).unwrap_or_else(|| root.join(".git"));
-    // A linked worktree's gitdir has no hooks/ or config of its own: git uses the shared `commondir`.
-    let git_dir = std::fs::read_to_string(git_dir.join("commondir")).ok().map(|c| { let p = PathBuf::from(c.trim()); if p.is_absolute() { p } else { git_dir.join(p) } }).unwrap_or(git_dir);
-    if let Ok(txt) = std::fs::read_to_string(git_dir.join("config")) {
-        let mut in_core = false;
-        for line in txt.lines().map(str::trim) {
-            if line.starts_with('[') { in_core = line.eq_ignore_ascii_case("[core]"); }
-            else if in_core {
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("hookspath") {
-                        let p = PathBuf::from(v.trim().trim_matches('"'));
-                        return if p.is_absolute() { p.join("pre-commit") } else { root.join(p).join("pre-commit") };
-                    }
-                }
-            }
-        }
+    // Ask Git itself, including commondir, includes and overrides. Never guess a
+    // writable default on errors or accidentally select an enclosing repository.
+    if !root.join(".git").exists() {return PathBuf::new();}
+    let raw=util::git_ro(root,&["rev-parse","--show-toplevel","--git-path","hooks/pre-commit"]).unwrap_or_default();
+    let mut lines=raw.lines();
+    match (lines.next(),lines.next(),lines.next()) {
+        (Some(top),Some(path),None) if Path::new(top)==root && path.ends_with("/pre-commit") && !path.contains('\u{fffd}')=>root.join(path),
+        _=>PathBuf::new(),
     }
-    git_dir.join("hooks").join("pre-commit")
 }
 pub fn precommit_hook_ok(hook: &Path) -> bool { std::fs::read_to_string(hook).map(|t| t.contains("gate precommit")).unwrap_or(false) }

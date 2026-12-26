@@ -1,0 +1,253 @@
+//! Installation tests use private, locally generated Git repositories. Neither
+//! global settings nor client configuration from the host may enter a test.
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path,PathBuf};
+use std::process::{Command,Output};
+use std::sync::atomic::{AtomicUsize,Ordering};
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {let _=fs::remove_dir_all(&self.0);}
+}
+fn put(path:&Path,content:&str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path,content).unwrap();
+}
+fn snapshot(dir:&Path)->BTreeMap<PathBuf,(u32,Vec<u8>)> {
+    let mut files=BTreeMap::new();
+    for child in fs::read_dir(dir).unwrap() {
+        let path=child.unwrap().path();
+        let m=path.symlink_metadata().unwrap();
+        #[cfg(unix)]
+        let mode={use std::os::unix::fs::PermissionsExt; m.permissions().mode()};
+        #[cfg(windows)]
+        let mode={use std::os::windows::fs::MetadataExt; m.file_attributes()};
+        if m.is_file() {
+            files.insert(path.clone(),(mode,fs::read(path).unwrap()));
+        } else {
+            if m.is_dir() && fs::read_link(&path).is_err() {files.extend(snapshot(&path));}
+            files.insert(path,(mode,Vec::new()));
+        }
+    }
+    files
+}
+impl Fixture {
+    fn new()->Self {
+        static NEXT:AtomicUsize=AtomicUsize::new(0);
+        let dir=std::env::temp_dir().join(format!("ep-init-{}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir(&dir).unwrap();
+        let f=Self(dir);
+        fs::create_dir(f.0.join("home")).unwrap();
+        f
+    }
+    fn command(&self,root:&Path,exe:&str)->Command {
+        let mut command=Command::new(exe);
+        command.current_dir(root).env_remove("PLUG_ROOT").env_remove("PLUG_BIN")
+            .env("HOME",self.0.join("home")).env("USERPROFILE",self.0.join("home"))
+            .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",self.0.join("global"))
+            .env("GIT_TERMINAL_PROMPT","0").env("GIT_CEILING_DIRECTORIES",&self.0);
+        for k in ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE","GIT_CONFIG_COUNT","GIT_CONFIG_PARAMETERS"] {command.env_remove(k);}
+        command
+    }
+    fn git(&self,repo:&Path,args:&[&str])->Output {
+        self.command(repo,"git").args(args).output().unwrap()
+    }
+    fn pass(&self,repo:&Path,args:&[&str]) {
+        let out=self.git(repo,args);
+        assert!(out.status.success(),"{args:?}: {}",String::from_utf8_lossy(&out.stderr));
+    }
+    fn plug(&self,repo:&Path,args:&[&str])->Output {
+        self.command(repo,env!("CARGO_BIN_EXE_plug")).args(args).output().unwrap()
+    }
+    fn project(&self,name:&str)->PathBuf {
+        let repo=self.0.join(name);
+        put(&repo.join("plug.yaml"),"shape_version: 2\n");
+        self.pass(&repo,&["init","-q"]);
+        repo
+    }
+    fn reject(&self,repo:&Path,reason:&str) {
+        let before=snapshot(&self.0);
+        let out=self.plug(repo,&["init","--pilot","all"]);
+        let text=String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && text.contains(reason),"expected {reason}, got {text}");
+        assert_eq!(before,snapshot(&self.0),"an invalid install wrote files");
+    }
+    fn preview(&self,repo:&Path,expected:&str) {
+        let before=snapshot(&self.0);
+        let out=self.plug(repo,&["init","--pilot","all","--print"]);
+        let text=String::from_utf8_lossy(&out.stdout).replace('\\',"/");
+        assert!(out.status.success() && text.contains(expected),"{text}");
+        assert_eq!(before,snapshot(&self.0),"preview wrote files");
+    }
+}
+fn original_hook(path:&Path) {
+    put(path,"#!/bin/sh\necho original-local-check >&2\nexit 42\n");
+    #[cfg(unix)]
+    {use std::os::unix::fs::PermissionsExt; fs::set_permissions(path,fs::Permissions::from_mode(0o755)).unwrap();}
+}
+#[test]
+fn shared_hooks_and_global_overrides_keep_the_original_executable_hook() {
+    let f=Fixture::new();
+    let first=f.project("a");
+    let second=f.project("b");
+    let dir=f.0.join("team hooks");
+    original_hook(&dir.join("pre-commit"));
+    f.pass(&first,&["config","core.hooksPath",dir.to_str().unwrap()]);
+    f.pass(&second,&["config","core.hooksPath","../team hooks"]);
+    let invoke=|repo:&Path|{
+        let out=f.git(repo,&["hook","run","pre-commit"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("original-local-check"));
+        (out.status.code(),out.stdout,out.stderr)
+    };
+    for repo in [&first,&second] {
+        let before=invoke(repo);
+        f.preview(repo,"team hooks/pre-commit");
+        f.reject(repo,"external pre-commit");
+        assert_eq!(before,invoke(repo));
+    }
+    // An inherited relative path may resolve inside each checkout, but the
+    // installer has no authority to change the globally selected mechanism.
+    let inherited=f.project("inherited");
+    put(&f.0.join("global"),"[core]\n\thooksPath = global-hooks\n");
+    original_hook(&inherited.join("global-hooks/pre-commit"));
+    let before=invoke(&inherited);
+    f.preview(&inherited,"global-hooks/pre-commit");
+    f.reject(&inherited,"external pre-commit");
+    assert_eq!(invoke(&inherited),before);
+    // An explicit local path takes precedence over the global default.
+    f.pass(&inherited,&["config","core.hooksPath","project-hooks"]);
+    let result=f.plug(&inherited,&["init","--pilot","codex"]);
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(fs::read_to_string(inherited.join("project-hooks/pre-commit")).unwrap().contains("gate precommit"));
+    assert!(!inherited.join(".git/hooks/pre-commit").exists());
+}
+#[test]
+fn worktree_reads_the_shared_location_but_must_not_install_into_it() {
+    let f=Fixture::new();
+    let main=f.project("primary");
+    f.pass(&main,&["add","plug.yaml"]);
+    f.pass(&main,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","synthetic"]);
+    let linked=f.0.join("side");
+    f.pass(&main,&["worktree","add","-q","--detach",linked.to_str().unwrap()]);
+    original_hook(&main.join(".git/hooks/pre-commit"));
+    f.preview(&linked,"primary/.git/hooks/pre-commit");
+    f.reject(&linked,"external pre-commit");
+    f.reject(&main,"external pre-commit");
+    let hooks=snapshot(&main.join(".git/hooks"));
+    f.pass(&main,&["config","core.hooksPath",".private-hooks"]);
+    let installed=f.plug(&linked,&["init","--pilot","codex"]);
+    assert!(installed.status.success(),"{}",String::from_utf8_lossy(&installed.stderr));
+    assert!(linked.join(".private-hooks/pre-commit").is_file());
+    assert!(!main.join(".private-hooks").exists());
+    assert_eq!(hooks,snapshot(&main.join(".git/hooks")));
+}
+#[test]
+fn local_validation_runs_once_after_the_gate_and_keeps_args_exit_code_and_backup() {
+    let f=Fixture::new();
+    let repo=f.project("ordinary");
+    f.pass(&repo,&["add","plug.yaml"]);
+    f.pass(&repo,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","synthetic"]);
+    let dir=repo.join("local checks");
+    f.pass(&repo,&["config","core.hooksPath","local checks"]);
+    let hook=dir.join("pre-commit");
+    original_hook(&hook);
+    let body="#!/bin/sh\nprintf '%s|%s\\n' \"$1\" \"$2\" >&2\necho ran >> local-proof\nexit 42\n";
+    put(&hook,body);
+    put(&dir.join("pre-commit.before-entryplug"),"older");
+    f.preview(&repo,"local checks/pre-commit");
+    assert!(!repo.join("local-proof").exists());
+    let run=||f.git(&repo,&["hook","run","pre-commit","--","arg with spaces","literal$var"]);
+    let before=run();
+    assert!(!before.status.success() && String::from_utf8_lossy(&before.stderr).contains("arg with spaces|literal$var"));
+    for _ in 0..2 {
+        let out=f.plug(&repo,&["init","--pilot","codex"]);
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    }
+    let after=run();
+    assert_eq!(after.status.code(),before.status.code());
+    assert_eq!(after.stderr,before.stderr,"{}",String::from_utf8_lossy(&after.stderr));
+    assert_eq!(fs::read_to_string(dir.join("pre-commit.before-entryplug")).unwrap(),"older");
+    assert_eq!(fs::read_to_string(dir.join("pre-commit-2.before-entryplug")).unwrap(),body);
+    assert!(!dir.join("pre-commit-3.before-entryplug").exists());
+    put(&repo.join("self/RULES.md"),"protected sample");
+    f.pass(&repo,&["add","self/RULES.md"]);
+    let blocked=run();
+    assert!(!blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains("protected path"));
+    assert_eq!(fs::read_to_string(repo.join("local-proof")).unwrap().lines().count(),2);
+}
+#[test]
+fn malformed_selected_inputs_never_publish_an_earlier_file_or_backup() {
+    let f=Fixture::new();
+    let repo=f.project("broken");
+    original_hook(&repo.join(".git/hooks/pre-commit"));
+    put(&repo.join(".git/hooks/pre-commit.before-entryplug"),"prior backup");
+    put(&repo.join(".gitignore"),"local-only/\n");
+    for (path,bad,reason) in [
+        (".codex/config.toml","bad = [","invalid TOML"),
+        (".codex/config.toml","mcp_servers = 3","invalid MCP table"),
+        (".codex/config.toml","[mcp_servers.entryplug]\nargs = 'bad'","invalid MCP value"),
+        (".codex/config.toml","[mcp_servers.entryplug]\ncommand = 42","invalid MCP value"),
+        (".codex/hooks.json","{","invalid JSON"),
+        (".mcp.json","{","invalid JSON"),
+        (".mcp.json",r#"{"mcpServers":{"entryplug":{"args":[3]}}}"#,"invalid MCP arguments"),
+        (".agents/plugins/entryplug/mcp_config.json","[]","configuration shape"),
+        (".agents/plugins/entryplug/plugin.json","{","invalid JSON"),
+        (".kb/mirrored.json","{","invalid mirror inventory"),
+    ] {
+        put(&repo.join(path),bad);
+        f.reject(&repo,reason);
+        fs::remove_file(repo.join(path)).unwrap();
+    }
+    // A pilot that wasn't selected should not block the installation.
+    put(&repo.join(".mcp.json"),"{");
+    assert!(f.plug(&repo,&["init","--pilot","codex"]).status.success());
+    assert_eq!(fs::read_to_string(repo.join(".mcp.json")).unwrap(),"{");
+    assert_eq!(fs::read_to_string(repo.join(".git/hooks/pre-commit.before-entryplug")).unwrap(),"prior backup");
+}
+#[test]
+fn redirected_hook_and_client_directories_are_rejected_without_writes() {
+    let f=Fixture::new();
+    let external=f.0.join("external");
+    original_hook(&external.join("pre-commit"));
+    for (name,rel) in [("hook","redirected"),("client",".agents")] {
+        let repo=f.project(name);
+        let link=repo.join(rel);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external,&link).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd.exe").args(["/d","/c","mklink","/J"]).arg(&link).arg(&external).output().unwrap().status.success());
+        if name=="hook" {
+            f.pass(&repo,&["config","core.hooksPath",rel]);
+            f.preview(&repo,"redirected/pre-commit");
+        }
+        f.reject(&repo,"linked");
+        assert!(fs::read_to_string(external.join("pre-commit")).unwrap().contains("original-local-check"));
+    }
+}
+#[cfg(windows)]
+#[test]
+fn late_rename_failure_reports_publication_and_converges_after_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f=Fixture::new();
+    let repo=f.project("locked");
+    original_hook(&repo.join(".git/hooks/pre-commit"));
+    let hooks=repo.join(".codex/hooks.json");
+    put(&hooks,"{\"other\":\"keep\"}");
+    // Allow reads but refuse replacement. Parsing succeeds on the same bytes.
+    let held=fs::OpenOptions::new().read(true).share_mode(1|2).open(&hooks).unwrap();
+    let out=f.plug(&repo,&["init","--pilot","codex"]);
+    assert!(!out.status.success());
+    let err=String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Published") && err.contains("pre-commit") && err.contains("Incomplete") && err.contains(".codex/hooks.json"),"{err}");
+    assert_eq!(fs::read_to_string(&hooks).unwrap(),"{\"other\":\"keep\"}");
+    let backup=repo.join(".git/hooks/pre-commit.before-entryplug");
+    assert!(fs::read_to_string(&backup).unwrap().contains("original-local-check"));
+    drop(held);
+    let result=f.plug(&repo,&["init","--pilot","codex"]);
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    let data=fs::read_to_string(hooks).unwrap();
+    assert!(data.contains("keep") && data.contains("gate prompt"));
+    assert!(!repo.join(".git/hooks/pre-commit-2.before-entryplug").exists());
+    assert!(fs::read_to_string(backup).unwrap().contains("original-local-check"));
+}

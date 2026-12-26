@@ -473,7 +473,10 @@ pub(crate) fn plain_path(root:&Path, rel:&str) -> bool {
     config::canonical_rel_inside(root,rel).as_deref()==Some(rel)
 }
 
-pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
+pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> { mirror(cfg,true) }
+// The install planner checks the same sources, destinations and inventory
+// without taking a write lock. Publication repeats validation under its lock.
+pub(crate) fn mirror(cfg:&Config, publish:bool) -> Result<Vec<String>,String> {
     let err=|e:std::io::Error|e.to_string();
     let policy=cfg.policy();
     let (head,_)=cfg.head_policy();
@@ -506,8 +509,9 @@ pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
         }
     }
     if desired.keys().any(|p|!writable(p)) {return Err("unsafe or protected skill destination".into());}
-    if !writable(&cfg.rel(&cfg.kb_dir().join("mirrors.lock"))) {return Err("unsafe mirror lock".into());}
-    let _lock=store::runtime::state_lock(&cfg.kb_dir(),"mirrors.lock").map_err(err)?;
+    let lock=cfg.kb_dir().join("mirrors.lock");
+    if !writable(&cfg.rel(&lock)) || lock.is_dir() {return Err("unsafe mirror lock".into());}
+    let _lock=publish.then(||store::runtime::state_lock(&cfg.kb_dir(),"mirrors.lock")).transpose().map_err(err)?;
     let state=match fs::read(&manifest) {
         Ok(bytes)=>serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_|"invalid mirror inventory")?,
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>serde_json::json!({}),
@@ -533,9 +537,10 @@ pub fn mirror_skills(cfg:&Config) -> Result<Vec<String>,String> {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>true,
             Err(e)=>return Err(e.to_string()),
         };
-        if changed {store::runtime::publish_bytes(&dest,&bytes).map_err(err)?;}
+        if publish && changed {store::runtime::publish_bytes(&dest,&bytes).map_err(err)?;}
         next.insert(rel,digest);
     }
+    if !publish {return Ok(dirs.into_iter().collect());}
     for (rel,digest) in prior {
         let Some(base)=rel.strip_suffix("/SKILL.md").or_else(||rel.strip_suffix("/agents/openai.yaml")) else {continue};
         let Some((dir,_))=base.rsplit_once('/') else {continue};

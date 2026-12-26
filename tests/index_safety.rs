@@ -590,6 +590,8 @@ fn broken_client_files_are_never_reset_to_defaults() {
 #[test]
 fn precommit_custom_wrappers_and_earlier_backups_survive_reinstallation() {
     let l=Lab::new();
+    // The installer now asks Git to resolve the effective hook location.
+    assert!(Command::new("git").current_dir(&l.0).args(["init","-q"]).status().unwrap().success());
     let hook=".git/hooks/pre-commit";
     let bak=".git/hooks/pre-commit.before-entryplug";
     let wrapper="#!/bin/sh\ncustom check && plug gate precommit\n";

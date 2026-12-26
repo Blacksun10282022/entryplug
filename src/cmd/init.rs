@@ -3,31 +3,77 @@ use crate::pilots;
 use crate::store::{index,runtime};
 use crate::util;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::{collections::BTreeSet,fs,io,path::{Component,Path,PathBuf}};
 
-fn read(path:&Path) -> Result<Option<String>,String> {
-    if path.is_symlink() || util::resolve_existing_or_lexical(path)!=util::normalize_lexical(path) {return Err("refusing linked configuration path".into());}
-    match fs::read_to_string(path) {
-        Ok(s)=>Ok(Some(s)), Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
-        Err(e)=>Err(format!("{}: {e}",path.display())),
+type Log=Vec<(String,String)>;
+#[derive(Default)]
+struct Plan {
+    log: Log, edits: Vec<(PathBuf,Option<Vec<u8>>,Vec<u8>)>,
+    hook: PathBuf, backup: Option<PathBuf>,
+}
+fn plain(path:&Path) -> io::Result<()> {
+    for p in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let m=match p.symlink_metadata() {Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>break,Err(e)=>return Err(e)};
+        #[cfg(windows)]
+        {use std::os::windows::fs::MetadataExt; if m.file_attributes()&0x400!=0 {return Err(io::Error::other("linked configuration path"));}}
+        if !(m.is_dir() || m.is_file() && p==path) {return Err(io::Error::other("linked or invalid configuration path"));}
     }
+    Ok(())
 }
-fn put(path: &Path, text: &str, log: &mut Vec<(String, String)>, cfg: &Config) -> Result<bool, String> {
-    let norm = text.replace("\r\n", "\n");
-    let old = read(path)?;
-    if old.as_ref().is_some_and(|s|s.replace("\r\n","\n")==norm) { log.push(("already current".into(), cfg.rel(path))); return Ok(false); }
-    runtime::publish_if(path,norm.as_bytes(),old.is_some(),||{
-        if let Some(s)=&old {if fs::read(path)?!=s.as_bytes() {return Err(io::Error::other("configuration changed during update"));}}
-        Ok(())
-    }).map_err(|e|e.to_string())?;
-    log.push((if old.is_some() { "updated" } else { "written" }.into(), cfg.rel(path)));
-    Ok(true)
+fn bytes(path:&Path) -> io::Result<Option<Vec<u8>>> {
+    plain(path)?;
+    match fs::read(path) { Ok(b)=>Ok(Some(b)),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e) }
 }
-fn copy_if_absent(path: &Path, content: &str, log: &mut Vec<(String, String)>, cfg: &Config) -> Result<(), String> {
-    if path.exists() { log.push(("skipped (exists)".into(), cfg.rel(path))); Ok(()) } else { put(path, content, log, cfg).map(|_| ()) }
+fn read(path:&Path) -> Result<Option<String>,String> {
+    bytes(path).map_err(|e|format!("{}: {e}",path.display()))?.map(String::from_utf8).transpose().map_err(|_|format!("{}: invalid UTF-8",path.display()))
+}
+// A plan retains exactly the bytes used for the merge. A second read of a
+// modified input must not become authority to publish the earlier merge.
+impl Plan {
+    fn put(&mut self,cfg:&Config,path:PathBuf,old:Option<String>,text:&str)->bool {
+        let norm=text.replace("\r\n","\n");
+        let changed=!old.as_ref().is_some_and(|s|s.replace("\r\n","\n")==norm);
+        let state=if !changed {"already current"}else if old.is_some() {"updated"}else{"written"};
+        self.log.push((state.into(),cfg.rel(&path)));
+        if changed {self.edits.push((path,old.map(String::into_bytes),norm.into_bytes()));}
+        changed
+    }
+    fn copy(&mut self,path:PathBuf,label:String,content:&[u8],user:bool)->Result<(),String>{
+        if self.edits.iter().any(|e|e.0==path) {return Ok(());}
+        let state=match bytes(&path).map_err(|e|format!("{label}: {e}"))? {
+            Some(_) if !user=>"skipped (exists)", Some(b) if b==content=>"already current",
+            Some(_)=>"preserved (local changes)", None=>{self.edits.push((path,None,content.to_vec()));"written"}
+        };
+        self.log.push((state.into(),label)); Ok(())
+    }
+    fn publish(mut self,cfg:&Config)->Result<Log,String> {
+        index::mirror(cfg,false)?;
+        let mut done=Vec::new();
+        for (i,(path,old,data)) in self.edits.iter().enumerate() {
+            let hook=path==&self.hook;
+            let result=(||->io::Result<()>{
+                if hook && hook_path(cfg).as_ref()!=Ok(path) {return Err(io::Error::other("Git hook location changed"));}
+                let verify=|| if bytes(path)?==*old {Ok(())}else{Err(io::Error::other("configuration changed during update"))};
+                verify()?;
+                if let Some(bak)=self.backup.as_ref().filter(|_|hook) {
+                    fs::hard_link(path,bak)?;
+                    done.push(cfg.rel(bak));
+                }
+                runtime::publish_if(path,data,old.is_some(),verify)?;
+                done.push(cfg.rel(path));
+                #[cfg(unix)]
+                if hook {use std::os::unix::fs::PermissionsExt; fs::set_permissions(path,fs::Permissions::from_mode(0o755))?;}
+                Ok(())
+            })();
+            if let Err(e)=result {
+                let pending:Vec<_>=self.edits[i..].iter().map(|e|cfg.rel(&e.0)).collect();
+                return Err(format!("{}: {e}. Published {done:?}. Incomplete {pending:?} and skill mirrors. Fix and retry.",cfg.rel(path)));
+            }
+        }
+        let dirs=index::mirror_skills(cfg).map_err(|e|format!("{e}. Published {done:?}. Skill mirrors incomplete. Fix and retry."))?;
+        self.log.push(("mirrored".into(),format!("manuals → {}",dirs.join(" · "))));
+        Ok(self.log)
+    }
 }
 fn hook_tag(cmd: &str) -> Option<&str> {
     let (bin,tag)=cmd.split_once(" gate ").or_else(||cmd.split_once(" --root ").filter(|(_,a)|a.ends_with(" status --emit") || a.ends_with(" status --emit antigravity")).map(|(b,_)|(b,"status")))?;
@@ -41,7 +87,10 @@ fn merge(old:&mut Value, new:&Value) -> Result<(),String> {
     match (old,new) {
         (Value::Object(a),Value::Object(b))=>for (k,v) in b {
             if let Some(item)=a.get_mut(k) {
-                if k=="args" && item.is_array() {*item=v.clone();} else {merge(item,v)?;}
+                if k=="args" && item.is_array() {
+                    if !item.as_array().unwrap().iter().all(Value::is_string) {return Err("invalid MCP arguments".into());}
+                    *item=v.clone();
+                } else {merge(item,v)?;}
             } else {a.insert(k.clone(),v.clone());}
         }
         (Value::Array(a),Value::Array(b))=>for v in b {
@@ -61,43 +110,84 @@ fn merge(old:&mut Value, new:&Value) -> Result<(),String> {
     }
     Ok(())
 }
-fn configure(cfg:&Config, rel:&str, desired:Value, log:&mut Vec<(String,String)>) -> Result<bool,String> {
+fn configure(cfg:&Config, rel:&str, desired:Value, plan:&mut Plan) -> Result<bool,String> {
     let path=cfg.root.join(rel);
-    let mut existing=read(&path)?.map(|text|serde_json::from_str(&text)).transpose()
+    let old=read(&path)?;
+    let mut existing=old.as_deref().map(serde_json::from_str).transpose()
         .map_err(|_|format!("{rel}: invalid JSON, file preserved"))?.unwrap_or_else(||json!({}));
     merge(&mut existing,&desired).map_err(|e|format!("{rel}: {e}"))?;
-    put(&path,&(serde_json::to_string_pretty(&existing).unwrap()+"\n"),log,cfg)
+    Ok(plan.put(cfg,path,old,&(serde_json::to_string_pretty(&existing).unwrap()+"\n")))
 }
-fn install_precommit(cfg: &Config, bin: &str, log: &mut Vec<(String, String)>) -> Result<(), String> {
-    if !cfg.root.join(".git").exists() { log.push(("skipped".into(), "pre-commit: not a git repo".into())); return Ok(()); }
-    let hook = pilots::precommit_path(&cfg.root);
-    const HEAD:&str="#!/bin/sh\n# entryplug berserk lock — written by plug init.\nexec \"";
-    if let Some(old)=read(&hook)? {
-        let normal=old.replace("\r\n","\n");
-        if !normal.strip_prefix(HEAD).and_then(|v|v.strip_suffix("\" gate precommit\n")).is_some_and(|v|!v.contains(['\n','"'])) {
-            if old.contains("gate precommit") || old.contains("precommit.py") {
-                log.push(("preserved (custom hook)".into(),cfg.rel(&hook))); return Ok(());
+fn hook_path(cfg:&Config)->Result<PathBuf,String>{
+    let hook=pilots::precommit_path(&cfg.root);
+    if hook.as_os_str().is_empty() {return Err("cannot verify Git pre-commit location".into());}
+    let scope=util::git_run(&cfg.root,&["config","--show-scope","--null","--get","core.hooksPath"],&[("GIT_OPTIONAL_LOCKS","0")],&[]).map_err(|e|e.to_string())?;
+    let local=scope.status.success() && (scope.stdout.starts_with(b"local\0") || scope.stdout.starts_with(b"worktree\0"));
+    let git=cfg.root.join(".git");
+    // A relative project-local hooksPath gives each linked checkout its own
+    // hooks. Without that override the main checkout also edits the shared hook.
+    let relative=local && !hook.starts_with(&git) && scope.stdout.split(|b|*b==0).nth(1).and_then(|v|std::str::from_utf8(v).ok())
+        .is_some_and(|v|!v.starts_with('~') && Path::new(v).is_relative());
+    let shared=!relative && (git.is_file() || git.join("commondir").exists() || git.join("worktrees").exists());
+    if (!local && scope.status.code()!=Some(1)) || shared || !hook.starts_with(&cfg.root) || hook.components().any(|p|p==Component::ParentDir) {
+        return Err(format!("refusing shared or external pre-commit {}. Configure a project-local core.hooksPath.",hook.display()));
+    }
+    plain(&git).map_err(|e|format!("{}: {e}",hook.display()))?;
+    Ok(hook)
+}
+fn install_precommit(cfg:&Config,bin:&str,plan:&mut Plan)->Result<(),String> {
+    if cfg.root.join(".git").symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound) {
+        plan.log.push(("skipped".into(),"pre-commit: not a git repo".into()));return Ok(());
+    }
+    let hook=hook_path(cfg)?;
+    const HEAD:&str="#!/bin/sh\n# entryplug berserk lock — written by plug init.\n";
+    let old=read(&hook)?;
+    let mut prior=None;
+    if let Some(text)=&old {
+        let normal=text.replace("\r\n","\n");
+        let generated=regex::Regex::new(r#"\A(?:exec "[^"\n]+" gate precommit|"[^"\n]+" gate precommit \|\| exit \$\?\nexec "\$\{0%/\*\}/(pre-commit(?:-[0-9T-]+)?\.before-entryplug)" "\$@")\n\z"#).unwrap();
+        if let Some(captures)=normal.strip_prefix(HEAD).and_then(|v|generated.captures(v)) {
+            if let Some(name)=captures.get(1) {
+                let bak=hook.with_file_name(name.as_str());
+                if read(&bak)?.is_none() {return Err("missing previous pre-commit hook".into());}
+                prior=Some(name.as_str().to_string());
+            }
+        } else {
+            if text.contains("gate precommit") || text.contains("precommit.py") {
+                plan.log.push(("preserved (custom hook)".into(),cfg.rel(&hook)));return Ok(());
             }
             let bak=util::unique_dest(hook.parent().ok_or("invalid hook directory")?,"pre-commit.before-entryplug");
-            fs::hard_link(&hook,&bak).map_err(|e|format!("cannot preserve pre-commit: {e}"))?;
-            log.push(("backed up".into(),cfg.rel(&bak)));
+            #[cfg(unix)]
+            let active={use std::os::unix::fs::PermissionsExt; hook.metadata().map_err(|e|e.to_string())?.permissions().mode()&0o111!=0};
+            #[cfg(not(unix))]
+            let active=text.starts_with("#!");
+            if active {prior=Some(bak.file_name().unwrap().to_string_lossy().into_owned());}
+            plan.log.push(("backed up".into(),cfg.rel(&bak)));
+            plan.backup=Some(bak);
         }
     }
-    put(&hook, &format!("{HEAD}{bin}\" gate precommit\n"), log, cfg)?;
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).map_err(|e|e.to_string())?; }
+    plan.hook=hook.clone();
+    if bin.contains(['\n','\r','"']) {return Err("invalid executable path".into());}
+    let command=format!("\"{}\" gate precommit",bin.replace('\\',"\\\\").replace('$',"\\$").replace('`',"\\`"));
+    let body=match prior {
+        Some(name)=>format!("{command} || exit $?\nexec \"${{0%/*}}/{name}\" \"$@\"\n"),
+        None=>format!("exec {command}\n"),
+    };
+    plan.put(cfg,hook,old,&format!("{HEAD}{body}"));
     Ok(())
 }
-fn install_claude(cfg: &Config, bin: &str, log: &mut Vec<(String, String)>) -> Result<(), String> {
-    configure(cfg,".claude/settings.json",json!({"permissions":{"deny":pilots::deny_rules(cfg)},"hooks":pilots::claude_hooks_json(cfg,bin)}),log)?;
-    configure(cfg,".mcp.json",json!({"mcpServers":{"entryplug":{"command":bin,"args":["--root",util::posix_str(&cfg.root),"mcp"]}}}),log)?;
-    copy_if_absent(&cfg.root.join("CLAUDE.md"), pilots::CLAUDE_MD, log, cfg)
+fn install_claude(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String> {
+    configure(cfg,".claude/settings.json",json!({"permissions":{"deny":pilots::deny_rules(cfg)},"hooks":pilots::claude_hooks_json(cfg,bin)}),plan)?;
+    configure(cfg,".mcp.json",json!({"mcpServers":{"entryplug":{"command":bin,"args":["--root",util::posix_str(&cfg.root),"mcp"]}}}),plan)?;
+    plan.copy(cfg.root.join("CLAUDE.md"),"CLAUDE.md".into(),pilots::CLAUDE_MD.as_bytes(),false)
 }
-fn install_codex(cfg: &Config, bin: &str, log: &mut Vec<(String, String)>) -> Result<(), String> {
+fn install_codex(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String> {
     use toml_edit::{Array,DocumentMut,Item,Table};
-    copy_if_absent(&cfg.root.join("AGENTS.md"), pilots::AGENTS_MD, log, cfg)?;
-    for p in [bin, &util::posix_str(&cfg.root)] { if p.contains(' ') { log.push(("WARNING".into(), format!("Codex hooks: space in path ({})", p))); } }
+    plan.copy(cfg.root.join("AGENTS.md"),"AGENTS.md".into(),pilots::AGENTS_MD.as_bytes(),false)?;
+    for p in [bin, &util::posix_str(&cfg.root)] { if p.contains(' ') { plan.log.push(("WARNING".into(), format!("Codex hooks: space in path ({})", p))); } }
     let path=cfg.root.join(".codex/config.toml");
-    let mut doc=read(&path)?.unwrap_or_default().parse::<DocumentMut>().map_err(|_|".codex/config.toml: invalid TOML, file preserved")?;
+    let old=read(&path)?;
+    let mut doc=old.as_deref().unwrap_or_default().parse::<DocumentMut>().map_err(|_|".codex/config.toml: invalid TOML, file preserved")?;
     let mut table=doc.as_table_mut() as &mut dyn toml_edit::TableLike;
     for key in ["mcp_servers","entryplug"] {
         let mut item=Table::new(); item.set_implicit(true);
@@ -105,30 +195,39 @@ fn install_codex(cfg: &Config, bin: &str, log: &mut Vec<(String, String)>) -> Re
     }
     let args=["--root",&util::posix_str(&cfg.root),"mcp"].into_iter().collect::<Array>();
     for (key,mut v) in [("command",toml_edit::Value::from(bin)),("args",toml_edit::Value::from(args))] {
-        if let Some(old)=table.get(key) {*v.decor_mut()=old.as_value().ok_or("invalid MCP value")?.decor().clone();}
+        if let Some(old)=table.get(key) {
+            let old=old.as_value().filter(|o|match key {"command"=>o.is_str(),_=>o.as_array().is_some_and(|a|a.iter().all(|v|v.is_str()))}).ok_or("invalid MCP value")?;
+            *v.decor_mut()=old.decor().clone();
+        }
         table.insert(key,Item::Value(v));
     }
-    if configure(cfg,".codex/hooks.json",pilots::codex_hooks_json(cfg,bin),log)? {
-        log.push(("RE-TRUST".into(), "Codex hooks changed — open an interactive `codex` in this repo once and trust them on `Hooks need review`.".into()));
+    if configure(cfg,".codex/hooks.json",pilots::codex_hooks_json(cfg,bin),plan)? {
+        plan.log.push(("RE-TRUST".into(), "Codex hooks changed — open an interactive `codex` in this repo once and trust them on `Hooks need review`.".into()));
     }
-    put(&path,&doc.to_string(),log,cfg).map(|_| ())
+    plan.put(cfg,path,old,&doc.to_string()); Ok(())
 }
-fn install_antigravity(cfg: &Config, bin: &str, log: &mut Vec<(String, String)>) -> Result<(), String> {
-    for p in [bin, &util::posix_str(&cfg.root)] { if p.contains(' ') { log.push(("WARNING".into(), format!("Antigravity hooks: space in path ({})", p))); } }
-    for (rel, val) in pilots::antigravity_plugin_files(cfg, bin) { configure(cfg,&rel,val,log)?; }
-    copy_if_absent(&cfg.root.join("AGENTS.md"), pilots::AGENTS_MD, log, cfg)?;
-    copy_if_absent(&cfg.root.join("GEMINI.md"), pilots::GEMINI_MD, log, cfg)
+fn install_antigravity(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String> {
+    for p in [bin, &util::posix_str(&cfg.root)] { if p.contains(' ') { plan.log.push(("WARNING".into(), format!("Antigravity hooks: space in path ({})", p))); } }
+    for (rel, val) in pilots::antigravity_plugin_files(cfg, bin) { configure(cfg,&rel,val,plan)?; }
+    plan.copy(cfg.root.join("AGENTS.md"),"AGENTS.md".into(),pilots::AGENTS_MD.as_bytes(),false)?;
+    plan.copy(cfg.root.join("GEMINI.md"),"GEMINI.md".into(),pilots::GEMINI_MD.as_bytes(),false)
 }
 
-pub fn try_sync_installed_pilots(cfg: &Config) -> Result<Vec<(String, String)>,String> {
-    let bin = std::env::var("PLUG_BIN").unwrap_or_else(|_| pilots::current_plug_bin());
-    let mut log = Vec::new();
-    install_precommit(cfg, &bin, &mut log)?;
-    if cfg.root.join(".claude/settings.json").is_file() { install_claude(cfg, &bin, &mut log)?; }
-    if cfg.root.join(".codex/hooks.json").is_file() { install_codex(cfg, &bin, &mut log)?; }
-    if cfg.root.join(pilots::AGY_PLUGIN).join("hooks.json").is_file() { install_antigravity(cfg, &bin, &mut log)?; }
-    index::mirror_skills(cfg)?;
-    Ok(log)
+fn clients(cfg:&Config,bin:&str,chosen:&[&str],plan:&mut Plan)->Result<(),String>{
+    if chosen.contains(&"claude-code") { install_claude(cfg,bin,plan)?; }
+    if chosen.contains(&"codex") { install_codex(cfg,bin,plan)?; }
+    if chosen.contains(&"antigravity") { install_antigravity(cfg,bin,plan)?; }
+    Ok(())
+}
+pub fn try_sync_installed_pilots(cfg: &Config) -> Result<Log,String> {
+    let bin=std::env::var("PLUG_BIN").unwrap_or_else(|_|pilots::current_plug_bin());
+    let mut plan=Plan::default();
+    install_precommit(cfg,&bin,&mut plan)?;
+    let agy=format!("{}/hooks.json",pilots::AGY_PLUGIN);
+    let present=[("claude-code",".claude/settings.json"),("codex",".codex/hooks.json"),("antigravity",agy.as_str())];
+    let chosen:Vec<_>=present.iter().filter(|(_,path)|cfg.root.join(path).is_file()).map(|(name,_)|*name).collect();
+    clients(cfg,&bin,&chosen,&mut plan)?;
+    plan.publish(cfg)
 }
 
 pub fn run(cfg: &Config, pilot: &str, link_skills: bool, print_only: bool) -> i32 {
@@ -138,29 +237,32 @@ pub fn run(cfg: &Config, pilot: &str, link_skills: bool, print_only: bool) -> i3
         "both" => vec!["claude-code", "codex"], "all" => vec!["claude-code", "codex", "antigravity"],
         o => { eprintln!("init: unknown --pilot '{}'", o); return 1; }
     };
+    let mut plan=Plan::default();
+    let hook=install_precommit(cfg,&bin,&mut plan);
     if print_only {
+        println!("Preview only. No files written.");
+        match &hook {
+            Err(e)=>println!("pre-commit blocked: {e}"),
+            Ok(())=>for (state,path) in &plan.log {println!("pre-commit: {path} ({state})");}
+        }
         println!("bin: {}", bin);
         if chosen.contains(&"claude-code") { println!("--- claude ---\n{}", serde_json::to_string_pretty(&pilots::claude_hooks_json(cfg, &bin)).unwrap()); }
         if chosen.contains(&"codex") { println!("--- codex ---\n{}", serde_json::to_string_pretty(&pilots::codex_hooks_json(cfg, &bin)).unwrap()); }
         if chosen.contains(&"antigravity") { for (k, v) in pilots::antigravity_plugin_files(cfg, &bin) { println!("--- {} ---\n{}", k, serde_json::to_string_pretty(&v).unwrap()); } }
         return 0;
     }
-    let mut log = Vec::new();
-    let mut step = || -> Result<(), String> {
-        install_precommit(cfg, &bin, &mut log)?;
+    let step = || -> Result<Log, String> {
+        hook?;
         let gi_p = cfg.root.join(".gitignore");
-        let gi_old = read(&gi_p)?.unwrap_or_default();
+        let old=read(&gi_p)?; let gi_old=old.as_deref().unwrap_or_default();
         let ex: BTreeSet<&str> = gi_old.lines().collect();
         let kb_top = format!("{}/", Path::new(&cfg.index_rel).components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_else(|| ".kb".into()));
         let mut need: Vec<String> = std::iter::once(kb_top).chain(cfg.pilots.values().filter(|ps| !ps.skills.is_empty()).map(|ps| format!("{}/", ps.skills.trim_end_matches('/')))).filter(|x| !ex.contains(x.as_str())).collect();
         need.sort(); need.dedup();
-        if need.is_empty() { log.push(("already current".into(), ".gitignore".into())); }
-        else { put(&gi_p, &format!("{}{}{}\n", gi_old.trim_end_matches('\n'), if gi_old.is_empty() { "" } else { "\n" }, need.join("\n")), &mut log, cfg)?; }
-        for (name, note) in [("work", "# work/\n\nProducts land here. Freely writable.\n"), ("workshop", "# workshop/\n\nDrafts before registration. Freely writable.\n")] { copy_if_absent(&cfg.root.join(name).join("README.md"), note, &mut log, cfg)?; }
-        if chosen.contains(&"claude-code") { install_claude(cfg, &bin, &mut log)?; }
-        if chosen.contains(&"codex") { install_codex(cfg, &bin, &mut log)?; }
-        if chosen.contains(&"antigravity") { install_antigravity(cfg, &bin, &mut log)?; }
-        log.push(("mirrored".into(), format!("manuals → {}", index::mirror_skills(cfg)?.join(" · "))));
+        if need.is_empty() { plan.log.push(("already current".into(), ".gitignore".into())); }
+        else { let next=format!("{}{}{}\n", gi_old.trim_end_matches('\n'), if gi_old.is_empty() { "" } else { "\n" }, need.join("\n")); plan.put(cfg,gi_p,old,&next); }
+        for (name, note) in [("work", "# work/\n\nProducts land here. Freely writable.\n"), ("workshop", "# workshop/\n\nDrafts before registration. Freely writable.\n")] { let path=cfg.root.join(name).join("README.md"); plan.copy(path.clone(),cfg.rel(&path),note.as_bytes(),false)?; }
+        clients(cfg,&bin,&chosen,&mut plan)?;
         if link_skills {
             for pn in &chosen {
                 let Some(ps) = cfg.pilots.get(*pn).filter(|p| !p.user_skills.is_empty()) else { continue };
@@ -170,28 +272,20 @@ pub fn run(cfg: &Config, pilot: &str, link_skills: bool, print_only: bool) -> i3
                 for t in &cfg.tools {
                     let src = t.dir.join("SKILL.md");
                     if cfg.is_excluded(&cfg.rel(&src)) || !src.is_file() { continue; }
+                    if !index::plain_path(&cfg.root,&cfg.rel(&src)) {return Err("unsafe skill source".into());}
                     let rel = format!("{}/{}/SKILL.md", util::posix_str(dir), t.name);
                     let dst = home.join(&rel);
                     if !index::plain_path(&home, &rel) || dst.starts_with(&cfg.root) {
                         return Err("unsafe user skill location".into());
                     }
                     let bytes = fs::read(&src).map_err(|e|e.to_string())?;
-                    fs::create_dir_all(dst.parent().unwrap()).map_err(|e|e.to_string())?;
-                    let label = match fs::File::create_new(&dst) {
-                        Ok(mut file) => {file.write_all(&bytes).map_err(|e|e.to_string())?; "written"}
-                        Err(e) if e.kind()==io::ErrorKind::AlreadyExists => {
-                            if fs::read(&dst).is_ok_and(|old|old==bytes) {"already current"}
-                            else {"preserved (local changes)"}
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    log.push((label.into(),util::posix_str(&dst)));
+                    plan.copy(dst.clone(),util::posix_str(&dst),&bytes,true)?;
                 }
             }
         }
-        Ok(())
+        plan.publish(cfg)
     };
-    if let Err(e) = step() { eprintln!("init: {}", e); return 1; }
+    let log=match step(){Ok(log)=>log,Err(e)=>{eprintln!("init: {e}");return 1;}};
     for (st, p) in &log { println!("{:<16} {}", st, p); }
     println!("next: plug index → plug status → plug check --contact {}", chosen.join(" and "));
     0
