@@ -272,11 +272,18 @@ pub fn audit_pilot(cfg: &Config, pilot: PilotKind) -> PilotAudit {
     PilotAudit { pilot, installed: true, ok: issues.is_empty(), issues }
 }
 
+// Repository discovery must follow the requested directory, even when an
+// enclosing Git process has exported its own worktree or object store.
+pub(crate) fn hook_git(root:&Path,args:&[&str])->std::io::Result<std::process::Output> {
+    util::git_run(root,args,&[("GIT_OPTIONAL_LOCKS","0")],
+        &["GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_IMPLICIT_WORK_TREE","GIT_OBJECT_DIRECTORY"])
+}
 pub fn precommit_path(root: &Path) -> PathBuf {
     // Ask Git itself, including commondir, includes and overrides. Never guess a
     // writable default on errors or accidentally select an enclosing repository.
     if !root.join(".git").exists() {return PathBuf::new();}
-    let raw=util::git_ro(root,&["rev-parse","--show-toplevel","--git-path","hooks/pre-commit"]).unwrap_or_default();
+    let raw=hook_git(root,&["rev-parse","--show-toplevel","--git-path","hooks/pre-commit"])
+        .ok().filter(|o|o.status.success()).and_then(|o|String::from_utf8(o.stdout).ok()).unwrap_or_default();
     let mut lines=raw.lines();
     match (lines.next(),lines.next(),lines.next()) {
         (Some(top),Some(path),None) if Path::new(top)==root && path.ends_with("/pre-commit") && !path.contains('\u{fffd}')=>root.join(path),

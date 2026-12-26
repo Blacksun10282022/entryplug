@@ -119,11 +119,12 @@ fn configure(cfg:&Config, rel:&str, desired:Value, plan:&mut Plan) -> Result<boo
     Ok(plan.put(cfg,path,old,&(serde_json::to_string_pretty(&existing).unwrap()+"\n")))
 }
 fn hook_path(cfg:&Config)->Result<PathBuf,String>{
+    let git=cfg.root.join(".git");
+    plain(&git).map_err(|e|format!("{}: {e}",git.display()))?;
     let hook=pilots::precommit_path(&cfg.root);
     if hook.as_os_str().is_empty() {return Err("cannot verify Git pre-commit location".into());}
-    let scope=util::git_run(&cfg.root,&["config","--show-scope","--null","--get","core.hooksPath"],&[("GIT_OPTIONAL_LOCKS","0")],&[]).map_err(|e|e.to_string())?;
+    let scope=pilots::hook_git(&cfg.root,&["config","--show-scope","--null","--get","core.hooksPath"]).map_err(|e|e.to_string())?;
     let local=scope.status.success() && (scope.stdout.starts_with(b"local\0") || scope.stdout.starts_with(b"worktree\0"));
-    let git=cfg.root.join(".git");
     // A relative project-local hooksPath gives each linked checkout its own
     // hooks. Without that override the main checkout also edits the shared hook.
     let relative=local && !hook.starts_with(&git) && scope.stdout.split(|b|*b==0).nth(1).and_then(|v|std::str::from_utf8(v).ok())
@@ -132,7 +133,16 @@ fn hook_path(cfg:&Config)->Result<PathBuf,String>{
     if (!local && scope.status.code()!=Some(1)) || shared || !hook.starts_with(&cfg.root) || hook.components().any(|p|p==Component::ParentDir) {
         return Err(format!("refusing shared or external pre-commit {}. Configure a project-local core.hooksPath.",hook.display()));
     }
-    plain(&git).map_err(|e|format!("{}: {e}",hook.display()))?;
+    // A path below the project can still belong to a nested or bare repository.
+    // Check the nearest existing directory before creating any missing parents.
+    plain(&hook).map_err(|e|format!("{}: {e}",hook.display()))?;
+    let parent=hook.ancestors().skip(1).find(|p|p.is_dir()).filter(|p|p.starts_with(&cfg.root)).ok_or("no local pre-commit directory")?;
+    let owner=|dir:&Path|pilots::hook_git(dir,&["rev-parse","--absolute-git-dir"])
+        .ok().filter(|o|o.status.success() && !o.stdout.trim_ascii().is_empty()).map(|o|o.stdout)
+        .ok_or_else(||format!("cannot verify Git ownership of pre-commit {}",hook.display()));
+    if owner(parent)?!=owner(&cfg.root)? {
+        return Err(format!("refusing pre-commit {} in another Git repository. Configure a project-local core.hooksPath.",hook.display()));
+    }
     Ok(hook)
 }
 fn install_precommit(cfg:&Config,bin:&str,plan:&mut Plan)->Result<(),String> {
