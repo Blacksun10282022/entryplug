@@ -29,11 +29,16 @@ struct Settings {
 }
 
 fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\") || path.to_string_lossy().starts_with("//") {
+    let inside = |candidate: &Path| {
+        let root = crate::util::clean_path(root);
+        let p = crate::util::clean_path(candidate);
+        p.starts_with(&root) || (cfg!(windows) && crate::util::posix_str(&p).to_lowercase().starts_with(&(crate::util::posix_str(&root).to_lowercase()+"/")))
+    };
+    if !path.is_absolute() || inside(path) || path.to_string_lossy().starts_with(r"\\") || path.to_string_lossy().starts_with("//") {
         return Err(BAD_CONFIG);
     }
     let real = fs::canonicalize(path).map_err(|_| BAD_CONFIG)?;
-    if !real.is_file() || real.starts_with(root) || (cfg!(windows) && real.to_string_lossy().to_lowercase().starts_with(&(root.to_string_lossy().to_lowercase() + "\\"))) {
+    if !real.is_file() || inside(&real) || crate::util::posix_str(&real).starts_with("//") {
         return Err(BAD_CONFIG);
     }
     // Preserve a virtualenv's python symlink. Launch with an isolated import path and trusted cwd.
@@ -150,7 +155,9 @@ pub(super) struct Encoder {
 impl Encoder {
     pub fn encode(&mut self, texts: &[String], kind: &str) -> Result<Reply> {
         if self.process.is_none() { self.process = Some(Process::spawn(&self.settings)?); }
-        let result = self.process.as_ref().unwrap().request(texts, kind);
+        let result = self.process.as_ref().unwrap().request(texts, kind).and_then(|reply| {
+            if self.settings.device == "auto" || reply.device == self.settings.device { Ok(reply) } else { Err(BAD_RESPONSE) }
+        });
         if result.is_err() { self.process = None; }
         result
     }

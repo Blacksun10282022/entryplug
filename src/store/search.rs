@@ -48,6 +48,7 @@ fn source_state(cfg: &Config, con: &Connection) -> rusqlite::Result<(HashSet<Str
 struct Visibility<'a> {
     cfg: &'a Config, hidden: HashSet<String>, archive: Option<Connection>,
     archive_stale: std::cell::Cell<bool>,
+    spills: std::cell::RefCell<HashMap<String,bool>>,
 }
 impl<'a> Visibility<'a> {
     fn new(cfg: &'a Config, hidden: HashSet<String>, scope: &str) -> Self {
@@ -55,7 +56,7 @@ impl<'a> Visibility<'a> {
             let path = cfg.kb_dir().join("archive-v3.sqlite");
             if path.is_symlink() { None } else { store::open_ro(&path).ok().filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok()) }
         } else { None };
-        Self { cfg, hidden, archive, archive_stale: std::cell::Cell::new(false) }
+        Self { cfg, hidden, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
     }
     fn allows(&self, file: &str) -> bool {
         (self.hidden.is_empty() || !self.hidden.contains(file)) &&
@@ -63,7 +64,14 @@ impl<'a> Visibility<'a> {
     }
     // Do this only for competitive candidates, before taking a slot. An archive deletion,
     // role change or redaction must take effect even before a subsequent index refresh.
-    fn current(&self, file: &str, digest: &str) -> bool {
+    fn current(&self, file: &str, digest: &str, pos: &str) -> bool {
+        if file.starts_with("logs/") && pos.starts_with("logs/粘贴/") {
+            if let Some(&ok) = self.spills.borrow().get(pos) { return ok; }
+            let ok = self.spill_current(pos);
+            if !ok { self.archive_stale.set(true); }
+            self.spills.borrow_mut().insert(pos.into(),ok);
+            return ok;
+        }
         let Some(id) = file.strip_prefix("archive-v3/").and_then(|s|s.strip_suffix(".md")) else { return true; };
         let ok = self.archive.as_ref().and_then(|db| {
             let mut st = db.prepare_cached("SELECT at||' · '||pilot||' · '||role||' · '||kind||' ['||status||']'||char(10)||body
@@ -72,6 +80,22 @@ impl<'a> Visibility<'a> {
         }).is_some_and(|text| crate::util::sha1_hex(text.as_bytes())==digest);
         if !ok { self.archive_stale.set(true); }
         ok
+    }
+    fn spill_current(&self, pos: &str) -> bool {
+        use std::io::Read;
+        if self.cfg.plug_off() || self.cfg.is_excluded(pos) { return false; }
+        let Some(hash) = pos.strip_prefix("logs/粘贴/").and_then(|s|s.strip_suffix(".txt")) else { return false; };
+        if hash.len()!=12 || !hash.bytes().all(|b|b.is_ascii_hexdigit()) { return false; }
+        let Some(root) = self.cfg.logs_dir() else { return false; };
+        let dir = root.join("粘贴");
+        let path = dir.join(format!("{hash}.txt"));
+        if dir.is_symlink() || path.is_symlink() || !path.is_file() { return false; }
+        let Ok(file) = std::fs::File::open(path) else { return false; };
+        let mut body=String::new();
+        const LIMIT: u64 = 64*1024*1024;
+        if file.take(LIMIT+1).read_to_string(&mut body).is_err() || body.len() as u64 > LIMIT { return false; }
+        crate::util::sha256_hex(body.as_bytes()).starts_with(hash) ||
+            (body.contains("\r\n") && crate::util::sha256_hex(body.replace("\r\n","\n").as_bytes()).starts_with(hash))
     }
 }
 
@@ -111,7 +135,7 @@ fn run_single_db(access: &Visibility, con: &Connection, fts_expr: &str, opts: &S
 
     let mut st = con.prepare(&sql).map_err(|e| format!("search prepare: {}", e))?;
     let rows = st.query_map(params_from_iter(vals), |r| Ok((read_row(r)?, r.get::<_,String>(17)?))).map_err(|e| format!("search query: {}", e))?
-        .filter_map(Result::ok).filter_map(|(r,digest)| (access.allows(&r.file) && access.current(&r.file,&digest)).then_some(r)).take(limit).collect();
+        .filter_map(Result::ok).filter_map(|(r,digest)| (access.allows(&r.file) && access.current(&r.file,&digest,&r.pos)).then_some(r)).take(limit).collect();
     Ok(rows)
 }
 
