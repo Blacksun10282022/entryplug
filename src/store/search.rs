@@ -247,7 +247,12 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
             if intent.is_some() || crowded {
                 if let (Some(con), (Some(expr),_))=(&state_con,tokenize::build_fts_queries(intent.unwrap_or(raw_q),&aliases)){
                     let filter=SearchOpts{kind:Some("record".into()),..opts.clone()};
-                    let mut records=run_single_db(&access,con,&fts_and(&expr),&filter,false,lim)?;
+                    // Long CJK runs expand into an OR of bigrams. A shared
+                    // fragment is insufficient to promote another topic's choice.
+                    let exact=intent.filter(|s|s.split(|c|!tokenize::is_cjk(c)).any(|run|run.chars().count()>4)
+                        && expr.contains(" OR ") && !aliases.contains_key(*s) && !aliases.contains_key(&s.to_lowercase()))
+                        .and_then(tokenize::phrase_for_fts);
+                    let mut records=run_single_db(&access,con,&fts_and(exact.as_ref().unwrap_or(&expr)),&filter,false,lim)?;
                     records.sort_by_key(|r|r.chosen.trim().is_empty());
                     if intent.is_some() { records.extend(hits); hits=records; }
                     else {
@@ -271,15 +276,20 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     let more=opts.view=="more";
     let mut additional=Vec::new();
     let mut next_view=None;
-    let (mut seen, mut doc_cnt, mut total, mut merged, mut curs) = (HashSet::new(), HashMap::<String, usize>::new(), 0, Vec::new(), vec![0; lists.len()]);
+    // Validate only records taking a result slot, never the whole vector pool.
+    // Reuse one read per document across its choice, sections and previews.
+    let mut records=HashMap::new();
+    let mut current=|row:&SearchRow| row.record_status.is_none() || records.entry(row.file.clone()).or_insert_with(||
+        state_con.as_ref().and_then(|db|evidence::verified(cfg,db,&row.file,"record"))).is_some();
+    let (mut seen, mut doc_cnt, mut merged, mut curs) = (HashSet::new(), HashMap::<String, usize>::new(), Vec::new(), vec![0; lists.len()]);
     loop {
         let mut moved = false;
         for (qi, list) in lists.iter().enumerate() {
             while curs[qi] < list.len() {
                 let row = &list[curs[qi]]; curs[qi] += 1; moved = true;
-                if !seen.insert(format!("{}:{}", row.file, row.id)) { continue; }
-                total += 1;
+                if !seen.insert((row.file.as_str(),row.id.as_str())) { continue; }
                 if merged.len() < k {
+                    if !current(row) {continue;}
                     let c = doc_cnt.entry(row.doc.clone()).or_insert(0);
                     if *c < per_doc {
                         *c += 1;
@@ -288,7 +298,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
                     }
                 } else if (more || next_view.is_none()) && !doc_cnt.contains_key(&row.doc) {
                     if more { additional.push((qi,row)); break; }
-                    if opts.view=="compact" { next_view=Some("more"); }
+                    if opts.view=="compact" && current(row) { next_view=Some("more"); }
                 }
             }
         }
@@ -298,22 +308,28 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         let anchor=opts.date_to.as_deref().and_then(crate::domain::shapes::parse_day).unwrap_or_else(||chrono::Local::now().date_naive());
         let held=displaced.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
         let extra=more_record.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
-        merged=evidence::additional(additional,anchor,k);
-        if let Some(row)=held{
+        merged=evidence::additional(additional,anchor,k,&mut current);
+        if let Some(row)=held.filter(|r|current(r.1)){
             merged.retain(|t|t.1.doc!=row.1.doc);merged.insert(0,row);merged.truncate(k);
         }
-        if let Some(row)=extra{
+        if let Some(row)=extra.filter(|r|current(r.1)){
             if !merged.iter().any(|t|t.1.doc==row.1.doc){
                 if merged.len()==k { merged.pop(); }
                 merged.push(row);
             }
         }
     }
+    if records.values().any(Option::is_none) {
+        stale=Some(format!("{}record changed or unavailable, run plug index --full",stale.map(|s|format!("{s}, ")).unwrap_or_default()));
+        seen.retain(|(file,_)| !records.get(*file).is_some_and(Option::is_none));
+    }
+    let total=seen.len();
     let mut endings=HashSet::new();
     let mut merged: Vec<_>=merged.into_iter().map(|(qi,hit)| {
         let mut row=hit.clone();
         if opts.view!="spine" {
-            row.preview=state_con.as_ref().and_then(|db|evidence::preview(cfg,db,&mut row,&opts.queries[qi],&mut endings));
+            let text=records.get(&row.file).and_then(Option::as_deref);
+            row.preview=state_con.as_ref().and_then(|db|evidence::preview(cfg,db,&mut row,&opts.queries[qi],&mut endings,text));
         }
         row
     }).collect();
@@ -354,7 +370,10 @@ pub fn format_rows(res: &SearchResult) -> String {
     let mut lines = Vec::new();
     if let Some(reason) = &res.fallback { lines.push(format!("WARNING using lexical search ({reason})")); }
     if let Some(s) = res.semantic_limits {lines.push(format!("Semantic coverage limited ({s})"));}
-    if let Some(s) = &res.stale { lines.push(format!("WARNING index stale ({}) — run plug index then search again", s)); }
+    if let Some(s) = &res.stale {
+        let refresh=if s.contains("plug index --full") {""} else {"run plug index then "};
+        lines.push(format!("WARNING index stale ({s}) — {refresh}search again"));
+    }
     if res.view=="more" {lines.push("Additional documents. Keep the first results. This is the last pass for these parameters.".into());}
     if res.view == "spine" {
         let mut sorted = res.rows.clone();

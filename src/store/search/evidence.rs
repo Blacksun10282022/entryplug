@@ -7,14 +7,14 @@ use serde::Serialize;
 // A second request with identical parameters can only expand the first set.
 // Keep the caller's k bound. Diverse sources matter more than multiple sections
 // of the same record on this pass. Rank and age have short grace periods.
-pub(super) fn additional(rows: Vec<(usize,&SearchRow)>, anchor: NaiveDate, k:usize) -> Vec<(usize,&SearchRow)> {
+pub(super) fn additional(rows: Vec<(usize,&SearchRow)>, anchor: NaiveDate, k:usize, mut current:impl FnMut(&SearchRow)->bool) -> Vec<(usize,&SearchRow)> {
     let mut ranked: Vec<_>=rows.into_iter().enumerate().map(|(i,item)| {
         let days=parse_day(&item.1.date).map(|d| (anchor-d).num_days()).filter(|&n| n>=0).unwrap_or(30);
         ((i as i64+k as i64+5)*(days+4),item)
     }).collect();
     ranked.sort_by_key(|r| r.0);
     let mut docs=std::collections::HashSet::new();
-    ranked.into_iter().map(|(_,r)|r).filter(|(_,row)|docs.insert(&row.doc)).take(k).collect()
+    ranked.into_iter().map(|(_,r)|r).filter(|(_,row)|docs.insert(&row.doc) && current(row)).take(k).collect()
 }
 
 #[derive(Debug,Clone,Serialize)]
@@ -77,7 +77,26 @@ fn focus<'a>(lines: impl Iterator<Item=&'a str>, first:usize, q:&str) -> Option<
     Some(Preview {line,kind,text:window(raw,pos),previous})
 }
 
-pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&str, endings:&mut super::HashSet<String>) -> Option<Preview> {
+// A same-length edit can preserve the timestamp. Reuse the verified bytes for
+// previews. Large records are still searchable but never expanded into previews.
+pub(super) fn verified(cfg:&Config, db:&Connection, file:&str, area:&str) -> Option<String> {
+    use std::io::Read;
+    use sha1::{Digest, Sha1};
+    let (hash,size):(String,u64)=db.query_row("SELECT sha1,size FROM files WHERE file=? AND area=?",
+        [file,area],|r|Ok((r.get(0)?,r.get(1)?))).ok()?;
+    if !store::index::plain_path(&cfg.root,file) {return None;}
+    let mut input=std::fs::File::open(cfg.root.join(file)).ok()?.take(size.saturating_add(1));
+    if size>2_097_152 {
+        let mut digest=Sha1::new();
+        let n=std::io::copy(&mut input,&mut digest).ok()?;
+        return (n==size && hex::encode(digest.finalize())==hash).then(String::new);
+    }
+    let mut text=String::new();
+    input.read_to_string(&mut text).ok()?;
+    (text.len() as u64==size && crate::util::sha1_hex(text.as_bytes())==hash).then_some(text)
+}
+
+pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&str, endings:&mut super::HashSet<String>, verified_record:Option<&str>) -> Option<Preview> {
     let truncated=row.excerpt.ends_with('…');
     let choice=row.id.ends_with("#choice");
     let need_endings=row.record_status.is_some() && !endings.contains(&row.file);
@@ -86,16 +105,13 @@ pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&st
     if row.scope!="tools" || !(matches!(row.kind.as_str(),"record"|"note"|"memory") || row.kind.starts_with("memory:"))
         || (!need_endings && (choice || !truncated)) || row.id.contains('~')
         || row.lstart<1 || row.lend<row.lstart { return None; }
-    let hash:String=db.query_row("SELECT sha1 FROM files WHERE file=? AND area IN ('record','memory') AND size<=2097152",
-        [&row.file],|r|r.get(0)).ok()?;
-    if !store::index::plain_path(&cfg.root,&row.file) { return None; }
-    // A replacement after the stat can be much larger than the indexed file.
-    use std::io::Read;
-    let mut text=String::new();
-    std::fs::File::open(cfg.root.join(&row.file)).ok()?.take(2_097_153).read_to_string(&mut text).ok()?;
-    if text.len()>2_097_152 { return None; }
+    let memory;
+    let text=if let Some(text)=verified_record {text} else {
+        memory=verified(cfg,db,&row.file,"memory")?;
+        &memory
+    };
+    if text.is_empty() { return None; }
     if !choice && row.lstart==1 && text.trim_start_matches('\u{feff}').starts_with("---") { return None; }
-    if crate::util::sha1_hex(text.as_bytes())!=hash { return None; }
     let first=row.lstart as usize;
     let preview=(!choice && truncated).then(||focus(text.lines().take(row.lend as usize).skip(first-1),first,query)).flatten();
     // A later amendment may omit the query entirely. Keep it outside the matched
