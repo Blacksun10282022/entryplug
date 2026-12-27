@@ -50,6 +50,8 @@ struct Cursor {
     // Keep the active Claude node digest for implicit continuations. Only
     // rows inserted here may be withdrawn when an ancestor proves to be a child.
     active_node:Option<[u8;32]>,
+    branch_stops:bool,
+    #[serde(skip)] replaying:bool,
     #[serde(skip)] reply:Vec<(String,&'static str)>,
     // Track an immediately preceding quote from the same message so an annotation links to it
     // without promoting quotes to user prompts or marking pure quotes as automation.
@@ -183,9 +185,16 @@ impl Archive<'_> {
                   AND (messages.status<>excluded.status OR messages.kind<>excluded.kind OR messages.body<>excluded.body)")?
                 .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
-        if added {
+        // Replay matching source rows without counting an existing message twice.
+        let rebuilt=!added && c.replaying && !self.dry && pilot=="claude-code" && self.db.prepare_cached(
+            "UPDATE messages SET turn_id=?,parent_id=?,kind=?,status=?,ordinal=?
+             WHERE id=? AND session=? AND source=? AND body=? AND pilot='claude-code'")?
+            .execute(params![c.turn,parent,kind,row.status,c.ordinal,id,c.session,source,body])?==1;
+        if added || rebuilt {
+            if rebuilt && row.role=="user"{self.db.execute("DELETE FROM trace_interruptions WHERE parent_id=?",[&id])?;}
             if pilot=="claude-code" {c.reply.push((id.clone(),if row.role=="assistant"{row.kind}else if row.role=="quote"{"part"}else{"root"}));}
-            if !self.dry && self.legacy.is_some(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
+            if rebuilt {return Ok(id)}
+            if !self.dry && self.legacy.is_some() && !body.is_empty(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;
             if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }

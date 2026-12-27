@@ -8,6 +8,48 @@ use std::{
 };
 
 const TS: &str = "2026-12-09T05:55:00.000Z";
+
+// A quote alone is not a new owner request. A reply to it must not relabel the
+// preceding completed request even if the quote points at that earlier reply.
+#[test]
+fn claude_quote_only_severs_prior_reply_ownership() {
+    for (body,stop) in [("unrelated response","end_turn"), ("","interrupted")] {
+        let s=Sandbox::new("quote-stop");
+        let path=s.claude("q");
+        let row=|uuid,role,parent,text,reason| json!({"sessionId":"q","cwd":s.root,"type":role,
+            "uuid":uuid,"parentUuid":parent,"timestamp":TS,"message":{"role":role,"content":text,"stop_reason":reason}});
+        append(&path,&[row("u","user","","original prompt",""),row("a","assistant","u","original reply","end_turn"),
+            row("q","user","a","> pasted statement","")]);
+        s.sync();
+        append(&path,&[row("b","assistant","q",body,stop)]);
+        s.sync();
+        let t=s.turns();
+        assert_eq!(t.as_array().unwrap().len(),1);
+        assert_eq!(t[0]["reply"]["text"],"original reply");
+        assert_eq!(t[0]["reply_status"],"complete");
+    }
+}
+
+// A textless cancellation follows its explicit parent even if the parent arrives
+// later. A revoked descendant cannot leave a sticky interruption on the prompt.
+#[test]
+fn claude_empty_stop_resolves_late_links_and_withdraws_from_children() {
+    let s=Sandbox::new("late-empty-stop");
+    let path=s.claude("trace");
+    let node=|id,ty,par,text,stop,side| json!({"uuid":id,"type":ty,"parentUuid":par,
+        "cwd":s.root,"sessionId":"trace","isSidechain":side,"timestamp":TS,
+        "message":{"role":ty,"content":text,"stop_reason":stop}});
+    append(&path,&[node("b","assistant","x","","interrupted",false)]);
+    s.sync();
+    append(&path,&[node("x","attachment","u","","",false),node("u","user","","first","",false)]);
+    s.sync();
+    assert_eq!(s.turns()[0]["reply_status"],"interrupted");
+    assert!(s.turns()[0]["reply"].is_null());
+    append(&path,&[node("x","attachment","u","","",true)]);
+    s.sync();
+    assert_eq!(s.turns()[0]["reply_status"],"unknown");
+}
+
 struct Sandbox {
     home: PathBuf,
     root: PathBuf,

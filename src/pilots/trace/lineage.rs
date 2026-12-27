@@ -139,7 +139,14 @@ impl Links {
             if v["type"]=="assistant" {c.set_owner(&active);} else {c.begin(String::new());}
             return self.save(a,c,uuid,None,"ambiguous","")
         }
-        let inherited=c.parent==incoming.0;
+        // A standalone quotation cuts the owner chain. Paired annotations
+        // still own a turn and retain their original quote as a separate part.
+        let quote_only=matches!(c.reply.as_slice(),[(_,"part")]);
+        if quote_only {
+            c.begin(String::new());
+            c.reply[0].1="root";
+        }
+        let inherited=!quote_only && c.parent==incoming.0;
         let edge=if switched {None} else if inherited && !explicit {c.active_node} else {parent};
         if !inherited {c.active_node=digest(uuid);}
         let state=if c.parent.is_empty() {"pending"} else if c.automated_parent {"automation"} else {"prompt"};

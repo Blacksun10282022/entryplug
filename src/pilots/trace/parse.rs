@@ -187,6 +187,14 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
     };
     let at=date(if pilot=="antigravity"{field(v,"created_at")}else{field(v,"timestamp")});
     if text.trim().is_empty() && who=="assistant" && status(state)=="interrupted" {
+        if pilot=="claude-code" {
+            // A stop is an event on the Claude branch, not a final answer. Resolve
+            // its owner through the same graph as text, including late child flags.
+            let key=if id.is_empty(){format!("stop-{locator}")}else{id.into()};
+            a.insert(pilot,c,&Row{text:String::new(),role:"assistant",kind:"progress",status:"interrupted",
+                identity:format!("{key}:0"),at,new_turn:false},locator,None)?;
+            return Ok(())
+        }
         return a.finish_turn(pilot,c,&c.turn,"interrupted",&at)
     }
     if text.trim().is_empty() {return Ok(())}

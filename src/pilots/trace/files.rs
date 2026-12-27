@@ -79,7 +79,8 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
         return Err("ambiguous Antigravity session cursor; keep this archive and run trace backfill in a fresh workspace".into())
     }
     let codex=pilot=="codex" && !root.is_empty();
-    let same=(!codex || c.scoped && a.recheck.is_none()) && !mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
+    let claude=pilot=="claude-code";
+    let same=(!claude || c.branch_stops) && (!codex || c.scoped && a.recheck.is_none()) && !mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
         && anchor(&mut file,c.offset)?==c.anchor;
     if same && length==c.offset {
         a.coverage.sources+=1;a.coverage.checked+=c.seen;a.coverage.gaps+=c.gaps;
@@ -87,7 +88,8 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     }
     let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("");
     if !same {
-        c=Cursor{session:known.map(safe_id).unwrap_or_else(||if root.is_empty(){key.clone()}else{safe_id(stem)}),automation:job,scoped:codex,..Cursor::default()};
+        c=Cursor{session:known.map(safe_id).unwrap_or_else(||if root.is_empty(){key.clone()}else{safe_id(stem)}),automation:job,scoped:codex,
+            branch_stops:claude,replaying:claude && c.offset>0,..Cursor::default()};
     }
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
