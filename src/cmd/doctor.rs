@@ -48,7 +48,10 @@ fn database(path: &Path) -> Option<Connection> {
 fn count(db:&Connection, sql:&str) -> rusqlite::Result<usize> { db.query_row(sql,[],|r|r.get(0)) }
 fn age(stamp:&str) -> Option<i64> {
     let t=NaiveDateTime::parse_from_str(stamp,"%Y-%m-%dT%H:%M:%S").ok()?;
-    Some((Local::now().naive_local()-t).num_minutes())
+    Some((Local::now().naive_local()-t).num_seconds().div_euclid(60))
+}
+pub(super) fn recent_hook(stamp:&str)->bool {
+    age(stamp.trim()).is_some_and(|m|(0..=30*1440).contains(&m))
 }
 fn digest(path:&Path) -> io::Result<String> {
     let mut hasher=Sha1::new();
@@ -202,19 +205,21 @@ fn traces(cfg:&Config) -> Vec<Pilot> {
         let (messages,gaps,checked_messages,sources)=(num("messages"),num("gaps"),num("checked_messages"),num("sources"));
         let actual_messages=db.as_ref().and_then(|db|db.query_row("SELECT COUNT(*) FROM messages WHERE pilot=?",[name],|r|r.get::<_,usize>(0)).ok());
         let age_minutes=row["checked_at"].as_str().and_then(age);
-        let source_verified=row["verified"].as_bool()==Some(true);
+        let reported=row["verified"].as_bool()==Some(true);
         let inconsistent=item.is_some() && saved.is_some_and(|con|{
             let raw=con.query_row("SELECT report FROM trace_checks WHERE pilot=?",[name],|r|r.get::<_,String>(0)).ok();
-            raw.map_or(source_verified,|s|serde_json::from_str::<Value>(&s).ok().as_ref()!=item)
+            raw.map_or(reported,|s|serde_json::from_str::<Value>(&s).ok().as_ref()!=item)
         });
         let bad=inconsistent || (path.exists() && rows.is_none()) || matches.next().is_some() || gaps.is_some_and(|g|g>0)
             || messages.zip(actual_messages).is_some_and(|(m,n)|m!=n)
             || item.is_some() && (messages.is_none() || gaps.is_none() || !row["verified"].is_boolean());
-        let measured=source_verified && actual_messages.is_some_and(|n|n>0) && sources.is_some_and(|n|n>0)
+        // Standalone health JSON can outlive a replaced or pre-check archive.
+        let source_verified=reported && saved.is_some() && !bad
+            && actual_messages.is_some_and(|n|n>0) && sources.is_some_and(|n|n>0)
             && checked_messages.zip(messages).is_some_and(|(checked,n)|checked>=n)
             && age_minutes.is_some_and(|m|(0..=TRACE_MINUTES).contains(&m));
         let (config_wired,config_ok,map_ok)=wiring(cfg,name);
-        Pilot { name,status:state(bad,!measured),config_wired,config_ok,map_ok,source_verified,messages,actual_messages,gaps,age_minutes,checked_messages,sources }
+        Pilot { name,status:state(bad,!source_verified),config_wired,config_ok,map_ok,source_verified,messages,actual_messages,gaps,age_minutes,checked_messages,sources }
     }).collect()
 }
 
@@ -231,7 +236,7 @@ fn setup(cfg:&Config, pilots:&[Pilot], checks:&mut Vec<Check>) {
     checks.push(check("hooks_wiring","Hook configuration",state(wired<installed || (git && !pre) || bypass || cfg.outbound.is_empty(),!git || installed==0 || cfg.plug_off()),
         &[("configured",wired),("installed",installed),("pre-commit",pre as usize),("bypass",bypass as usize)],"Verify local hook commands, policy and pre-commit settings."));
     let evidence=["precommit","outbound","precompact","stop"].iter().filter(|hook|
-        fs::read_to_string(cfg.hooks_dir().join(hook)).ok().and_then(|s|age(s.trim())).is_some_and(|m|(0..=30*1440).contains(&m))).count();
+        fs::read_to_string(cfg.hooks_dir().join(hook)).is_ok_and(|s|recent_hook(&s))).count();
     checks.push(check("hook_evidence","Recent hook activity",state(false,evidence<4),
         &[("seen in 30 days",evidence),("expected stamps",4)],"Confirm missing hook events in the corresponding interactive clients."));
     let (verified,failed)=(n(|p|p.status==OK),n(|p|p.status==BAD));

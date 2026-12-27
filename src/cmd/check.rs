@@ -87,7 +87,10 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
     let pw = |o: &mut CheckOutput, c: &str, f: &str, m: String| o.warnings.push(Finding { level: "WARNING".into(), code: c.into(), file: f.into(), msg: m, at: at.clone() });
     if !cfg.shape_ok() { pe(&mut out, "shape_version", "plug.yaml", format!("shape version {} unknown — refusing to run", cfg.shape_version)); return out; }
     if !cfg.machine_ok() { pw(&mut out, "machine_pin", "plug.yaml", format!("pinned '{}' != installed {}", cfg.machine_pin, util::VERSION)); }
-    for t in &cfg.tools { if !t.dir.is_dir() { pe(&mut out, "tool_path", "plug.yaml", format!("equipment dir missing: {}", t.path)); } }
+    for t in &cfg.tools {
+        if !t.dir.is_dir() { pe(&mut out, "tool_path", "plug.yaml", format!("equipment dir missing: {}", t.path)); }
+        else if !t.dir.join("SKILL.md").is_file() { pe(&mut out, "tool_path", "plug.yaml", format!("equipment manual missing: {}/SKILL.md", t.path)); }
+    }
     for c in &cfg.corpus { if !cfg.root.join(&c.path).is_dir() { pw(&mut out, "corpus_path", "plug.yaml", format!("corpus dir missing: {}", c.path)); } }
     let (corpus, non_corpus): (Vec<_>, Vec<_>) = config::walk(cfg).into_iter().filter(|w| w.area != "checks" && w.area != "log").partition(|w| w.area == "corpus");
     let need_gd = non_corpus.iter().any(|w| matches!(w.area.as_str(), "dict" | "playbook" | "proposal") && w.path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.get(..10)).and_then(shapes::parse_day).is_none());
@@ -207,8 +210,8 @@ pub fn check_repo(cfg: &Config, expire: bool, tool_checks: bool, write_numbers: 
     }
     for h in HOOKS {
         let stamp = fs::read_to_string(cfg.hooks_dir().join(h)).ok().map(|s| s.trim().to_string()).unwrap_or_default();
-        if stamp.get(..10).and_then(shapes::parse_day).map(|d| (today - d).num_days() > 30).unwrap_or(true) {
-            pw(&mut out, "hook", &format!("{}/{}", cfg.hooks_rel, h), format!("hook {} {}", h, if stamp.is_empty() { "has never fired".into() } else { format!("last fired {}", stamp) }));
+        if !super::doctor::recent_hook(&stamp) {
+            pw(&mut out, "hook", &format!("{}/{}", cfg.hooks_rel, h), format!("hook {} {}", h, if stamp.is_empty() { "has never fired" } else { "has no valid timestamp in the last 30 days" }));
         }
     }
     if let Some(lag) = index::stale_lag(cfg) { pw(&mut out, "index_stale", &cfg.index_rel, format!("index stale ({}); run plug index", lag)); }
@@ -316,8 +319,9 @@ pub fn run_contact(cfg: &Config, pilot_name: &str) -> i32 {
     let mut s1_bad = Vec::new();
     for t in &cfg.tools {
         let (src, dst) = (t.dir.join("SKILL.md"), cfg.root.join(sdir).join(&t.name).join("SKILL.md"));
-        if fs::read(&src).ok() != fs::read(&dst).ok() { s1_bad.push(format!("{} not mirrored", t.name)); }
-        else if let Ok(txt) = fs::read_to_string(&src) {
+        let Ok(txt) = fs::read_to_string(&src) else { s1_bad.push(format!("{} SKILL.md missing or unreadable", t.name)); continue; };
+        if fs::read_to_string(&dst).as_ref().ok() != Some(&txt) { s1_bad.push(format!("{} not mirrored", t.name)); }
+        else {
             let dl = shapes::split_frontmatter(&txt).0.map(|f| shapes::fm_str(&f, "description").chars().count()).unwrap_or(0);
             if dl == 0 || dl > cap { s1_bad.push(format!("{} description invalid/>{}", t.name, cap)); }
         }

@@ -65,7 +65,12 @@ fn check_atfield(cfg: &Config, hook:&Path, pre_ok:bool) -> (bool, String) {
 fn check_worktree(cfg: &Config) -> (bool, String) {
     let mut args = vec!["-c", "core.quotePath=false", "status", "--porcelain", "-z", "--untracked-files=no", "--", "plug.yaml", "self/RULES.md", "self/style.md", "self/facts", "tools"];
     args.extend(cfg.protect.iter().filter(|p| !p.contains('*')).map(String::as_str));
-    let Some(raw) = util::git_ro(&cfg.root, &args) else { return (true, "not a git repo".into()) };
+    let Some(raw) = util::git_ro(&cfg.root, &args) else {
+        return match fs::symlink_metadata(cfg.root.join(".git")) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => (true, "not a git repo".into()),
+            _ => (false, "Git status unavailable, protected paths not verified".into()),
+        };
+    };
     if raw.trim().is_empty() { return (true, "clean (protected paths match HEAD)".into()); }
     let (policy, _) = cfg.head_policy();
     let drift: Vec<String> = raw.split('\0').filter(|e| e.len() >= 4).map(|e| e[3..].trim().replace('\\', "/"))
@@ -94,7 +99,7 @@ pub fn build_report(cfg: &Config) -> StatusReport {
         else if !pre_ok { (false, "pre-commit hook is not plug init's".into()) } else { (true, "armed".into()) };
     let eq = {
         let names: Vec<&str> = cfg.tools.iter().map(|t| t.name.as_str()).collect();
-        let gone: Vec<&str> = cfg.tools.iter().filter(|t| !t.dir.is_dir()).map(|t| t.name.as_str()).collect();
+        let gone: Vec<&str> = cfg.tools.iter().filter(|t| !t.dir.join("SKILL.md").is_file()).map(|t| t.name.as_str()).collect();
         let pend = fs::read_dir(cfg.proposals_dir().join("pending")).ok().into_iter().flatten().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md")).count();
         let mut d = format!("{} registered ({}) · {} pending", names.len(), if names.is_empty() { "none".into() } else { names.join(", ") }, pend);
         if !gone.is_empty() { d.push_str(&format!(" · MISSING: {}", gone.join(", "))); }
