@@ -55,7 +55,7 @@ pub fn current_plug_bin() -> String { util::posix_str(&util::clean_path(&std::en
 
 fn mk_cmd(bin: &str, args: &[&str], quote: bool) -> String {
     let head = if quote { format!("\"{}\"", bin) } else { bin.into() };
-    std::iter::once(head).chain(args.iter().map(|a| if quote && a.contains(' ') { format!("\"{}\"", a) } else { (*a).into() })).collect::<Vec<_>>().join(" ")
+    std::iter::once(head).chain(args.iter().map(|a| if quote && a.contains(char::is_whitespace) { format!("\"{}\"", a) } else { (*a).into() })).collect::<Vec<_>>().join(" ")
 }
 fn hgrp(matcher: Option<&str>, cmd: String, timeout: u64) -> Value {
     let h = json!([{"type": "command", "command": cmd, "timeout": timeout}]);
@@ -146,28 +146,34 @@ pub fn claude_hooks_json(cfg: &Config, bin: &str) -> Value {
         "Stop": [hgrp(None, mk_cmd(bin, &["gate", "stop"], true), 20)]
     })
 }
+pub fn codex_bin(bin:&str)->Result<(),String> {
+    if bin.contains(char::is_whitespace) {return Err("Codex splits hook commands on whitespace. Run plug from an executable path without spaces and retry plug init --pilot codex. The workspace can stay where it is.".into());}
+    Ok(())
+}
 pub fn codex_hooks_json(cfg: &Config, bin: &str) -> Value {
     let root = util::posix_str(&cfg.root);
+    let (flag,root)=if root.contains(char::is_whitespace) {("--root-hex",hex::encode(root))} else {("--root",root)};
     json!({"hooks": {
         "PreToolUse": [hgrp(Some(CODEX_PRETOOL_MATCHER), mk_cmd(bin, &["gate", "pretool"], false), 30)],
         "PostToolUse": [hgrp(Some(CODEX_POSTTOOL_MATCHER), mk_cmd(bin, &["gate", "posttool"], false), 10)],
         "UserPromptSubmit": [hgrp(None, mk_cmd(bin, &["gate", "prompt"], false), 10)],
         "PreCompact": [hgrp(None, mk_cmd(bin, &["gate", "precompact"], false), 30)],
-        "SessionStart": [hgrp(Some("startup|resume|clear"), mk_cmd(bin, &["--root", &root, "status", "--emit"], false), 30), hgrp(Some("compact"), mk_cmd(bin, &["gate", "precompact", "--emit"], false), 30)],
+        "SessionStart": [hgrp(Some("startup|resume|clear"), mk_cmd(bin, &[flag, &root, "status", "--emit"], false), 30), hgrp(Some("compact"), mk_cmd(bin, &["gate", "precompact", "--emit"], false), 30)],
         "Stop": [hgrp(None, mk_cmd(bin, &["gate", "stop"], false), 20)]
     }})
 }
 pub fn antigravity_plugin_files(cfg: &Config, bin: &str) -> BTreeMap<String, Value> {
     let root = util::posix_str(&cfg.root);
+    let command=|args:&[&str]|mk_cmd(bin,args,bin.contains(char::is_whitespace) || args.iter().any(|a|a.contains(char::is_whitespace)));
     BTreeMap::from([
         (format!("{}/plugin.json", AGY_PLUGIN), json!({"name": "entryplug","version":crate::util::VERSION})),
         (format!("{}/mcp_config.json", AGY_PLUGIN), json!({"mcpServers": {"entryplug": {"command": bin, "args": ["--root", root, "mcp"]}}})),
         (format!("{}/hooks.json", AGY_PLUGIN), json!({
-            "sortie-lock": {"PreToolUse": [hgrp(Some(AGY_PRETOOL_MATCHER), mk_cmd(bin, &["gate", "pretool"], false), 30)]},
-            "hot-index": {"PostToolUse": [hgrp(Some(AGY_POSTTOOL_MATCHER), mk_cmd(bin, &["gate", "posttool"], false), 10)]},
+            "sortie-lock": {"PreToolUse": [hgrp(Some(AGY_PRETOOL_MATCHER), command(&["gate", "pretool"]), 30)]},
+            "hot-index": {"PostToolUse": [hgrp(Some(AGY_POSTTOOL_MATCHER), command(&["gate", "posttool"]), 10)]},
             // SessionStart / PreInvocation / PostInvocation / Stop take handlers flat under the event key; one nested under `hooks` makes Antigravity drop the whole plugin hook file (2026-12-04).
-            "prompt-router": {"PreInvocation": [{"type": "command", "command": mk_cmd(bin, &["gate", "prompt"], false), "timeout": 10}]},
-            "boot-panel": {"SessionStart": [{"type": "command", "command": mk_cmd(bin, &["--root", &root, "status", "--emit", "antigravity"], false), "timeout": 30}]}
+            "prompt-router": {"PreInvocation": [{"type": "command", "command": command(&["gate", "prompt"]), "timeout": 10}]},
+            "boot-panel": {"SessionStart": [{"type": "command", "command": command(&["--root", &root, "status", "--emit", "antigravity"]), "timeout": 30}]}
         })),
     ])
 }
@@ -244,11 +250,13 @@ pub fn audit_pilot(cfg: &Config, pilot: PilotKind) -> PilotAudit {
         return PilotAudit { pilot, installed: true, ok: false, issues: vec![format!("{} is invalid JSON", rel)] };
     };
     let mut issues = Vec::new();
-    let matched = val.pointer(ptr).and_then(|v| v.as_array()).map(|arr| arr.iter().any(|g| {
-        g.get("matcher").and_then(|v| v.as_str()) == Some(matcher)
-            && g.get("hooks").and_then(|v| v.as_array()).map(|hs| hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()).map(|s| s.contains("gate pretool")).unwrap_or(false))).unwrap_or(false)
-    })).unwrap_or(false);
-    if !matched { issues.push(format!("{} PreToolUse matcher or command drifted (run plug init --pilot {})", pilot.name(), pilot.name())); }
+    let bin=val.pointer(ptr).and_then(Value::as_array).into_iter().flatten().filter(|g|g["matcher"]==matcher)
+        .flat_map(|g|g["hooks"].as_array().into_iter().flatten()).find_map(|h|h["command"].as_str()?.strip_suffix(" gate pretool"));
+    if bin.is_none() { issues.push(format!("{} PreToolUse matcher or command drifted (run plug init --pilot {})", pilot.name(), pilot.name())); }
+    if let Some(b)=bin {
+        if pilot==PilotKind::Codex {if let Err(e)=codex_bin(b) {issues.push(e);}}
+        if pilot==PilotKind::Antigravity && b.contains(char::is_whitespace) && !(b.starts_with('"') && b.ends_with('"')) {issues.push("Unquoted Antigravity hook executable. Run plug init --pilot antigravity.".into());}
+    }
     match pilot {
         PilotKind::ClaudeCode => {
             let deny: Vec<&str> = val.pointer("/permissions/deny").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();

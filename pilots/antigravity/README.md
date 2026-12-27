@@ -43,8 +43,7 @@ not read.
 - `hooks.json` maps a hook *name* to its events: `{"sortie-lock": {"PreToolUse": [{"matcher": …, "hooks": [handler]}]}}`.
   `SessionStart` takes a flat list of handlers. Handler: `{"type": "command", "command": "…", "timeout": 30}`.
 - The command runs as `cmd /d /s /c "<command>"` on Windows (`sh -c` elsewhere), with the plugin folder as its
-  working directory, so it reads exactly as typed in cmd and quoted paths work too. `plug init` writes bare,
-  space-separated words, as for Codex, and warns when a path holds a space.
+  working directory. `plug init` quotes executable and workspace paths containing whitespace.
 - Allow by printing nothing. On agy 1.5.13 a hook that exits non-zero, or prints `{}`, `{"decision": ""}`, Claude's
   `hookSpecificOutput` or anything that is not JSON, makes the tool call fail; the guide says hooks fail open, this
   engine does not. `gates/outbound.py` prints only when it denies, so a gate that crashes stops shell commands on

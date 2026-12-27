@@ -86,6 +86,80 @@ fn original_hook(path:&Path) {
     #[cfg(unix)]
     {use std::os::unix::fs::PermissionsExt; fs::set_permissions(path,fs::Permissions::from_mode(0o755)).unwrap();}
 }
+// Exercise the generated argv from a different directory, as the contact probe
+// invokes the current executable directly and cannot expose a broken hook command.
+#[test]
+fn codex_boot_preserves_unicode_and_repeated_spaces_and_upgrades_in_place() {
+    let f=Fixture::new();
+    let repo=f.project("工作  目录");
+    let bin="本机/plug.exe";
+    let run=|args:&[&str]|f.command(&repo,env!("CARGO_BIN_EXE_plug")).env("PLUG_BIN",bin).args(args).output().unwrap();
+    let hooks=repo.join(".codex/hooks.json");
+    put(&hooks,r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"old/plug.exe --root old path status --emit"}]}]}}"#);
+    let before=snapshot(&f.0);
+    let preview=run(&["init","--pilot","codex","--print"]);
+    assert!(preview.status.success() && String::from_utf8_lossy(&preview.stdout).contains("encoded workspace"));
+    assert_eq!(before,snapshot(&f.0));
+    for _ in 0..2 {assert!(run(&["init","--pilot","codex"]).status.success());}
+    let data:serde_json::Value=serde_json::from_slice(&fs::read(hooks).unwrap()).unwrap();
+    let starts=data["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(starts.len(),2);
+    let words:Vec<_>=starts[0]["hooks"][0]["command"].as_str().unwrap().split_whitespace().collect();
+    assert_eq!(words[0],bin);
+    let result=f.command(&f.0,env!("CARGO_BIN_EXE_plug")).env("CODEX_HOME",f.0.join("home")).args(&words[1..]).output().unwrap();
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("SessionStart"));
+    let mcp=fs::read_to_string(repo.join(".codex/config.toml")).unwrap().parse::<toml::Value>().unwrap();
+    assert!(mcp["mcp_servers"]["entryplug"]["args"][1].as_str().unwrap().ends_with("工作  目录"));
+}
+#[test]
+fn codex_cannot_publish_or_certify_an_executable_split_across_words() {
+    let f=Fixture::new();
+    let repo=f.project("local");
+    put(&repo.join("plug.yaml"),"shape_version: 2\noutbound: [{tool: Bash}]\n");
+    original_hook(&repo.join(".git/hooks/pre-commit"));
+    let bin="local tools/plug.exe";
+    let run=|args:&[&str]|f.command(&repo,env!("CARGO_BIN_EXE_plug")).env("PLUG_BIN",bin)
+        .env("CODEX_HOME",f.0.join("home")).args(args).output().unwrap();
+    let before=snapshot(&f.0);
+    let preview=run(&["init","--pilot","all","--dry-run"]);
+    assert!(preview.status.success() && String::from_utf8_lossy(&preview.stdout).contains("Installation blocked"));
+    let install=run(&["init","--pilot","all","--link-skills"]);
+    assert!(!install.status.success() && String::from_utf8_lossy(&install.stderr).contains("executable path without spaces"));
+    assert_eq!(before,snapshot(&f.0));
+    // Old versions wrote a valid-looking handler even when it could not launch.
+    assert!(f.command(&repo,env!("CARGO_BIN_EXE_plug")).env("PLUG_BIN","local/plug.exe").args(["init","--pilot","codex"]).output().unwrap().status.success());
+    for rel in [".codex/hooks.json",".codex/config.toml"] {
+        let file=repo.join(rel);
+        put(&file,&fs::read_to_string(&file).unwrap().replace("local/plug.exe",bin));
+    }
+    let status=run(&["status","--json"]);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("executable path without spaces"),"{}",String::from_utf8_lossy(&status.stdout));
+    let report:serde_json::Value=serde_json::from_slice(&run(&["doctor","--json"]).stdout).unwrap();
+    assert_eq!(report["pilots"].as_array().unwrap().iter().find(|p|p["name"]=="codex").unwrap()["config_ok"],false);
+}
+#[test]
+fn shell_hooks_accept_a_spaced_executable_and_workspace() {
+    let f=Fixture::new();
+    let repo=f.project("工作  目录");
+    let bin=f.0.join("local tools").join(if cfg!(windows) {"plug.exe"} else {"plug"});
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_plug"),&bin).unwrap();
+    let exe=bin.to_str().unwrap().replace('\\',"/");
+    for pilot in ["claude-code","antigravity"] {
+        let o=f.command(&repo,env!("CARGO_BIN_EXE_plug")).env("PLUG_BIN",&exe).args(["init","--pilot",pilot]).output().unwrap();
+        assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));
+    }
+    let agy=repo.join(".agents/plugins/entryplug");
+    let hooks:serde_json::Value=serde_json::from_slice(&fs::read(agy.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(hooks["sortie-lock"]["PreToolUse"][0]["hooks"][0]["command"],format!("\"{exe}\" gate pretool"));
+    let boot=hooks["boot-panel"]["SessionStart"][0]["command"].as_str().unwrap();
+    #[cfg(windows)]
+    let run={use std::os::windows::process::CommandExt; f.command(&agy,"cmd.exe").raw_arg(format!("/d /s /c \"{boot}\"")).output().unwrap()};
+    #[cfg(unix)]
+    let run=f.command(&agy,"sh").args(["-c",boot]).output().unwrap();
+    assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("injectSteps"),"{boot} {}",String::from_utf8_lossy(&run.stderr));
+}
 #[test]
 fn bad_init_options_never_install_and_previews_never_link_skills() {
     let f=Fixture::new();

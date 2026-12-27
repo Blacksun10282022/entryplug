@@ -39,6 +39,8 @@ plug doctor
 
 给素体单独建立 Git 仓库。初始规则核对并提交后，用 `plug init --pilot codex --print` 预览配置，再用 `plug init --pilot codex` 安装。检查生成的文件，在客户端确认项目信任。另两个客户端分别用 `claude-code` 和 `antigravity`。在素体目录打开对应客户端，运行 `plug status`，并按实际安装的驾驶员分别运行 `plug check --contact codex` 等接触检查。
 
+素体目录可以含中文和空格。接入 Codex 时，`plug` 可执行文件的完整路径不能含空白字符。预览会提示阻断原因。只需换一个存放程序的位置，素体可以留在原处。详见[接入和升级说明](docs/V3.md#connect-one-project)。
+
 ### 权限边界
 
 - 工具调用前检查可识别的编辑和命令行写入。提交前钩子检查暂存内容，优先采用已经提交的保护策略。Claude Code 另有拒绝规则。改动受保护区域需要[主人审阅提案](#主人的两行命令)。

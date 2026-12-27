@@ -39,6 +39,8 @@ Edit `plug.yaml` and the starter policy **before** installing hooks. Replace the
 
 Use a fresh Git repository for the Base. After committing your reviewed starting policy, preview the client configuration with `plug init --pilot codex --print`. Install it with `plug init --pilot codex`, review the generated files, and approve project trust in that client. Choose `claude-code` or `antigravity` for the other clients. Open the Base in the pilot and run `plug status` and `plug check --contact codex` for the selected client. Repeat the contact check for each client you installed.
 
+Workspace paths can include spaces and Unicode. For Codex, run `plug` from an executable path without whitespace. The preview reports a blocked installation before any files change. See [client paths and upgrades](docs/V3.md#connect-one-project).
+
 ### Permissions
 
 - A pre-tool hook checks recognized edits and shell writes. The Git pre-commit hook checks staged changes against committed policy when available. Claude Code also gets deny rules. Protected edits go through [an owner-reviewed proposal](#the-owners-two-lines).

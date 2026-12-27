@@ -183,7 +183,7 @@ fn wiring(cfg:&Config, name:Label) -> (bool,bool,bool) {
     let ok=!command.trim().is_empty() && routed && match name {
         "claude-code"=>contains(&hooks["hooks"],&pilots::claude_hooks_json(cfg,command))
             && contains(&hooks["permissions"]["deny"], &json!(pilots::deny_rules(cfg))),
-        "codex"=>contains(&hooks,&pilots::codex_hooks_json(cfg,command)),
+        "codex"=>pilots::codex_bin(command).is_ok() && contains(&hooks,&pilots::codex_hooks_json(cfg,command)),
         _=>contains(&hooks,&pilots::antigravity_plugin_files(cfg,command)[file]) && read(".agents/plugins/entryplug/plugin.json")["name"]=="entryplug",
     };
     let valid_map=|rel:&str|fs::read_to_string(cfg.root.join(rel)).is_ok_and(|s|s.contains("plug status") &&

@@ -21,13 +21,18 @@ fn flag_val<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
 }
 
 fn main() {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() || raw[0] == "-h" || raw[0] == "--help" {
         println!("plug {} — single-binary local cognitive kernel\nUsage: plug [--root <dir>] <command> [args]\n{USAGE}", util::VERSION);
         return;
     }
     if raw[0] == "-V" || raw[0] == "--version" { println!("entryplug {}", util::VERSION); return; }
 
+    // Only the generated Codex startup hook needs a whitespace-free root argument.
+    if raw.len()==4 && raw[0]=="--root-hex" && raw[2..]==["status","--emit"] {
+        let Some(root)=hex::decode(&raw[1]).ok().and_then(|b|String::from_utf8(b).ok()).filter(|s|Path::new(s).is_absolute()) else {eprintln!("invalid startup root");process::exit(2)};
+        raw[0]="--root".into(); raw[1]=root;
+    }
     let (mut root_arg, mut args, mut i) = (None, Vec::new(), 0);
     while i < raw.len() {
         if raw[i] == "--root" && i + 1 < raw.len() { root_arg = Some(raw[i + 1].clone()); i += 2; }

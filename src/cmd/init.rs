@@ -76,7 +76,7 @@ impl Plan {
     }
 }
 fn hook_tag(cmd: &str) -> Option<&str> {
-    let (bin,tag)=cmd.split_once(" gate ").or_else(||cmd.split_once(" --root ").filter(|(_,a)|a.ends_with(" status --emit") || a.ends_with(" status --emit antigravity")).map(|(b,_)|(b,"status")))?;
+    let (bin,tag)=cmd.split_once(" gate ").or_else(||cmd.split_once(" --root ").or_else(||cmd.split_once(" --root-hex ")).filter(|(_,a)|a.ends_with(" status --emit") || a.ends_with(" status --emit antigravity")).map(|(b,_)|(b,"status")))?;
     let name=bin.trim_matches('"').rsplit(['/', '\\']).next()?;
     matches!(name,"plug"|"plug.exe"|"entryplug"|"entryplug.exe").then_some(tag)
 }
@@ -194,7 +194,7 @@ fn install_claude(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String
 fn install_codex(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String> {
     use toml_edit::{Array,DocumentMut,Item,Table};
     plan.copy(cfg.root.join("AGENTS.md"),"AGENTS.md".into(),pilots::AGENTS_MD.as_bytes(),false)?;
-    for p in [bin, &util::posix_str(&cfg.root)] { if p.contains(' ') { plan.log.push(("WARNING".into(), format!("Codex hooks: space in path ({})", p))); } }
+    pilots::codex_bin(bin)?;
     let path=cfg.root.join(".codex/config.toml");
     let old=read(&path)?;
     let mut doc=old.as_deref().unwrap_or_default().parse::<DocumentMut>().map_err(|_|".codex/config.toml: invalid TOML, file preserved")?;
@@ -217,7 +217,6 @@ fn install_codex(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String>
     plan.put(cfg,path,old,&doc.to_string()); Ok(())
 }
 fn install_antigravity(cfg: &Config, bin: &str, plan: &mut Plan) -> Result<(), String> {
-    for p in [bin, &util::posix_str(&cfg.root)] { if p.contains(' ') { plan.log.push(("WARNING".into(), format!("Antigravity hooks: space in path ({})", p))); } }
     for (rel, val) in pilots::antigravity_plugin_files(cfg, bin) { configure(cfg,&rel,val,plan)?; }
     plan.copy(cfg.root.join("AGENTS.md"),"AGENTS.md".into(),pilots::AGENTS_MD.as_bytes(),false)?;
     plan.copy(cfg.root.join("GEMINI.md"),"GEMINI.md".into(),pilots::GEMINI_MD.as_bytes(),false)
@@ -279,6 +278,10 @@ pub fn run(cfg: &Config, args: &[String]) -> i32 {
             Ok(())=>for (state,path) in &plan.log {println!("pre-commit: {path} ({state})");}
         }
         println!("bin: {}", bin);
+        if chosen.contains(&"codex") {
+            if let Err(e)=pilots::codex_bin(&bin){println!("Installation blocked: {e}");return 0;}
+            if util::posix_str(&cfg.root).contains(char::is_whitespace){println!("Codex startup uses an encoded workspace path to preserve whitespace.");}
+        }
         if chosen.contains(&"claude-code") { println!("--- claude ---\n{}", serde_json::to_string_pretty(&pilots::claude_hooks_json(cfg, &bin)).unwrap()); }
         if chosen.contains(&"codex") { println!("--- codex ---\n{}", serde_json::to_string_pretty(&pilots::codex_hooks_json(cfg, &bin)).unwrap()); }
         if chosen.contains(&"antigravity") { for (k, v) in pilots::antigravity_plugin_files(cfg, &bin) { println!("--- {} ---\n{}", k, serde_json::to_string_pretty(&v).unwrap()); } }

@@ -55,7 +55,9 @@ Codex's hook file is **not** Claude Code's, and getting it wrong fails silently-
 - **`command` is one string, split on whitespace, and quoting is not honoured.** The Claude form
   (`"\"C:/py/python.exe\" \"C:/repo/gates/outbound.py\""`) makes Codex try to spawn a program whose *name*
   contains quote characters — that is what "hook: PreToolUse Failed" meant. Write bare words.
-  A path containing a space cannot be expressed at all; `plug init` warns instead of writing a hook that dies.
+  The executable path must have no whitespace. Preview reports a blocked install and `plug init` refuses
+  to write files when Codex is selected with an incompatible executable path. A workspace path with
+  whitespace travels as one UTF-8 hex argument in the startup hook. MCP keeps its original argument array.
 - Handler fields: `type` · `command` · `commandWindows` · `timeout` · `async` · `statusMessage` ·
   `additionalContextLimit`. Event names are PascalCase: PreToolUse · PermissionRequest · PostToolUse ·
   PreCompact · PostCompact · SessionStart · SessionEnd · UserPromptSubmit · SubagentStart · SubagentStop ·
