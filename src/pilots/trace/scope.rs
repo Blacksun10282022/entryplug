@@ -108,6 +108,9 @@ pub(super) fn allows(a:&mut Archive,c:&mut Cursor,v:&Value,root:&str,locator:&st
         return Ok(false)
     }
     if !*trusted {return Ok(false)}
+    // Raw voice segments can precede turn_context or follow task_complete.
+    // They carry speaker labels, but only the scoped message/delegation is imported.
+    if v["type"]=="realtime_item" && p["type"]=="transcript_segment" {return Ok(false)}
     let message=matches!(parse::field(p,"role"),"user"|"assistant")
         || matches!(parse::field(p,"type"),"user_message"|"agent_message"|"userMessage"|"agentMessage");
     if message && cwd.is_some_and(|s|s.as_str().is_none_or(|s|sources::norm(s)!=root)) {

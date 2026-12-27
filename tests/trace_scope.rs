@@ -304,7 +304,10 @@ fn context_free_voice_is_item_local_and_requires_exact_metadata_in_an_unmixed_se
         let p=Project::new(mapped);
         p.append(&[p.meta(),context("a",&p.root),item("first","user","current"),start("voice")]);
         p.sync();
-        p.append(&[delegation("delegated","voice"),start("voice2"),delegation("second","voice2")]);
+        let segment=|role| json!({"type":"realtime_item","timestamp":AT,"payload":{
+            "type":"transcript_segment","role":role,"text":"raw segment must not create a turn"}});
+        p.append(&[segment("user"),delegation("delegated","voice"),segment("assistant"),
+            start("voice2"),delegation("second","voice2")]);
         p.sync();
         assert_eq!(p.count("SELECT count(*) FROM messages WHERE role='user'"),3);
         assert_eq!(p.count("SELECT json_extract(report,'$.gaps') FROM trace_checks WHERE pilot='codex'"),0);
