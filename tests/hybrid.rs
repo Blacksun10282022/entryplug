@@ -149,6 +149,42 @@ fn retrieval_filters_incremental_build_and_invalidation() {
     assert_eq!(vector("luminous")["rows"].as_array().unwrap().len(),1);
 }
 
+// A host installation must work for ordinary clients without trusting repository settings.
+#[test]
+fn local_profile_requires_installed_binary_and_exact_project() {
+    let f = Fixture::new();
+    let Some(py) = &f.python else { return; };
+    f.run(&["vectors","build"]);
+    let bin = f.dir.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join(format!("plug{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_plug"), &installed).unwrap();
+    let file = bin.join("plug.semantic.json");
+    let mut spec = json!({"project": f.base, "python": py, "encoder":f.dir.join("encoder.py"),
+        "model":f.dir.join("model"), "tokenizer":f.dir.join("tok"), "device":"cpu","prefix":"none"});
+    let key = |exe:&std::path::Path,part:bool| -> Value {
+        let mut child=Command::new(exe);
+        child.current_dir(&f.base).env("USERPROFILE",&f.dir).env("HOME",&f.dir).env_remove("PLUG_ROOT");
+        for k in ["PYTHON","ENCODER","MODEL","TOKENIZER","DEVICE","PREFIX","BATCH_SIZE"] {
+            child.env_remove(format!("ENTRYPLUG_{k}"));
+        }
+        if part { child.env("ENTRYPLUG_MODEL",f.dir.join("model")); }
+        let out=child.args(["search","luminous","--mode","vector","--json"]).output().unwrap();
+        serde_json::from_str(&Fixture::ok(out)).unwrap()
+    };
+    fs::write(f.base.join("plug.semantic.json"), spec.to_string()).unwrap();
+    assert_eq!(key(&installed,false)["mode"], "lexical");
+    fs::write(&file, spec.to_string()).unwrap();
+    assert_eq!(key(&installed,false)["mode"], "vector");
+    assert_eq!(key(&installed,true)["mode"], "lexical");
+    assert_eq!(key(std::path::Path::new(env!("CARGO_BIN_EXE_plug")),false)["mode"],"lexical");
+    spec["project"]=json!(f.dir);
+    fs::write(&file,spec.to_string()).unwrap();
+    assert_eq!(key(&installed,false)["mode"], "lexical");
+    fs::write(&file,"{").unwrap();
+    assert_eq!(key(&installed,false)["mode"], "lexical");
+}
+
 #[test]
 fn mcp_reuses_worker_and_reloads_exclusions() {
     let f = Fixture::new();

@@ -46,12 +46,36 @@ fn local_file(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+// An installer can opt one workspace into a host profile. Read it only beside the
+// installed executable, never from a worktree, MCP argument, or search index.
+fn host_profile(root: &Path) -> Option<HashMap<String, String>> {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let bin = PathBuf::from(std::env::var_os(home)?).join(".local/bin");
+    if !bin.is_absolute() { return None; }
+    let installed = bin.join(format!("plug{}", std::env::consts::EXE_SUFFIX));
+    let exe = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    if exe != fs::canonicalize(&installed).ok()? || exe.starts_with(root) { return None; }
+    let file = bin.join("plug.semantic.json");
+    let info = fs::symlink_metadata(&file).ok()?;
+    let real = fs::canonicalize(&file).ok()?;
+    if !info.is_file() || info.len() > 16384 || real.parent() != exe.parent() || real.starts_with(root) { return None; }
+    let values: HashMap<String, String> = serde_json::from_slice(&fs::read(real).ok()?).ok()?;
+    let project = Path::new(values.get("project")?);
+    if !project.is_absolute() || fs::canonicalize(project).ok()? != root { return None; }
+    Some(values)
+}
+
 impl Settings {
     fn read(cfg: &Config, flags: &HashMap<&str, &str>) -> Result<Self> {
         let root = fs::canonicalize(&cfg.root).map_err(|_| BAD_CONFIG)?;
+        // Never combine a partially configured runtime with an unrelated profile.
+        let explicit = ["python","encoder","tokenizer","model"].iter().any(|k|
+            flags.contains_key(k) || std::env::var_os(format!("ENTRYPLUG_{}", k.to_ascii_uppercase())).is_some());
+        let host = if explicit { None } else { host_profile(&root) };
         let get = |name: &str, default: &str| {
             flags.get(name).map(|v| v.to_string())
                 .or_else(|| std::env::var(format!("ENTRYPLUG_{}",name.to_ascii_uppercase().replace('-', "_"))).ok())
+                .or_else(|| host.as_ref()?.get(name).cloned())
                 .unwrap_or_else(|| default.to_string())
         };
         let file = |k| local_file(&root, Path::new(&get(k, "")));
@@ -122,7 +146,7 @@ impl Process {
         let (requests, rx) = mpsc::sync_channel::<(Vec<u8>, SyncSender<Vec<u8>>)>(0);
         let child = Arc::new(Mutex::new(child));
         let mut process = Self { child: child.clone(), requests };
-        let idle = Duration::from_secs(60);
+        let idle = Duration::from_secs(if s.device == "cuda" { 8 } else { 60 });
         #[cfg(debug_assertions)]
         let idle = std::env::var("PLUG_TEST_IDLE_MS").ok().and_then(|s|s.parse().ok()).map_or(idle,Duration::from_millis);
         // A stalled write as well as a stalled read is subject to the caller's timeout.
