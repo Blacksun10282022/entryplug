@@ -288,8 +288,24 @@ pub fn run(cfg: &Config, pilot: &str, link_skills: bool, print_only: bool) -> i3
                     if !index::plain_path(&home, &rel) || dst.starts_with(&cfg.root) {
                         return Err("unsafe user skill location".into());
                     }
-                    let bytes = fs::read(&src).map_err(|e|e.to_string())?;
-                    plan.copy(dst.clone(),util::posix_str(&dst),&bytes,true)?;
+                    // Publish origin and manual-only policy before the unmodified manual.
+                    let manual = fs::read(&src).map_err(|e|e.to_string())?;
+                    let dir = dst.parent().ok_or("missing skill directory")?;
+                    let origin = dir.join("entryplug-origin.json");
+                    let data = json!({"project":cfg.root,"products":cfg.root.join("work").join(&t.name)}).to_string();
+                    let mut parts=vec![(origin,data.as_bytes())];
+                    if *pn=="codex" {
+                        parts.push((dir.join("agents/openai.yaml"), b"policy:\n  allow_implicit_invocation: false\n"));
+                    }
+                    parts.push((dst.clone(),manual.as_slice()));
+                    let mut conflict=false;
+                    for (file,content) in &parts {
+                        let current=bytes(file).map_err(|e|e.to_string())?;
+                        // Never adopt an unmarked user manual, even when its text happens to match.
+                        conflict |= current.as_ref().is_some_and(|old| old.as_slice()!=*content || file==&dst && !parts[0].0.exists());
+                    }
+                    if conflict {plan.log.push(("preserved (local changes)".into(),util::posix_str(&dst)));continue;}
+                    for (file,content) in parts {plan.copy(file.clone(),util::posix_str(&file),content,true)?;}
                 }
             }
         }

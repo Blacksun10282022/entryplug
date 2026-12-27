@@ -28,10 +28,10 @@ two files across. By hand:
 ## User-level equipment
 
 `plug init --pilot codex --link-skills` also copies every `SKILL.md` into the user-level skills directory
-(`~/.agents/skills/<equipment>/` by default, overridable with `pilots.codex.user_skills` in plug.yaml), with the
-content repo's absolute path stamped in so the equipment still knows where products go: `<root>/work/<equipment>/`.
-It is a manual trigger, and there is no user-level MCP registration — outside the content repo you get the
-manual, not the Base.
+(`~/.agents/skills/<equipment>/` by default, overridable with `pilots.codex.user_skills` in plug.yaml), keeping the original
+manual bytes. A sibling `entryplug-origin.json` lists the absolute project and product directory.
+The user-level `agents/openai.yaml` requires manual invocation. Existing unmarked or conflicting copies
+stay untouched. The project-local MCP registration stays in the original workspace.
 
 A record's `by` field reads `codex · <model> · <date>`, so the same situation judged by two pilots can be compared.
 

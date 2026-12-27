@@ -64,7 +64,7 @@ python extras/semantic/encoder.py \
 
 ## Persistent Stdio JSON Protocol
 
-The MCP server starts one worker on demand and reuses it for consecutive semantic requests. After 60 seconds without an embedding request, the existing I/O thread stops the worker and releases its RAM and GPU memory. The clock starts after each encoder response, so a long calculation can finish. Keyword searches leave that clock alone. The next semantic query pays the model loading cost again. Standalone CLI commands stop the worker on exit.
+The MCP server starts one worker on demand and reuses it for consecutive semantic requests. After eight idle seconds with an explicit CUDA device, or 60 seconds in other modes, the existing I/O thread stops the worker and releases its RAM and GPU memory. The clock starts after each encoder response, so a long calculation can finish. Keyword searches leave that clock alone. The next semantic query pays the model loading cost again. Standalone CLI commands stop the worker on exit.
 
 The worker reads UTF-8 JSON lines from `stdin` until EOF and writes **exactly one compact UTF-8 JSON line** (terminated by `\n`) to `stdout` for each input line. The worker reserves its output pipe before loading native libraries. Diagnostics from Python, file descriptor 1 and the Windows standard output handle go to standard error.
 

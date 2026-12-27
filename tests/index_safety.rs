@@ -391,6 +391,15 @@ fn explicit_user_skills_remain_under_isolated_home_and_keep_user_edits() {
     l.cfg("");
     assert!(run().status.success());
     assert_eq!(fs::read_to_string(&target).unwrap(), "base");
+    // A global opt-in must never make a manual automatic or switch another project's output.
+    let folder = target.parent().unwrap();
+    let origin = folder.join("entryplug-origin.json");
+    let data: Value = serde_json::from_slice(&fs::read(&origin).unwrap()).unwrap();
+    assert_eq!(data["products"], json!(l.0.join("work").join("demo")));
+    assert_eq!(fs::read_to_string(folder.join("agents/openai.yaml")).unwrap(),"policy:\n  allow_implicit_invocation: false\n");
+    fs::write(&origin, "owner data").unwrap();
+    assert!(run().status.success());
+    assert_eq!(fs::read_to_string(&origin).unwrap(),"owner data");
     fs::write(&target, "local edit").unwrap();
     let result = run();
     assert!(
