@@ -20,12 +20,22 @@ fn anchor(f:&mut File,end:u64)->std::io::Result<String>{
 
 // Only Codex has disposable payloads whose tails cannot change project identity.
 fn disposable_codex(b:&[u8])->bool{
-    let Ok(s)=std::str::from_utf8(b.get(..b.len().min(512)).unwrap_or(b)) else{return false};
+    // The prefix can end halfway through an unrelated UTF-8 payload character.
+    let s=String::from_utf8_lossy(&b[..b.len().min(256)]);
     let s=s.trim_start();
     // Only use a canonical top-level tag. Nested examples in turn metadata
     // must never make the outer workspace change look disposable.
-    let Some(s)=s.strip_prefix(r#"{"type":""#).or_else(||s.strip_prefix(r#"{"timestamp":""#)
-        .and_then(|s|s.split_once('"')).and_then(|(_,s)|s.strip_prefix(r#","type":""#))) else{return false};
+    let Some(mut s)=s.strip_prefix('{') else{return false};
+    if let Some(stamp)=s.strip_prefix(r#""timestamp":""#) {
+        let Some((_,rest))=stamp.split_once("\",") else{return false};
+        s=rest;
+    }
+    if let Some(number)=s.strip_prefix(r#""ordinal":"#) {
+        let Some((n,rest))=number.split_once(',') else{return false};
+        if n.parse::<u64>().is_err() {return false}
+        s=rest;
+    }
+    let Some(s)=s.strip_prefix(r#""type":""#) else{return false};
     s.starts_with(r#"compacted","payload":{"#) || ["response_item","event_msg"].iter().any(|kind|
         s.strip_prefix(kind).and_then(|s|s.strip_prefix(r#"","payload":{"type":""#)).is_some_and(|t|{
         ["reasoning\"","function_call\"","function_call_output\"","custom_tool_call","token_count\"",

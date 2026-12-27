@@ -273,3 +273,48 @@ fn late_or_corrected_context_retracts_only_the_unverified_rows() {
     assert_eq!(p.count("SELECT count(*) FROM messages WHERE body LIKE 'Marigold%'"),0);
     assert_eq!(p.count("SELECT count(*) FROM messages WHERE role='user'"),2);
 }
+
+#[test]
+fn compacted_ordinal_prefix_survives_large_unicode_payloads_without_hiding_context() {
+    let p=Project::new(false);
+    p.append(&[p.meta(),context("a",&p.root),item("owner","user","before")]);
+    let mut out=fs::OpenOptions::new().append(true).open(&p.file).unwrap();
+    let head=format!(r#"{{"timestamp":"{AT}","ordinal":7,"type":"compacted","payload":{{"text":""#);
+    write!(out,"{head}{}"," ".repeat(255-head.len())).unwrap();
+    let block="é".repeat(32768);
+    for _ in 0..513 {write!(out,"{block}").unwrap();}
+    writeln!(out,"\"}}}}").unwrap();
+    drop(out);
+    p.append(&[item("reply","assistant","after"),json!({"type":"turn_context","payload":{
+        "example":{"type":"compacted","payload":{}},"turn_id":"other","cwd":p.home}}),
+        item("skip","user","excluded")]);
+    p.sync();
+    assert_eq!(p.count("SELECT json_extract(report,'$.gaps') FROM trace_checks WHERE pilot='codex'"),0);
+    assert_eq!(p.count("SELECT count(*) FROM messages WHERE body='excluded'"),0);
+    assert!(p.run(&["catchup","--json"]).contains("after"));
+}
+
+#[test]
+fn context_free_voice_is_item_local_and_requires_exact_metadata_in_an_unmixed_session() {
+    let delegation=|id:&str,turn:&str|json!({"type":"response_item","timestamp":AT,"payload":{
+        "id":id,"type":"message","role":"user","internal_chat_message_metadata_passthrough":{
+            "turn_id":turn,"content_item_kinds":["user.text"]},
+        "content":[{"type":"input_text","text":format!("<realtime_delegation><input>bridge</input><transcript_delta>user: {id}</transcript_delta></realtime_delegation>")}]}});
+    for mapped in [true,false] {
+        let p=Project::new(mapped);
+        p.append(&[p.meta(),context("a",&p.root),item("first","user","current"),start("voice")]);
+        p.sync();
+        p.append(&[delegation("delegated","voice"),start("voice2"),delegation("second","voice2")]);
+        p.sync();
+        assert_eq!(p.count("SELECT count(*) FROM messages WHERE role='user'"),3);
+        assert_eq!(p.count("SELECT json_extract(report,'$.gaps') FROM trace_checks WHERE pilot='codex'"),0);
+        p.append(&[item("leak","user","must not inherit"),context("foreign",&p.home),start("b"),
+            delegation("outside","b"),context("again",&p.root),start("c"),delegation("mixed","c")]);
+        p.sync();
+        assert_eq!(p.count("SELECT count(*) FROM messages WHERE role='user'"),3);
+    }
+    let p=Project::new(true);
+    p.append(&[p.meta(),context("a",&p.root),start("voice"),delegation("mismatch","another")]);
+    p.sync();
+    assert_eq!(p.count("SELECT count(*) FROM messages WHERE role='user'"),0);
+}

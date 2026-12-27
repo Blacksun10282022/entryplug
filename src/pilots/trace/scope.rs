@@ -68,6 +68,19 @@ pub(super) fn leave(a:&mut Archive,c:&mut Cursor,locator:&str,turn:&str,at:&str)
     Ok(())
 }
 
+// A voice-only delegation can have its own start and completion but no turn
+// context. Its native item metadata must bind it to this exact active turn.
+// This exception admits one item, never another message or a mixed session.
+fn realtime(c:&Cursor,v:&Value,p:&Value)->bool {
+    let meta=&p["internal_chat_message_metadata_passthrough"];
+    if c.segment!=0 || c.turn.is_empty() || v["type"]!="response_item" || p["type"]!="message" || p["role"]!="user"
+        || safe_id(parse::field(meta,"turn_id"))!=c.turn || meta["content_item_kinds"]!=serde_json::json!(["user.text"]) {return false}
+    let Some([piece])=p["content"].as_array().map(Vec::as_slice) else{return false};
+    let text=parse::field(piece,"text").trim();
+    piece["type"]=="input_text" && text.starts_with("<realtime_delegation>") && text.ends_with("</realtime_delegation>")
+        && text.contains("<transcript_delta>") && text.contains("<input>")
+}
+
 pub(super) fn allows(a:&mut Archive,c:&mut Cursor,v:&Value,root:&str,locator:&str,trusted:&mut bool)->Fallible<bool> {
     let p=v.get("payload").unwrap_or(v);
     let start=v["type"]=="event_msg" && matches!(parse::field(p,"type"),"task_started"|"turn_started");
@@ -102,6 +115,7 @@ pub(super) fn allows(a:&mut Archive,c:&mut Cursor,v:&Value,root:&str,locator:&st
         *trusted=false;
         return Ok(false)
     }
+    if c.awaiting_cwd && (turn.is_empty() || turn==c.turn) && realtime(c,v,p) {return Ok(true)}
     if c.awaiting_cwd || message && !turn.is_empty() && turn!=c.turn {
         if message && parse::has_text(p) {
             c.gaps+=1;
