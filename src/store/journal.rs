@@ -572,9 +572,15 @@ pub fn last_review_ts(cfg: &Config) -> io::Result<Option<String>> {
     Ok(read_in_dir(&cfg.kb_dir(), None)?.last_review)
 }
 
-pub fn mark_reviewed(cfg: &Config, _since: &str, _topic: Option<&str>) -> io::Result<String> {
+pub fn mark_reviewed(cfg: &Config, _since: &str, topic: Option<&str>) -> io::Result<String> {
+    let ts = util::now_iso();
+    // Topic-scoped reviews reset their topic pulse in the caller; they must not
+    // advance global `last_review` or write the raw topic string into the journal.
+    if topic.is_some_and(|t| !t.trim().is_empty()) {
+        return Ok(ts);
+    }
     let done = TelemetryEvent {
-        ts: util::now_iso(),
+        ts,
         event: REVIEW_DONE.into(),
         detail: String::new(),
         topic: String::new(),

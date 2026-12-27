@@ -91,6 +91,11 @@ fn fill_defaults(cfg: &mut Config, root: PathBuf) {
     dstr(&mut cfg.index_md_rel, "index.md"); dstr(&mut cfg.numbers_rel, "self/数字.md");
     dstr(&mut cfg.hooks_rel, ".kb/hooks"); dstr(&mut cfg.pin_rel, ".kb/pin.md");
     dstr(&mut cfg.memory_rel, &format!("{}/memory", cfg.self_rel)); dstr(&mut cfg.language, "中文");
+    // One project-relative spelling for the walker, search, client keys and index.
+    let rel=cfg.memory_rel.replace('\\',"/");
+    if !rel.starts_with('/') && !rel.contains(':') {
+        cfg.memory_rel=rel.split('/').filter(|s|!matches!(*s,""|".")).collect::<Vec<_>>().join("/");
+    }
     if cfg.pilots.is_empty() { cfg.pilots = default_pilots(); }
     if cfg.protected.is_empty() { cfg.protected = default_protected(); }
     if cfg.unprotected.is_empty() { cfg.unprotected = default_unprotected(); }
@@ -111,6 +116,8 @@ pub fn load(root: &Path) -> Result<Config, String> {
     let raw = std::fs::read_to_string(root.join("plug.yaml")).map_err(|_| format!("plug.yaml not found at {}", util::posix_str(&root)))?;
     let mut cfg: Config = serde_yaml::from_str(&raw).map_err(|e| format!("invalid plug.yaml: {}", e))?;
     fill_defaults(&mut cfg, root.clone());
+    if cfg.memory_rel.is_empty() || cfg.memory_rel.starts_with('/') || cfg.memory_rel.contains(':')
+        || cfg.memory_rel.split('/').any(|s| s=="..") {return Err("expected a project-relative memory directory".into());}
     cfg.corpus = parse_corpus_val(cfg.raw_corpus.as_ref(), "clean");
     for t in &cfg.tools {
         for sub in ["clean", "raw", ""] {

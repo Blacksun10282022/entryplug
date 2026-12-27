@@ -3,6 +3,21 @@ use crate::{config::Config,store::{index::plain_path,search::{self,SearchOpts}},
 use serde_json::{json,Value};
 use std::collections::HashSet;
 
+// A filename establishes retrieval only. A review also needs unchanged evidence
+// and no incoming corrections. Never return the contents of a check target.
+fn verify(cfg:&Config,file:&str)->Option<(String,bool)>{
+    if cfg.is_excluded(file) || !plain_path(&cfg.root,file) || !file.ends_with(".md"){return None;}
+    let path=cfg.root.join(file);
+    if path.metadata().ok()?.len()>4*1024*1024{return None;}
+    let text=std::fs::read_to_string(&path).ok()?.replace("\r\n","\n");
+    let db=crate::store::open_ro(&cfg.index_path()).ok()?;
+    let basename=path.file_name()?.to_str()?;
+    let stem=path.file_stem()?.to_str()?;
+    let corrected:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM edges WHERE kind IN ('amends','supersedes')
+        AND dst IN (?1,?2,?3))",[file,basename,stem],|r|r.get(0)).ok()?;
+    Some((util::sha256_hex(text.as_bytes()),!corrected && crate::cmd::memory::active(&text)))
+}
+
 fn check(cfg:&Config, args:&[String])->Result<Value,String>{
     let [name,flag,context]=args else{return Err("expected FILE --context LABEL".into());};
     if flag!="--context" || context.trim().is_empty() || !name.ends_with(".json")
@@ -23,15 +38,27 @@ fn check(cfg:&Config, args:&[String])->Result<Value,String>{
         let due=super::shapes::parse_day(text("review_on")?).ok_or("invalid review date")?<=util::today();
         let opts=SearchOpts{queries:vec![text("query")?.into()],scope:case.get("scope").map(|_|text("scope")).transpose()?.unwrap_or("tools").into(),..Default::default()};
         let result=search::search(cfg,&opts)?;
-        let pass=match case.get("expect"){
-            Some(Value::Null)=>result.rows.is_empty(),
-            Some(Value::String(f)) if !f.trim().is_empty()=>result.rows.iter().any(|row|row.file==*f),
+        let mut observed=None;
+        let mut evidence=match case.get("expect"){
+            Some(Value::Null) if case.get("expect_sha256").is_none()=>if result.rows.is_empty(){"pass"}else{"miss"},
+            Some(Value::String(f)) if !f.trim().is_empty()=>{
+                let pin=case.get("expect_sha256").map(|v|v.as_str()
+                    .filter(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit()))
+                    .ok_or("expected a 64-digit expect_sha256")).transpose()?;
+                if !result.rows.iter().any(|r|r.file==*f){"miss"}
+                else if let Some((digest,active))=verify(cfg,f){
+                    observed=Some(digest.clone());
+                    if !active{"review status"}else if let Some(pin)=pin{
+                        if pin.eq_ignore_ascii_case(&digest){"pass"}else{"changed"}
+                    }else{"unverified"}
+                }else{"unknown"}
+            }
             _=>return Err("expect must be an exact file or null for no result".into()),
         };
-        let evidence=if result.stale.is_some(){"unknown"}else if pass{"pass"}else{"miss"};
+        if result.stale.is_some(){evidence="unknown";}
         let action=if evidence!="pass"{"inspect evidence"}else if due || label!=context{"review applicability"}else{"keep"};
         review+=usize::from(action!="keep");
-        rows.push(json!({"id":id,"evidence":evidence,"due":due,"action":action}));
+        rows.push(json!({"id":id,"evidence":evidence,"evidence_sha256":observed,"due":due,"action":action}));
     }
     Ok(json!({"version":util::VERSION,"context_changed":label!=context,"check_sha256":util::sha256_hex(&raw),
         "review":review,"changed_files":0,"cases":rows}))

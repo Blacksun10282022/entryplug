@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS messages(
   ordinal INTEGER NOT NULL, source TEXT NOT NULL, turn_id TEXT NOT NULL, parent_id TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS session_order ON messages(pilot,session,ordinal);
 CREATE INDEX IF NOT EXISTS message_at ON messages(at,id);
+CREATE INDEX IF NOT EXISTS reply_parent ON messages(parent_id) WHERE role='assistant' AND kind='final';
 CREATE INDEX IF NOT EXISTS by_turn ON messages(pilot,session,turn_id);
 CREATE TABLE IF NOT EXISTS trace_interruptions(parent_id TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_sources(key TEXT PRIMARY KEY,cursor TEXT NOT NULL);
@@ -47,10 +48,13 @@ struct Cursor {
     // rows inserted here may be withdrawn when an ancestor proves to be a child.
     active_node:Option<[u8;32]>,
     #[serde(skip)] reply:Vec<(String,&'static str)>,
+    // Track an immediately preceding quote from the same message so an annotation links to it
+    // without promoting quotes to user prompts or marking pure quotes as automation.
+    #[serde(skip)] quote:Option<(String,String)>,
 }
 impl Cursor {
     fn begin(&mut self,turn:String){
-        self.turn=turn;self.parent.clear();self.automated_parent=false;self.active_node=None;self.mirrors.clear();
+        self.turn=turn;self.parent.clear();self.automated_parent=false;self.active_node=None;self.mirrors.clear();self.quote=None;
     }
 }
 #[derive(Default)]
@@ -93,13 +97,30 @@ impl Archive<'_> {
             // Preserve the original identity, ordinal and links to the owner's prompt.
             if !self.dry {
                 let role:String=self.db.prepare_cached("UPDATE messages SET
-                    role=CASE WHEN role='automation' THEN role ELSE ?1 END,
-                    kind=CASE WHEN kind='automation' OR ?2='unknown' THEN kind ELSE ?2 END,
+                    role=CASE WHEN role='automation' OR (role='quote' AND ?1='user') THEN role ELSE ?1 END,
+                    kind=CASE WHEN kind='automation' OR (role='quote' AND ?1='user') OR ?2='unknown' THEN kind ELSE ?2 END,
                     status=CASE WHEN ?3='unknown' OR status='interrupted' THEN status ELSE ?3 END,
                     source=CASE WHEN source LIKE 'thread_history_1.sqlite#%' THEN source ELSE ?4 END,
                     at=CASE WHEN at='' THEN ?5 ELSE at END WHERE id=?6 AND session=?7 RETURNING role")?
                     .query_row(params![row.role,kind,row.status,source,row.at,id,c.session],|r|r.get(0))?;
-                if role!="assistant" {c.automated_parent=role!="user";}
+                match role.as_str() {
+                    "user"=>{c.automated_parent=false;}
+                    "automation"=>{
+                        c.automated_parent=true;
+                        if c.parent.as_str()!=id {
+                            if c.turn.is_empty() || row.new_turn { c.turn=id.into(); }
+                            c.parent=id.into();
+                        }
+                    }
+                    "quote"=>{
+                        if c.automated_parent {
+                            if c.turn==c.parent { c.turn.clear(); }
+                            c.parent.clear();
+                            c.automated_parent=false;
+                        }
+                    }
+                    _=>{}
+                }
             }
             return Ok(id.into())
         }
@@ -107,6 +128,14 @@ impl Archive<'_> {
         // A Claude fork copies transcript rows under a new session, retaining their UUID.
         let scope=if pilot=="claude-code" && row.identity.split_once(':').is_some_and(|(x,_)|x.len()==36 && x.matches('-').count()==4) {""} else {&c.session};
         let mut id=util::sha256_hex(format!("{pilot}\0{scope}\0{}\0{}",row.identity,row.role).as_bytes());
+        let msg_key=row.identity.rsplit_once(':').map_or(row.identity.as_str(),|(k,_)|k);
+        // A quote stays unattributed unless a valid user parent already owns the turn;
+        // keep existing user attribution intact and clear only stale automation ownership.
+        if row.role=="quote" && c.automated_parent {
+            if c.turn==c.parent { c.turn.clear(); }
+            c.parent.clear();
+            c.automated_parent=false;
+        }
         // A projected Codex user item can have a different ID from its rollout.
         // Reconcile only across backends. Two real identical messages still count twice.
         if pilot=="codex" && !c.turn.is_empty(){
@@ -117,12 +146,22 @@ impl Archive<'_> {
             if let Some(original)=alternative {id=original;}
         }
         let previous=c.parent.clone();
-        if matches!(row.role,"user"|"automation"|"quote") {
+        let quoted=if row.role=="quote" {
+            c.quote=Some((msg_key.into(),id.clone()));
+            None
+        } else {
+            c.quote.take().filter(|(k,_)|k.as_str()==msg_key).map(|(_,q)|q)
+        };
+        if matches!(row.role,"user"|"automation") {
             c.automated_parent=row.role!="user";
             if c.turn.is_empty() || row.new_turn { c.turn=id.clone(); }
             c.parent=id.clone();
         }
-        let parent=if row.kind=="annotation" || row.role=="assistant" {previous.as_str()} else {""};
+        let parent=if row.kind=="annotation" {
+            quoted.as_deref().unwrap_or(previous.as_str())
+        } else if row.role=="assistant" {
+            previous.as_str()
+        } else { "" };
         c.ordinal+=1;
         c.seen+=1;
         if row.at.is_empty() { c.gaps+=1; }
@@ -137,7 +176,7 @@ impl Archive<'_> {
                 .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
         if added {
-            if pilot=="claude-code" {c.reply.push((id.clone(),if row.role=="assistant"{row.kind}else{"root"}));}
+            if pilot=="claude-code" {c.reply.push((id.clone(),if row.role=="assistant"{row.kind}else if row.role=="quote"{"part"}else{"root"}));}
             if !self.dry && self.legacy.is_some(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;

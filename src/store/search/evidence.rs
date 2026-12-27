@@ -45,7 +45,7 @@ fn window(line:&str, pos:usize) -> String {
 }
 
 fn focus<'a>(lines: impl Iterator<Item=&'a str>, first:usize, q:&str) -> Option<Preview> {
-    let query=q.trim().to_ascii_lowercase();
+    let query=decision_subject(q).unwrap_or(q).trim().to_ascii_lowercase();
     if query.is_empty() { return None; }
     let tokens=tokenize::tokenize_text(&query);
     let mut terms=Vec::new();
@@ -72,17 +72,19 @@ fn focus<'a>(lines: impl Iterator<Item=&'a str>, first:usize, q:&str) -> Option<
     }
     let (line,raw,pos,previous)=best?;
     // Keep short qualifiers on the line immediately above a match, including negations.
-    let previous=(!previous.is_empty() && previous.chars().count()<=64 && high!=1).then(||previous.to_string());
+    let previous=(!previous.is_empty() && previous.chars().count()<=64 && (high!=1 || high>terms.len())).then(||previous.to_string());
     let kind=if high==0 { "section end" } else if high>terms.len() {"match"} else {"term"};
     Some(Preview {line,kind,text:window(raw,pos),previous})
 }
 
 pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&str, endings:&mut super::HashSet<String>) -> Option<Preview> {
     let truncated=row.excerpt.ends_with('…');
+    let choice=row.id.ends_with("#choice");
+    let need_endings=row.record_status.is_some() && !endings.contains(&row.file);
     // Some databases contain excerpts only, redactions, partial proposals, or generated
     // headers. Never expand these, or a semantic subwindow that starts within a line.
     if row.scope!="tools" || !(matches!(row.kind.as_str(),"record"|"note"|"memory") || row.kind.starts_with("memory:"))
-        || (!truncated && (row.record_status.is_none() || endings.contains(&row.file))) || row.id.ends_with("#choice") || row.id.contains('~')
+        || (!need_endings && (choice || !truncated)) || row.id.contains('~')
         || row.lstart<1 || row.lend<row.lstart { return None; }
     let hash:String=db.query_row("SELECT sha1 FROM files WHERE file=? AND area IN ('record','memory') AND size<=2097152",
         [&row.file],|r|r.get(0)).ok()?;
@@ -92,20 +94,26 @@ pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&st
     let mut text=String::new();
     std::fs::File::open(cfg.root.join(&row.file)).ok()?.take(2_097_153).read_to_string(&mut text).ok()?;
     if text.len()>2_097_152 { return None; }
-    if row.lstart==1 && text.trim_start_matches('\u{feff}').starts_with("---") { return None; }
+    if !choice && row.lstart==1 && text.trim_start_matches('\u{feff}').starts_with("---") { return None; }
     if crate::util::sha1_hex(text.as_bytes())!=hash { return None; }
     let first=row.lstart as usize;
-    let preview=truncated.then(||focus(text.lines().take(row.lend as usize).skip(first-1),first,query)).flatten();
+    let preview=(!choice && truncated).then(||focus(text.lines().take(row.lend as usize).skip(first-1),first,query)).flatten();
     // A later amendment may omit the query entirely. Keep it outside the matched
     // range, once per record, and never infer that the final line is authoritative.
     if row.record_status.is_some() && endings.insert(row.file.clone()) {
         let body=text.trim_end();
-        row.amendments=amendments(body, &row.excerpt, preview.as_ref());
-        let tail=body.rsplit('\n').next()?.trim();
-        let end=window(tail,tail.len());
-        let suffix=end.trim_start_matches('…');
-        if !suffix.is_empty() && !row.excerpt.ends_with(suffix) && !preview.as_ref().is_some_and(|p|p.text.ends_with(suffix)) {
-            row.document_end=Some(Preview{line:body.lines().count(),kind:"file end",text:end,previous:None});
+        row.amendments=amendments(body, &row.excerpt, preview.as_ref(), choice);
+        let body_has_tail={
+            let mut ls=body.trim_start_matches('\u{feff}').lines();
+            if ls.next().is_some_and(|l|l.trim()=="---") { ls.skip_while(|l|l.trim()!="---").nth(1).is_some() } else { true }
+        };
+        if !choice && body_has_tail {
+            let tail=body.rsplit('\n').next()?.trim();
+            let end=window(tail,tail.len());
+            let suffix=end.trim_start_matches('…');
+            if !suffix.is_empty() && !row.excerpt.ends_with(suffix) && !preview.as_ref().is_some_and(|p|p.text.ends_with(suffix)) {
+                row.document_end=Some(Preview{line:body.lines().count(),kind:"file end",text:end,previous:None});
+            }
         }
     }
     let mut p=preview?;
@@ -116,26 +124,132 @@ pub(super) fn preview(cfg:&Config, db:&Connection, row:&mut SearchRow, query:&st
 }
 
 
+fn fence_marker(s:&str, i:usize, open:Option<(char,usize)>) -> Option<(char,usize)> {
+    if s=="---" && (i==0 || open==Some(('-',3))) { return Some(('-',3)); }
+    let ch=s.chars().next()?;
+    if !matches!(ch,'`'|'~') { return None; }
+    let len=s.bytes().take_while(|&b| b==ch as u8).count();
+    if len<3 { return None; }
+    let rest=&s[len..];
+    if let Some((och,olen))=open {
+        (och==ch && len>=olen && rest.trim().is_empty()).then_some((ch,len))
+    } else {
+        (ch=='~' || !rest.contains('`')).then_some((ch,len))
+    }
+}
+
+fn plain_mask(s:&str) -> Vec<bool> {
+    let bytes=s.as_bytes();
+    let mut plain=vec![false; bytes.len()];
+    let mut stack=Vec::new();
+    let mut i=0;
+    while i<bytes.len() {
+        let ch=s[i..].chars().next().unwrap();
+        let clen=ch.len_utf8();
+        if ch=='`' {
+            let run=bytes[i..].iter().take_while(|&&b| b==b'`').count();
+            let mut j=i+run;
+            let mut close=None;
+            while j<bytes.len() {
+                if bytes[j]==b'`' {
+                    let k=bytes[j..].iter().take_while(|&&b| b==b'`').count();
+                    if k==run { close=Some(j+k); break; }
+                    j+=k;
+                } else {
+                    j+=1;
+                }
+            }
+            i=close.unwrap_or(bytes.len());
+            continue;
+        }
+        if ch=='\\' && stack.last()==Some(&'"') && matches!(bytes.get(i+1), Some(b'"'|b'\\')) {
+            i+=2;
+            continue;
+        }
+        if let Some(close_ch)=match ch { '“'=>Some('”'), '‘'=>Some('’'), '「'=>Some('」'), '『'=>Some('』'), _=>None } {
+            stack.push(close_ch);
+            i+=clen;
+            continue;
+        }
+        if matches!(ch,'”'|'’'|'」'|'』') {
+            if let Some(pos)=stack.iter().rposition(|&c| c==ch) { stack.truncate(pos); }
+            i+=clen;
+            continue;
+        }
+        if ch=='"' {
+            if let Some(pos)=stack.iter().rposition(|&c| c=='"') { stack.truncate(pos); }
+            else { stack.push('"'); }
+            i+=1;
+            continue;
+        }
+        if ch=='\'' {
+            let prev_alnum=s[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+            let next_alnum=s[i+1..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+            if stack.last()==Some(&'\'') {
+                if !next_alnum { stack.pop(); }
+                i+=1;
+                continue;
+            }
+            if !prev_alnum {
+                let has_close=s[i+1..].match_indices('\'').any(|(off,_)| {
+                    s[i+1+off+1..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
+                });
+                if has_close {
+                    stack.push('\'');
+                    i+=1;
+                    continue;
+                }
+            }
+        }
+        if stack.is_empty() { plain[i..i+clen].fill(true); }
+        i+=clen;
+    }
+    plain
+}
+
+fn valid_cue(s:&str, m:regex::Match<'_>, plain:&[bool]) -> bool {
+    if !plain[m.start()] { return false; }
+    let bytes=m.as_str().as_bytes();
+    if !bytes[0].is_ascii_alphabetic() { return true; }
+    let left_ok=s[..m.start()].chars().next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c,'_'|'/'|'\\'));
+    let last=bytes[bytes.len()-1];
+    let right_ok=if last.is_ascii_alphabetic() {
+        s[m.end()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric() && c!='_')
+    } else if last==b'.' {
+        s[m.end()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
+    } else {
+        true
+    };
+    left_ok && right_ok
+}
+
 // These are leads, not instructions or proof of approval. Keep the direct hit,
 // and preserve qualifiers with the last two distinct revision lines.
-fn amendments(text:&str, excerpt:&str, matched:Option<&Preview>)->Vec<Preview>{
+fn amendments(text:&str, excerpt:&str, matched:Option<&Preview>,choice:bool)->Vec<Preview>{
     static CUE:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
-    let cue=CUE.get_or_init(||regex::Regex::new(r"(?i)(?:更正|改口|改成|改为|撤回|取消|作废|纠正|修正|最终决定|以此为准|补充说明|(?:^|[\s。；：，、.!,;:*-])(?:correction\b|corrected\b|update[.: ]|amended\b|retracted\b|withdrawn\b|revised\b|instead\b))").unwrap());
+    let cue=CUE.get_or_init(||regex::Regex::new(r"(?i)(?:更正|改口|改成|改为|撤回|取消|作废|纠正|修正|最终决定|以此为准|补充说明|correction|corrected|update[.: ：]|amended|retracted|withdrawn|revised|instead)").unwrap());
     let mut out=Vec::new();
     let mut fence=None;
     let mut prior="";
-    let mut lines=text.lines().enumerate().peekable();
+    let mut lines=text.trim_start_matches('\u{feff}').lines().enumerate().peekable();
+    if lines.peek().is_some_and(|(_,s)|s.trim()=="---") {
+        lines.next();
+        if !lines.by_ref().any(|(_,s)|s.trim()=="---"){return out;}
+    }
     while let Some((i,raw))=lines.next(){
         let s=raw.trim();
         let before=std::mem::replace(&mut prior,s);
-        if let Some(marker)=["---","~~~","```"].into_iter().find(|m|s.starts_with(m) && (*m!="---" || i==0 || fence==Some("---"))){
-            if fence.is_none(){fence=Some(marker);}else if fence==Some(marker){fence=None;}
+        if let Some(marker)=fence_marker(s,i,fence){
+            fence=if fence.is_none(){Some(marker)}else{None};
+            prior="";
             continue;
         }
-        if fence.is_some() || s.starts_with(['>','#']) || s.is_empty() || lines.peek().is_none() || excerpt.contains(s){continue;}
-        let Some(m)=cue.find(s) else {continue;};
-        if s[..m.start()].contains(['“','"','`']) {continue;}
+        if fence.is_some() || s.starts_with(['>','#']) || s.is_empty() || excerpt.contains(s) || !cue.is_match(s){continue;}
+        let plain=plain_mask(s);
+        let Some(m)=cue.find_iter(s).find(|&m| valid_cue(s,m,&plain)) else {continue;};
         let visible=window(s,m.start());
+        if !choice && lines.peek().is_none() && window(s,s.len()).trim_start_matches('…').contains(visible.trim_matches('…')){continue;}
         if matched.is_some_and(|p| p.line==i+1 && p.text==visible){continue;}
         let previous=(!before.is_empty() && before.chars().count()<=64 && !before.starts_with('>')).then(||before.to_string());
         if out.len()==2 {out.remove(0);}

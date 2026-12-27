@@ -96,7 +96,9 @@ fn ordinary_appends_use_relaxed_fast_path_and_durable_review_checkpoints() {
     let cfg_mark = fix_mark.cfg();
     let prev = make_event(&day_ts(1, "00:00:00"), REVIEW_DONE, "prior");
     append(&cfg_mark, &prev).unwrap();
-    let marked = mark_reviewed(&cfg_mark, "7d", Some("ops")).unwrap();
+    mark_reviewed(&cfg_mark, "7d", Some("ops")).unwrap();
+    assert_eq!(last_review_ts(&cfg_mark).unwrap().as_deref(), Some(prev.ts.as_str()));
+    let marked = mark_reviewed(&cfg_mark, "7d", None).unwrap();
     assert!(marked > prev.ts);
     assert_eq!(last_review_ts(&cfg_mark).unwrap().as_deref(), Some(marked.as_str()));
     assert_eq!(

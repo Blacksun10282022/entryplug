@@ -38,13 +38,19 @@ pub fn resolve(cfg:&Config,key:&str,expected:Option<&str>)->Result<serde_json::V
     if text.len()>2_097_152 || !active(&text){return Ok(unavailable);}
     let raw=text.replace("\r\n","\n");
     let sha=util::sha256_hex(raw.as_bytes());
+    let (fm,body,_)=shapes::split_frontmatter(&raw);
+    let field=|k:&str|fm.as_ref().map(|m|shapes::fm_str(m,k)).filter(|s|!s.is_empty());
     Ok(json!({"state":if expected.is_some_and(|v|v!=sha){"changed"}else{"active"},
-        "file":rel,"sha256_lf":sha,"text":shapes::split_frontmatter(&raw).1}))
+        "file":rel,"sha256_lf":sha,"text":body,"scope":field("scope"),"expires":field("expires"),"status":field("status")}))
 }
 
 fn classify(text:&str)->&'static str{
     let t=text.trim().to_ascii_lowercase();
     let has=|terms:&[&str]|terms.iter().any(|s|t.contains(s));
+    if has(&["不用记","不必记","无需记","按之前","和之前","跟之前","本次之后","本轮之后","这轮之后",
+        "不是以后","不要以后","不要一直","不是这个项目","不是本项目","不是每次","不用一直","并非","他说","她说","有人说","转述","引用","提到","原话","曾说",
+        "\"","‘","’","「","」","『","』","\u{60}","not always","never said","not from now","do not remember",
+        "don't remember","no need to remember","said ","says ","told me","as before"]) || t.matches('\'').count()>1 {return "clarify";}
     if has(&["下次","仅一次","以后照旧","这一次","?","？","如果","这次以后","这次之后","除非","但是","不要记","别记","假如","“","”","if ","unless ","after this"]){return "clarify";}
     let options=[
         ("turn",has(&["这次","本次","仅此","这一轮","这轮","这回","this time","this turn"])),

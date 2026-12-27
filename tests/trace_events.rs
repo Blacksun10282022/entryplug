@@ -2492,3 +2492,98 @@ fn directory_retirement_is_consistent_across_search_and_pointers(){
     assert_eq!(status["active"],0);
     assert!(!s.run(&["search","indigopine"]).contains("indigopine"));
 }
+
+#[test]
+fn approval_then_withdrawal_is_visible_without_an_unrelated_topic_or_peer_text(){
+    let s=Sandbox::new("revoke");
+    let path=s.rollout();
+    for (id,body) in [("a","Bluekestrel release plan"),("b","选 B，批准。"),("c","刚才不算，先撤回。"),("d","Amberotter retain local access")]{
+        append(&path,&[start(id),response(id,"user",body),response(&format!("{id}r"),"assistant","private-peer-answer")]);
+    }
+    s.sync();
+    for extra in [vec![],vec!["--blind"]]{
+        let mut args=vec!["catchup","--json","--topic","bluekestrel"];
+        args.extend(&extra);
+        let raw=s.run(&args);
+        let v:Value=serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["turns"][0]["message"]["text"],"刚才不算，先撤回。");
+        assert_eq!(v["turns"].as_array().unwrap().len(),3);
+        assert!(!raw.contains("Amberotter"));
+        if !extra.is_empty(){assert!(!raw.contains("private-peer-answer"));}
+    }
+    let packet=s.run(&["handoff","open","--topic","Bluekestrel","--focus","scope"]);
+    assert!(packet.contains("撤回") && packet.contains("context_note") && !packet.contains("private-peer-answer"));
+}
+
+#[test]
+fn a_final_reply_has_its_own_window_and_no_early_or_blind_visibility(){
+    let s=Sandbox::new("later");
+    let mut reply=response("reply","assistant","lateranswer");
+    reply["timestamp"]=json!("2026-12-12T10:11:00.000Z");
+    append(&s.rollout(),&[start("query"),response("q","user","Orchard early question"),reply]);
+    s.sync();
+    let start="2026-12-11";
+    let result=s.run(&["catchup","--json","--since",start,"--topic","Orchard"]);
+    assert!(result.contains("lateranswer") && result.contains("prompt_outside_window"));
+    assert!(!result.contains("early question"));
+    assert!(!s.run(&["catchup","--json","--before",start]).contains("lateranswer"));
+    assert!(!s.run(&["catchup","--json","--since",start,"--blind"]).contains("lateranswer"));
+}
+
+#[test]
+fn quoted_text_is_neither_approval_nor_an_automation_trigger(){
+    let s=Sandbox::new("quoted");
+    append(&s.rollout(),&[start("one"),response("q","user","> Quoted phrase"),response("a","assistant","Real reply")]);
+    s.sync();
+    assert_eq!(count(&s,"SELECT COUNT(*) FROM messages WHERE role='assistant' AND kind='final'"),1);
+    assert_eq!(count(&s,"SELECT COUNT(*) FROM messages WHERE role='user'"),0);
+    for phrase in ["他说\"以后照做\"","不用记，以后再说","按之前来","本次之后用英文","do not always use red"]{
+        assert!(s.run(&["memory","--classify",phrase]).contains("clarify"));
+    }
+}
+
+#[test]
+fn active_memory_and_readable_expiry_are_visible_together(){
+    {
+        let s=Sandbox::new("read-expiry");
+        let d=s.root.join("self/memory");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("old.md"),"---\nstatus: withdrawn\n---\ndiscontinuedidea").unwrap();
+        fs::write(d.join("live.md"),"---\nscope: project\nexpires: 2099-12-01\n---\nfreshidea").unwrap();
+        s.run(&["index"]);
+        assert!(!s.run(&["search","discontinuedidea"]).contains("old.md"));
+        assert!(!fs::read_to_string(s.root.join("index.md")).unwrap().contains("old.md"));
+        let data:Value=serde_json::from_str(&s.run(&["memory","--resolve","live.md"])).unwrap();
+        assert_eq!(data["expires"],"2099-12-01");
+        assert_eq!(data["scope"],"project");
+    }
+}
+
+#[test]
+fn recheck_pins_evidence_and_detects_a_reversal_or_incoming_amendment(){
+    let s=Sandbox::new("changes");
+    let dir=s.root.join("self/records");
+    fs::create_dir_all(&dir).unwrap();
+    let input=dir.join("original.md");
+    let original="---\nkind: decision\n---\n## Rule\nBirchgate can proceed.";
+    fs::write(&input,original).unwrap();
+    s.run(&["index"]);
+    let mut checks=json!({"context":"v","cases":[{"id":"a","query":"Birchgate","expect":"self/records/original.md","review_on":"2099-12-01"}]});
+    let check=|case:&Value,rc:i32|{
+        fs::write(s.root.join("checks.json"),case.to_string()).unwrap();
+        let out=s.command(&["review","--recheck","checks.json","--context","v"]).output().unwrap();
+        assert_eq!(out.status.code(),Some(rc));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["cases"][0].clone()
+    };
+    let first=check(&checks,1);
+    assert_eq!(first["evidence"],"unverified");
+    checks["cases"][0]["expect_sha256"]=first["evidence_sha256"].clone();
+    assert_eq!(check(&checks,0)["action"],"keep");
+    fs::write(&input,original.replace("can","cannot")).unwrap();
+    s.run(&["index"]);
+    assert_eq!(check(&checks,1)["evidence"],"changed");
+    fs::write(&input,original).unwrap();
+    fs::write(dir.join("followup.md"),"---\nkind: decision\namends: original.md\n---\n## Later\nFine print").unwrap();
+    s.run(&["index"]);
+    assert_eq!(check(&checks,1)["evidence"],"review status");
+}

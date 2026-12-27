@@ -323,17 +323,21 @@ pub fn run_contact(cfg: &Config, pilot_name: &str) -> i32 {
         }
     }
     let s1 = (s1_bad.is_empty(), if s1_bad.is_empty() { format!("{} manual(s) visible in {}", cfg.tools.len(), sdir) } else { s1_bad.join("; ") });
-    let probe = cfg.tools.iter().find_map(|t| fs::read_dir(t.dir.join("dict")).ok()?.flatten().find_map(|e| {
-        let title = shapes::fm_str(&shapes::split_frontmatter(&fs::read_to_string(e.path()).ok()?).0?, "title");
-        tokenize::has_cjk(&title).then_some(title)
-    })).unwrap_or_else(|| "a".into());
+    // Exercise the installed index, including projects with no ASCII text.
+    // Keep the token local and out of the contact report.
+    let probe=crate::store::open_ro(&cfg.index_path()).ok().and_then(|db| {
+        let mut stmt=db.prepare("SELECT c.excerpt FROM chunks c JOIN files f ON c.file=f.file WHERE f.area IN ('manual','dict','record','playbook','material') ORDER BY c.rowid LIMIT 64").ok()?;
+        let rows=stmt.query_map([],|r|r.get::<_,String>(0)).ok()?;
+        let token=rows.flatten().find_map(|text|tokenize::tokenize_text(&text).split_whitespace().find(|t|(2..=32).contains(&t.chars().count())).map(String::from));
+        token
+    }).unwrap_or_else(||"a".into());
     let mcp_in = format!("{}\n{}\n", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query": probe, "scope":"all","k":3}}}));
     let s2 = match spawn_io(&bin, &["--root", &root_s, "mcp"], &cfg.root, &mcp_in, &[], &[]) {
         Ok((0, out, _)) => {
             let text = out.lines().nth(1).and_then(|l| serde_json::from_str::<Value>(l).ok()).and_then(|v| v.pointer("/result/content/0/text").and_then(|x| x.as_str()).map(String::from)).unwrap_or_default();
             let ok = text.contains("showing ") && !text.contains("showing 0/0");
-            (ok, if ok { format!("MCP search answers, probe '{}' hit", probe) } else { format!("MCP returned 0 for '{}'", probe) })
+            (ok, if ok { String::from("MCP search answers, probe hit") } else { String::from("MCP probe could not confirm a hit") })
         }
         Ok((c, _, e)) => (false, format!("MCP exited {}: {}", c, e.trim())),
         Err(e) => (false, format!("MCP spawn failed: {}", e)),

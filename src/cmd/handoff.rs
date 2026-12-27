@@ -39,6 +39,26 @@ fn context(cfg:&Config,artifact:&str)->Result<Value,String>{
 
 fn digest(v:&Value)->String {sha256_hex(v.to_string().as_bytes())}
 
+const SHORT_CONTEXT_NOTE:&str="Preceding context may be omitted; verify context before treating a short answer or missing context as authorization.";
+
+// Strip peer fields for blind review. Mark short answers strictly from owner text.
+fn blind_turns(turns:&Value)->(Value,bool){
+    let mut out=Vec::new();
+    let mut has_short=false;
+    for item in turns.as_array().into_iter().flatten(){
+        let mut msg=item["message"].clone();
+        let short=msg["kind"]=="annotation"
+            || msg["text"].as_str().unwrap_or("").trim().chars().count()<=24
+            || item["topic_match"]=="preceding owner message";
+        if short{
+            msg["context_note"]=json!(SHORT_CONTEXT_NOTE);
+            has_short=true;
+        }
+        out.push(msg);
+    }
+    (Value::Array(out),has_short)
+}
+
 fn open(cfg:&Config,args:&[String])->Result<Value,String>{
     let mut query=json!({"full":true});
     let mut focus="";
@@ -56,16 +76,17 @@ fn open(cfg:&Config,args:&[String])->Result<Value,String>{
     if let Some(s)=query["since"].as_str(){query["since"]=super::catchup::bound(s,true)?.into();}
     // Bind both reads to the same IDs and content. Do not write any transcript copy.
     let full=super::catchup::filtered(cfg,&query,true)?;
-    let mut blind=full["turns"].clone();
-    for turn in blind.as_array_mut().unwrap(){*turn=turn["message"].take();}
+    let (blind,has_short)=blind_turns(&full["turns"]);
     if blind.as_array().unwrap().is_empty(){return Err("no matching evidence".into());}
     let ctx=context(cfg,artifact)?;
     let brief=json!({"context":ctx,"query":query,"focus":focus,"evidence":digest(&full),"opened":chrono::Utc::now().to_rfc3339()});
     let ticket=digest(&brief);
     let target=path(cfg,&ticket,"brief")?;
     runtime::publish_if(&target,brief.to_string().as_bytes(),false,||Ok(())).map_err(|_|"cannot publish brief")?;
-    Ok(json!({"ticket":ticket,"focus":focus,"context":ctx,"owner_turns":blind,
-        "next":"Give the receiver only this brief in a fresh context. Set ENTRYPLUG_BLIND_TICKET to this ticket in that process. Pipe its independent judgment to plug handoff compare TICKET."}))
+    let mut out=json!({"ticket":ticket,"focus":focus,"context":ctx,"owner_turns":blind,
+        "next":"Give the receiver only this brief in a fresh context. Set ENTRYPLUG_BLIND_TICKET to this ticket in that process. Pipe its independent judgment to plug handoff compare TICKET."});
+    if has_short{out["context_note"]=json!(SHORT_CONTEXT_NOTE);}
+    Ok(out)
 }
 
 fn verified(cfg:&Config,ticket:&str)->Result<(Value,Value),String>{
@@ -87,11 +108,12 @@ pub fn bound()->Option<String>{
 
 // The receiver's process may only read its own brief. Other clients are unaffected.
 pub fn brief(cfg:&Config,ticket:&str)->Result<Value,String>{
-    let (brief,mut full)=verified(cfg,ticket)?;
+    let (brief,full)=verified(cfg,ticket)?;
     if path(cfg,ticket,"seal")?.exists(){return Err("review already sealed".into());}
-    let mut blind=full["turns"].take();
-    for t in blind.as_array_mut().unwrap(){*t=t["message"].take();}
-    Ok(json!({"owner_turns":blind,"focus":brief["focus"],"context":brief["context"],"ticket":ticket}))
+    let (blind,has_short)=blind_turns(&full["turns"]);
+    let mut out=json!({"owner_turns":blind,"focus":brief["focus"],"context":brief["context"],"ticket":ticket});
+    if has_short{out["context_note"]=json!(SHORT_CONTEXT_NOTE);}
+    Ok(out)
 }
 
 fn compare(cfg:&Config,ticket:&str)->Result<Value,String>{
@@ -101,12 +123,27 @@ fn compare(cfg:&Config,ticket:&str)->Result<Value,String>{
     // A reviewer may take minutes to write. Read the project only after stdin closes.
     let fresh=crate::config::load(&cfg.root)?;
     let (brief,full)=verified(&fresh,ticket)?;
+    let brief_path=path(&fresh,ticket,"brief")?;
+    let seal_path=path(&fresh,ticket,"seal")?;
+    let archive=fresh.readable_archive()?;
+    if path(cfg,ticket,"seal").is_ok_and(|p|p!=seal_path && p.exists()){
+        return Err("already reviewed or seal unavailable".into());
+    }
     let seal=json!({"ticket":ticket,"sha256":sha256_hex(verdict.trim().as_bytes()),"sealed":chrono::Utc::now().to_rfc3339()});
-    runtime::publish_if(&path(cfg,ticket,"seal")?,seal.to_string().as_bytes(),false,||Ok(()))
+    let seal_bytes=seal.to_string();
+    runtime::publish_if(&seal_path,seal_bytes.as_bytes(),false,||Ok(()))
         .map_err(|_|"already reviewed or seal unavailable")?;
     // Check once more before revealing. A change invalidates the attempt.
     let current=crate::config::load(&cfg.root)?;
-    verified(&current,ticket)?;
+    let (current_brief,current_full)=verified(&current,ticket)?;
+    let current_seal=path(&current,ticket,"seal")?;
+    if path(&current,ticket,"brief")?!=brief_path || current_seal!=seal_path
+        || current.readable_archive()?!=archive
+        || current_brief!=brief || current_full!=full
+        || fs::read(&current_seal).ok().as_deref()!=Some(seal_bytes.as_bytes())
+    {
+        return Err("evidence or project changed, start again".into());
+    }
     Ok(json!({"focus":brief["focus"],"receipt":seal,"peer_evidence":full,
         "next":"Compare by source. Record agreements, disagreements and the observation that would change your view."}))
 }

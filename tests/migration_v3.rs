@@ -281,6 +281,8 @@ fn later_amendments_need_no_repeated_keyword_and_are_not_automatically_choices()
     let choices=hits("original");
     let choice=choices.iter().find(|r|r["id"].as_str().unwrap().ends_with("#choice")).unwrap();
     assert!(choice["document_end"].is_null());
+    assert_eq!(choice["amendments"][0]["text"],"All approvals withdrawn.");
+    assert_eq!(choice["amendments"][0]["line"],10);
     for q in ["emptybody","calibration"] {
         let rows=hits(q);
         assert!(!rows.is_empty());

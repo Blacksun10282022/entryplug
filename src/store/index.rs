@@ -420,6 +420,9 @@ fn write_index_md(cfg: &Config, con: &Connection) -> Result<(), String> {
     };
     let mut st = con.prepare("SELECT f.area, f.file, COALESCE(c.title, f.doc), COALESCE(c.kind, f.area) FROM files f LEFT JOIN chunks c ON c.file = f.file AND c.rowid = (SELECT MIN(rowid) FROM chunks WHERE file = f.file) WHERE f.area IN ('dict','playbook','manual','memory') AND COALESCE(c.kind,'') NOT IN ('memory:retired','memory:archived','memory:candidate','memory:pending') ORDER BY f.area, f.file").map_err(|e| e.to_string())?;
     let rows: Vec<(String, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let rows: Vec<_>=rows.into_iter().filter(|(area,file,_,_)|area!="memory" ||
+        (plain_path(&cfg.root,file) && !cfg.is_excluded(file) &&
+         fs::read_to_string(cfg.root.join(file)).is_ok_and(|s|crate::cmd::memory::active(&s)))).collect();
     if !rows.is_empty() {
         push("## Knowledge & Equipment".into(), true);
         let mut remaining=rows.len();

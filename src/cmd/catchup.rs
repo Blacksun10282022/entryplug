@@ -42,6 +42,19 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
     filtered(cfg,a,false)
 }
 
+// A contextual match is a lead, never an inferred decision. Unrelated
+// short prompts must not transfer the subject of an earlier conversation.
+fn continuation(raw:&str)->bool{
+    let text=raw.trim().trim_matches(|ch:char|ch.is_ascii_punctuation() || "。！？，、；".contains(ch)).trim();
+    if text.is_empty() || text.chars().count()>48{return false;}
+    let t=text.to_ascii_lowercase();
+    let word=t.split(|ch:char| !ch.is_ascii_alphanumeric()).next().unwrap_or("");
+    matches!(word,"a"|"b"|"c"|"d"|"ok"|"okay"|"yes"|"no"|"stop"|"cancel"|"withdraw"|"retract"|"approved"|"approve"|"revoke"|"wait"|"undo"|"proceed"|"hold")
+        || ["go ahead","do it","don't","do not","never mind","scratch that"].iter().any(|s|t.starts_with(s))
+        || ["刚才不算","追加","补充","更正","改口","刚才那条","先撤回","以这个为准","我改主意","同意","就按","批准","确认","选","允许","不行","别发","可以","就它","撤回","收回","取消","先停","先别","不要","不许","作废","改成","改为","算了","等一下"].iter().any(|s|t.starts_with(s))
+        || matches!(t.as_str(),"好"|"好的"|"行"|"是"|"对"|"不"|"继续"|"发吧"|"没问题"|"就这样")
+}
+
 pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,String>{
     if let Some(map)=a.as_object(){
         for (name,value) in map {
@@ -72,32 +85,111 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     let allowed=|v:&Value| !cfg.is_excluded(&format!("archive-v3/{}.md",v["id"].as_str().unwrap_or("")));
     let mut out=vec![];
     let err=|e:rusqlite::Error|e.to_string();
+    let allowed_id=|id:&str| !cfg.is_excluded(&format!("archive-v3/{id}.md"));
+    let has_win=!since.is_empty() || !before.is_empty();
+    let owner_only_scope=blind || owner_only;
+    let allow_assistant=!owner_only_scope && id.is_empty();
+    let allow_cross_day=allow_assistant && !since.is_empty();
+
     let has_stops=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='trace_interruptions')",
         [],|r|r.get::<_,bool>(0)).map_err(err)?;
-    let stmt=format!("{columns} WHERE at>=?5 AND (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2) AND (?3='' OR at<?3)
-        AND (?6='' OR instr(lower(body),?6)>0 OR (?8 AND (length(body)<=48 OR kind='annotation')) OR (?7 AND (id IN
-            (SELECT parent_id FROM messages WHERE at>=?5 AND (?3='' OR at<?3) AND role='assistant' AND kind='final' AND instr(lower(body),?6)>0))))
-        AND ((?4='' AND role='user') OR (?4<>'' AND id=?4)) ORDER BY at DESC,ordinal DESC,id DESC");
+    // Pre-3.0 archives can be read before their first sync, without the
+    // parent index. Use one pass over replies for those archives.
+    let reply_match=if allow_assistant && !topic.is_empty() &&
+        db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='reply_parent')",[],|r|r.get::<_,bool>(0)).map_err(err)?{
+        "EXISTS(SELECT 1 FROM messages r WHERE r.parent_id=messages.id AND r.role='assistant' AND r.kind='final'
+          AND r.at>=?5 AND (?3='' OR r.at<?3) AND (?9=0 OR r.at<>'') AND instr(lower(r.body),?6)>0)"
+    }else{
+        "id IN (SELECT parent_id FROM messages WHERE at>=?5 AND (?3='' OR at<?3) AND (?9=0 OR at<>'')
+          AND role='assistant' AND kind='final' AND instr(lower(body),?6)>0)"
+    };
+    let stmt=format!(
+        "{columns} WHERE at>=?5 AND (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2)
+         AND (?9=0 OR (at>'' AND trim(at)<>'' AND (?3='' OR at<?3)))
+         AND (
+             (?4<>'' AND id=?4 AND (?6='' OR instr(lower(body),?6)>0))
+             OR (?8 AND role='user' AND (
+                 ?6='' OR instr(lower(body),?6)>0 OR kind='annotation'
+                 OR length(trim(body,char(9,10,13,32)))<=48
+                 OR (?7 AND {reply_match})
+             ))
+             OR (?10 AND role='assistant' AND kind='final' AND parent_id<>'' AND EXISTS (
+                 SELECT 1 FROM messages p
+                 WHERE p.id=messages.parent_id AND p.pilot=messages.pilot AND p.session=messages.session
+                   AND p.role='user' AND p.at>'' AND trim(p.at)<>'' AND p.at<?5
+             ))
+         )
+         ORDER BY at DESC,ordinal DESC,id DESC"
+    );
     let mut q=db.prepare(&stmt).map_err(err)?;
-    let rows=q.query_map(params![pilot,session,before,id,since,topic,!blind && !owner_only && id.is_empty(),id.is_empty()],|r|Ok((read_row(r,full)?, topic.is_empty() || r.get::<_,String>(7)?.to_ascii_lowercase().contains(&topic)))).map_err(err)?;
-    for row in rows{
-        let (turn,direct)=row.map_err(err)?;
+    let rows=q.query_map(
+        params![&pilot,session,&before,id,&since,&topic,allow_assistant,id.is_empty(),has_win,allow_cross_day],
+        |r|Ok((read_row(r,full)?,r.get::<_,String>(7)?)),
+    ).map_err(err)?;
+    // Look back only through short choices in the same pilot and session.
+    // Excluded rows, automation, quotations and unrelated prompts end this chain.
+    let mut prior=db.prepare("SELECT id,at,role,kind,body FROM messages
+        WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND role IN ('user','quote','automation')
+        ORDER BY ordinal DESC LIMIT 4").map_err(err)?;
+    let mut seen=std::collections::HashSet::new();
+    // Most requests finish in a few rows. Only scan for candidate sessions
+    // when a sparse topic would otherwise force thousands of chain lookups.
+    let mut topic_sessions=std::collections::HashSet::new();
+    for (scanned,row) in rows.enumerate(){
+        if scanned==24 && !topic.is_empty() && id.is_empty(){
+            let mut sq=db.prepare(
+                "SELECT DISTINCT pilot,session FROM messages
+                 WHERE (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2)
+                   AND (?5=0 OR (at>'' AND trim(at)<>'' AND (?3='' OR at<?3)))
+                   AND instr(lower(body),?4)>0
+                   AND (role='user' OR (?6 AND (role='quote' OR (role='assistant' AND kind='final'))))"
+            ).map_err(err)?;
+            let srows=sq.query_map(params![&pilot,session,&before,&topic,has_win,!owner_only_scope],|r|{
+                Ok(format!("{}\0{}",r.get::<_,String>(0)?,r.get::<_,String>(1)?))
+            }).map_err(err)?;
+            for sr in srows{topic_sessions.insert(sr.map_err(err)?);}
+            if topic_sessions.is_empty(){break;}
+        }
+        let (turn,body)=row.map_err(err)?;
         if !allowed(&turn){continue;}
         let (p,t,n,key)=(&turn["pilot"],&turn["session"],&turn["ordinal"],&turn["id"]);
+        let mut direct=topic.is_empty() || body.to_ascii_lowercase().contains(&topic);
+        let mut item=json!({});
+        if !topic_sessions.is_empty() && !topic_sessions.contains(&format!("{}\0{}",p.as_str().unwrap(),t.as_str().unwrap())){continue;}
+        if turn["role"]=="assistant" && id.is_empty(){
+            let parent=turn["parent_id"].as_str().unwrap_or("");
+            if !allowed_id(parent) || !seen.insert(parent.to_owned()){continue;}
+            if !direct && !db.query_row("SELECT instr(lower(body),?)>0 FROM messages WHERE id=?",
+                params![topic,parent],|r|r.get::<_,bool>(0)).map_err(err)?{continue;}
+            item["prompt_outside_window"]=json!(true);
+            item["window_note"]=json!("Earlier prompt omitted; only the final reply was in this window.");
+        }
         let adjacent=|where_sql:&str|->Result<Option<Value>,String>{
-            let sql=format!("{columns} WHERE pilot=?1 AND session=?2 AND at>=?6 AND (?5='' OR at<?5) AND {where_sql} LIMIT 1");
+            let sql=format!("{columns} WHERE pilot=?1 AND session=?2 AND at>=?6 AND ((?5='' AND ?6='') OR at<>'') AND (?5='' OR at<?5) AND {where_sql} LIMIT 1");
             let row=db.query_row(&sql,params![p.as_str(),t.as_str(),n.as_i64(),key.as_str(),before,since],|r|read_row(r,full)).optional().map_err(err)?;
             Ok(match row {Some(v) if allowed(&v)=>Some(v),_=>None})
         };
-        // A short reversal may omit the topic entirely. Bind only to
-        // visible owner text, never to an assistant-only keyword in a blind run.
-        let mut direct=direct;
-        let mut item=json!({});
-        if !direct && (turn["kind"]=="annotation" || turn["text"].as_str().is_some_and(|s|s.chars().count()<=48)){
-            if let Some(owner)=adjacent("ordinal<?3 AND id<>?4 AND role='user' ORDER BY ordinal DESC")?{
-                direct=db.query_row("SELECT instr(lower(body),?1)>0 FROM messages WHERE id=?2",params![topic,owner["id"].as_str()],|r|r.get::<_,bool>(0)).map_err(err)?;
-                if direct {item["topic_match"]=json!("preceding owner message");}
+        let short=turn["role"]=="user" && (turn["kind"]=="annotation" || body.trim().chars().count()<=48);
+        let followup=short && (turn["kind"]=="annotation" || continuation(&body));
+        if followup && !direct && id.is_empty(){
+            let mut candidates=prior.query(params![p.as_str(),t.as_str(),n.as_i64()]).map_err(err)?;
+            while let Some(r)=candidates.next().map_err(err)?{
+                let get=|i:usize|r.get::<_,String>(i).map_err(err);
+                let (prev,stamp,text)=(get(0)?,get(1)?,get(4)?);
+                if get(2)?!="user" || !allowed_id(&prev) ||
+                    (has_win && stamp.is_empty()) || (!before.is_empty() && stamp>=before) ||
+                    (turn["kind"]=="annotation" && turn["parent_id"]!=prev){break;}
+                if text.to_ascii_lowercase().contains(&topic){
+                    direct=true;
+                    item["topic_match"]=json!("preceding owner message");
+                    if stamp<since {item["context_outside_window"]=json!(true);}
+                    break;
+                }
+                if get(3)?=="annotation" || !continuation(&text){break;}
             }
+        }
+        if short && (blind || owner_only || item["context_outside_window"]==true){
+            item["context_note"]=json!("Preceding context may be omitted. A short answer alone is not authorization.");
         }
         if (blind || owner_only) && !direct {continue;}
         if !blind && turn["role"]=="user" {
@@ -106,14 +198,14 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
                 ORDER BY (kind='final') DESC,ordinal DESC")?;
             item["reply_status"]=reply.as_ref().map_or(json!("unknown"),|r|r["status"].clone());
             if reply.is_none() && has_stops && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM trace_interruptions WHERE parent_id=?1 AND at>=?3 AND (?2='' OR at<?2))",
+                "SELECT EXISTS(SELECT 1 FROM trace_interruptions WHERE parent_id=?1 AND at>=?3 AND ((?2='' AND ?3='') OR at<>'') AND (?2='' OR at<?2))",
                 params![key.as_str(),before,since],|r|r.get::<_,bool>(0)).map_err(err)? {
                 item["reply_status"]=json!("interrupted");
             }
             item["reply"]=json!(reply.filter(|r|r["kind"]=="final"));
             // A short choice is uninterpretable on its own. Preserve the immediate prior
             // question as context, never infer that it was accepted or that it was owner text.
-            if turn["kind"]=="annotation" || turn["text"].as_str().unwrap_or("").chars().count()<=24 {
+            if short && (topic.is_empty() || followup) {
                 item["preceding_context"]=json!(adjacent("ordinal<?3 AND id<>?4 AND (role='quote' OR (role='assistant' AND kind='final') OR role='user') ORDER BY ordinal DESC")?);
             }
             if !direct {
@@ -154,6 +246,9 @@ pub fn run(cfg:&Config,args:&[String])->i32{
                     let row=&item[key];if row.is_null(){continue;}
                     let s=|k:&str|row[k].as_str().unwrap_or("");
                     println!("{} · {} · {} · {} [{}]  {}\n{}",s("at"),s("pilot"),s("role"),s("kind"),s("status"),s("id"),s("text"));
+                }
+                for key in ["window_note","context_note"]{
+                    if let Some(note)=item[key].as_str(){println!("[{note}]");}
                 }
                 if v["blind"]!=true && item["message"]["role"]=="user" && item["reply"].is_null(){
                     println!("[no verified final reply · {}]",item["reply_status"].as_str().unwrap_or("unknown"));

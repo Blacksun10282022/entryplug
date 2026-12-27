@@ -219,6 +219,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     let mode = if fallback.is_some() { "lexical" } else { &opts.mode };
     let mut lists = Vec::new();
     let mut displaced=None;
+    let mut more_record=None;
     for (i, raw_q) in opts.queries.iter().enumerate() {
         if mode == "vector" { lists.push(std::mem::take(&mut dense[i])); continue; }
         let mut hits = Vec::new();
@@ -236,7 +237,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
         }
         if mode == "hybrid" { hits = vectors::fuse(raw_q, hits, std::mem::take(&mut dense[i])); }
         // Always apply the original visibility, date, tool and retirement filters.
-        // For a bare identifier buried under progress notes, protect one slot only.
+        // For a bare identifier buried under progress notes, protect one slot per pass.
         if matches!(opts.scope.as_str(),"tools"|"tools,logs"|"all") && opts.kind.is_none() && !opts.history {
             let intent=evidence::decision_subject(raw_q);
             let crowded=opts.queries.len()==1 && k>=4 && hits.len()>=k && raw_q.split_whitespace().count()==1
@@ -248,9 +249,16 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
                     let mut records=run_single_db(&access,con,&fts_and(&expr),&filter,false,lim)?;
                     records.sort_by_key(|r|r.chosen.trim().is_empty());
                     if intent.is_some() { records.extend(hits); hits=records; }
-                    else if let Some(best)=records.into_iter().next(){
-                        if hits.iter().take(k).map(|r|&r.doc).collect::<HashSet<_>>().len()==k {
-                            displaced=Some(hits[k-1].doc.clone());hits.insert(k-1,best);
+                    else {
+                        let mut records=records.into_iter();
+                        if let Some(best)=records.next(){
+                            if hits.iter().take(k).map(|r|&r.doc).collect::<HashSet<_>>().len()==k {
+                                displaced=Some(hits[k-1].doc.clone());hits.insert(k-1,best);
+                                if let Some(next)=records.find(|r| !hits[..k].iter().any(|h|h.doc==r.doc) && Some(r.doc.as_str())!=displaced.as_deref()){
+                                    more_record=Some(next.doc.clone());
+                                    if !hits.iter().any(|h|h.doc==next.doc) { hits.push(next); }
+                                }
+                            }
                         }
                     }
                 }
@@ -288,9 +296,16 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     if more {
         let anchor=opts.date_to.as_deref().and_then(crate::domain::shapes::parse_day).unwrap_or_else(||chrono::Local::now().date_naive());
         let held=displaced.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
+        let extra=more_record.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
         merged=evidence::additional(additional,anchor,k);
         if let Some(row)=held{
             merged.retain(|t|t.1.doc!=row.1.doc);merged.insert(0,row);merged.truncate(k);
+        }
+        if let Some(row)=extra{
+            if !merged.iter().any(|t|t.1.doc==row.1.doc){
+                if merged.len()==k { merged.pop(); }
+                merged.push(row);
+            }
         }
     }
     let mut endings=HashSet::new();
