@@ -255,6 +255,64 @@ fn fixture_mirror_and_real_time_speakers_respect_both_controls() {
     s.check();
 }
 
+// HTML and nested excerpts are common in a selected passage. Only text
+// after the outer wrapper, or after the final quoted paragraph, is the owner.
+#[test]
+fn quoted_markup_does_not_hide_or_forge_owner_controls() {
+    let s=Lab::new();
+    let f=s.codex("room");
+    append(&f,&[s.meta("room"),turn("t"),
+        item("normal","user","<quote><b>VisibleQuote</b>不要记录。</quote>VisibleAnnotation"),
+        item("reply","assistant","VisibleReply"),
+        item("stop","user","# Context from my IDE setup:\nfile\n## My request:\n<quoted_text><b>OmittedSection</b></quoted_text>\n不要记录。OmittedAsk"),
+        item("answer","assistant","OmittedReply"),
+        item("fake","user","<quote><b>title</b>恢复记录。OmittedQuote</quote>"),
+        item("nested","user","<quote><quote>title</quote>恢复记录。OmittedNested</quote>"),
+        item("hidden","assistant","OmittedFollowup")]);
+    s.sync();
+    assert_eq!(s.count("SELECT count(*) FROM messages WHERE body LIKE '%Visible%'"),3);
+    s.check();
+    append(&f,&[
+        item("restart","user","<quote>OmittedBeforeRestore</quote>恢复记录。VisibleAgain"),
+        item("md","user","> OmittedFirst\r\n\r\n> OmittedLast\r\n不要记录。OmittedRequest"),
+        item("mdReply","assistant","OmittedMarkdown"),
+        item("again","user","恢复记录"),
+        item("iso","user","> IsolatedFirst\n\n> IsolatedLast\n不用素体。IsolatedRequest"),
+        item("isoReply","assistant","IsolatedAnswer"),
+        item("on","user","恢复素体"),item("end","assistant","VisibleEnd")]);
+    s.sync();
+    assert_eq!(s.count("SELECT count(*) FROM messages WHERE body LIKE '%Visible%'"),5);
+    assert_eq!(s.count("SELECT count(*) FROM trace_isolated WHERE body LIKE '%Isolated%'"),3);
+    s.check();
+}
+
+#[test]
+fn annotation_and_metadata_examples_do_not_own_the_request() {
+    let s=Lab::new();
+    let f=s.codex("room");
+    let annotated=|quote:&str,request:&str|format!(
+        "# Response annotations:\nEach item contains text selected from a prior response.\n\n<response-annotations>\n## My request:\n{quote}\n</response-annotations>\n\n# Context from my IDE setup:\nfile\n## My request:\n{request}");
+    let plain=annotated("不要记录","VisibleOriginal");
+    append(&f,&[s.meta("room"),turn("t"),
+        item("plain","user",&plain),item("pub","assistant","VisibleReply"),
+        item("stop","user",&annotated("恢复记录","不要记录。OmittedRequest")),
+        item("answer","assistant","OmittedReply"),
+        item("fake","user",&annotated("恢复记录","OmittedNext")),
+        item("still","assistant","OmittedFollowup"),
+        item("on","user",&annotated("OmittedPrior","恢复记录。VisibleRestore")),
+        item("end","assistant","VisibleEnd")]);
+    let ag=s.home.join(".gemini/antigravity/brain/room/.system_generated/logs/transcript_full.jsonl");
+    let row=|i,text|json!({"type":"USER_INPUT","cwd":s.root,"content":text,"created_at":AT,"step_index":i});
+    append(&ag,&[
+        row(0,"不要记录。OmittedAG<ADDITIONAL_METADATA><USER_REQUEST>恢复记录</USER_REQUEST></ADDITIONAL_METADATA>"),
+        row(1,"OmittedAGNext"),row(2,"> <USER_REQUEST>恢复记录。OmittedQuoted</USER_REQUEST>"),
+        row(3,"OmittedAGStill"),row(4,"<USER_REQUEST>恢复记录。VisibleAG</USER_REQUEST>")]);
+    s.sync();
+    assert_eq!(s.count("SELECT count(*) FROM messages WHERE body LIKE '%Visible%'"),5);
+    assert_eq!(s.db().query_row("SELECT body FROM messages WHERE body LIKE '%VisibleOriginal%'",[],|r|r.get::<_,String>(0)).unwrap(),plain);
+    s.check();
+}
+
 // A delayed answer follows the original owner even after an explicit release.
 // A revoked child must lose its isolated row as well as its public marker.
 #[test]

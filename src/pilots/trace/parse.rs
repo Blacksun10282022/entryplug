@@ -71,14 +71,61 @@ fn harness(text:&str)->bool {
         "<available-deferred-tools","<skills_instructions","<permissions instructions","<turn_aborted","<tool_result","<system_message",
         "[SYSTEM NOTIFICATION","Stop hook feedback","[Request interrupted by user","This session is being continued from a previous conversation"])
 }
+// Return a complete leading excerpt and the text still outside it. Markup
+// inside the selection must never be able to turn a quote into a command.
+fn envelope<'a>(s:&'a str,names:&[&str])->Option<(&'a str,&'a str)> {
+    let (head,body)=s.strip_prefix('<')?.split_once('>')?;
+    let name=head.split_whitespace().next()?;
+    if !names.contains(&name){return None}
+    let open=format!("<{name}");
+    let close=format!("</{name}>");
+    let mut depth=1;
+    for (i,_) in body.match_indices('<') {
+        if let Some(rest)=body[i..].strip_prefix(&close) {
+            depth-=1;
+            if depth==0 {return Some((&body[..i],rest))}
+        } else if body[i..].strip_prefix(&open).is_some_and(|r|r.starts_with(['>',' ','\t','\r','\n'])) {
+            depth+=1;
+        }
+    }
+    // An unterminated wrapper does not prove that any of its text is outside.
+    Some((s,""))
+}
+fn excerpt(s:&str)->Option<(&str,&str)> {
+    if s.starts_with("> ") || s.starts_with('>') && s.contains('\n') {
+        let end=s.split_inclusive('\n').take_while(|l|l.trim().is_empty() || l.trim_start().starts_with('>')).map(str::len).sum();
+        return Some((s[..end].trim_end(),&s[end..]))
+    }
+    envelope(s,&["quote","quoted_text","quoted_message","selected_text","user_selection","pasted_content"])
+}
+fn agy_request(s:&str)->&str {
+    let raw=s.trim_start().trim_start_matches('\u{feff}').trim_start();
+    if let Some((body,_))=envelope(raw,&["USER_REQUEST"]) {
+        if body!=raw {return body.trim()}
+    }
+    raw.split_once("<ADDITIONAL_METADATA>").map_or(raw,|(before,_)|before)
+}
+const ANNOTATIONS:&str="# Response annotations:";
+fn request_body(mut s:&str)->Option<&str> {
+    loop {
+        if let Some(markup)=s.strip_prefix(ANNOTATIONS) {
+            // Some clients describe the annotations before the XML block.
+            let start=markup.find("<response-annotations")?;
+            let (_,tail)=envelope(&markup[start..],&["response-annotations"])?;
+            s=tail.trim_start();
+            continue
+        }
+        if let Some(body)=["## My request for Codex:","## My request:","# My request:"].iter().find_map(|h|s.strip_prefix(h)) {
+            return Some(body)
+        }
+        s=s.split_once('\n')?.1;
+    }
+}
 fn prompt(text:&str,job:bool)->Vec<Piece>{
     fn clean(s:&str)->&str {s.trim().trim_start_matches('\u{feff}').trim()}
     let mut s=clean(text);
-    while starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:"]) {
-        let Some(body)=s.match_indices('\n').find_map(|(i,_)|{
-            ["## My request for Codex:","## My request:","# My request:"].iter()
-                .find_map(|h|s[i+1..].strip_prefix(h))
-        }) else {return vec![("quote","quote",s.into())]};
+    while starts(s,&["# Files mentioned by the user:","# Context from my IDE setup:",ANNOTATIONS]) {
+        let Some(body)=request_body(s) else {return vec![("quote","quote",s.into())]};
         s=clean(body);
     }
     if harness(s) {return vec![]}
@@ -102,20 +149,31 @@ fn prompt(text:&str,job:bool)->Vec<Piece>{
         if out.is_empty() {out.push(("quote","quote",q.into()))}
         return out
     }
-    if starts(s,&["<quoted_text>","<quote>","<quoted_message>","<selected_text>","<user_selection>","<pasted_content "]){
-        if let Some((q,a))=s.split_once("</").and_then(|(q,a)|a.split_once('>').map(|(_,a)|(q,a))){
-            return vec![("quote","quote",q.split_once('>').map_or(q,|(_,q)|q).into()),("user","annotation",a.trim().into())]
-        }
-        return vec![("quote","quote",s.into())]
+    let markdown=s.starts_with('>');
+    let mut quoted=Vec::new();
+    while let Some((q,rest))=excerpt(s) {
+        quoted.push(q);
+        s=clean(rest);
     }
-    if s.starts_with("> ") {
-        let mut quoted=Vec::new();
-        let mut lines=s.lines().peekable();
-        while let Some(line)=lines.next_if(|line|line.starts_with('>')) {quoted.push(line)}
-        return vec![("quote","quote",quoted.join("\n")),("user","annotation",lines.collect::<Vec<_>>().join("\n").trim().into())]
+    if !quoted.is_empty() {
+        if markdown {
+            // Keep CRLF and LF mirrors equivalent, as for the original line parser.
+            return vec![("quote","quote",quoted.join("\n").replace("\r\n","\n")),("user","annotation",s.replace("\r\n","\n"))]
+        }
+        return vec![("quote","quote",quoted.join("\n")),("user","annotation",s.into())]
     }
     vec![("user","prompt",s.into())]
 }
+
+pub(crate) fn owner_prompt(text:&str)->Option<String> {
+    let text=text.trim_start().trim_start_matches('\u{feff}').trim_start();
+    let text=if text.starts_with("<USER_REQUEST>"){agy_request(text)}else{text};
+    prompt(text,false).into_iter().find_map(|(role,_,s)|(role=="user" && !s.trim().is_empty()).then_some(s))
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/trace_owner.rs"]
+mod owner_tests;
 
 pub(super) fn status(s:&str)->&'static str {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -145,8 +203,7 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
             let role=match ty {"USER_INPUT"=>"user","PLANNER_RESPONSE"=>"assistant",_=>return Ok(())};
             let mut t=content(&v["content"],role=="user");
             if role=="user"{
-                if let Some(req)=tag(&t,"USER_REQUEST") {t=req.into()}
-                else if let Some((before,_))=t.split_once("<ADDITIONAL_METADATA>") {t=before.into()}
+                t=agy_request(&t).into();
                 job|=!matches!(field(v,"source"),""|"USER_EXPLICIT"|"USER");
             }
             let tool=v["tool_calls"].as_array().is_some_and(|t|!t.is_empty());
@@ -198,7 +255,15 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
         return a.finish_turn(pilot,c,&c.turn,"interrupted",&at)
     }
     if text.trim().is_empty() {return Ok(())}
-    let mut pieces=if who=="user" {prompt(&text,job)} else {
+    let mut pieces=if who=="user" {
+        let mut parts=prompt(&text,job);
+        // Keep the original annotated message and its identity for ordinary
+        // requests. A control, especially a release, must exclude its excerpts.
+        if let [("user","prompt",body)]=parts.as_mut_slice() {
+            if text.trim_start().starts_with(ANNOTATIONS) && !Mode::default().observe(body){*body=text.trim().into();}
+        }
+        parts
+    } else {
         let kind=match phase {"final_answer"|"finalAnswer"|"final"=>"final","commentary"|"progress"=>"progress",_=>"unknown"};
         vec![("assistant",kind,text)]
     };
