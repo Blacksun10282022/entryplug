@@ -144,6 +144,11 @@ fn response(id: &str, role: &str, body: &str) -> Value {
 fn count(s: &Sandbox, query: &str) -> usize {
     s.db().query_row(query, [], |r| r.get(0)).unwrap()
 }
+fn assert_messages_and_boundaries(s:&Sandbox,messages:usize,boundaries:usize) {
+    assert_eq!(count(s,"SELECT count(*) FROM messages WHERE kind<>'scope_break'"),messages);
+    assert_eq!(count(s,"SELECT count(*) FROM messages WHERE kind='scope_break'"),boundaries);
+    assert_eq!(count(s,"SELECT count(*) FROM messages WHERE kind='scope_break' AND role='automation' AND body=''"),boundaries);
+}
 
 #[test]
 fn event_first_promotes_final_and_normalizes_wrappers_across_processes() {
@@ -289,7 +294,7 @@ fn slug_collision_and_workspace_change_fail_closed_even_after_append() {
     s.sync();
     append(&f, &[reply("after-restart")]);
     s.sync();
-    assert_eq!(count(&s, "SELECT count(*) FROM messages"), 2);
+    assert_messages_and_boundaries(&s,2,1);
     assert_eq!(s.turns()[0]["message"]["text"], "owner");
     assert_eq!(s.turns()[0]["reply"]["text"], "trusted");
 }
@@ -457,6 +462,45 @@ fn agy_files(s: &Sandbox, id: &str, root: &Path) -> PathBuf {
         ],
     );
     path
+}
+
+#[test]
+fn claude_and_antigravity_switches_never_join_a_short_answer_to_a_previous_project() {
+    let s=Sandbox::new("scope-return");
+    let path=s.claude("Bluebell");
+    let row=|id:&str,role:&str,cwd:&Path,text:&str|json!({"type":role,"timestamp":TS,"uuid":id,
+        "sessionId":"Bluebell","cwd":cwd,"message":{"content":text,"stop_reason":"end_turn"}});
+    append(&path,&[row("1","user",&s.root,"Bluebell draft"),row("2","assistant",&s.root,"Publish?")]);
+    let agy=agy_files(&s,"Bluebell",&s.root);
+    let step=|i:u64,cwd:&Path,t:&str|json!({"type":"USER_INPUT","created_at":TS,"step_index":i,"cwd":cwd,"content":t});
+    s.sync();
+    append(&path,&[row("3","user",&s.home,"foreign plan"),row("4","assistant",&s.home,"Call now?")]);
+    append(&agy,&[step(2,&s.home,"foreign plan")]);
+    s.sync();
+    append(&path,&[row("5","user",&s.root,"yes")]);
+    append(&agy,&[step(3,&s.root,"yes")]);
+    for upgrade in [false,true] {
+        if upgrade {
+            // Model a pre-boundary archive. The replayed marker has a higher
+            // rowid than both prompts despite its earlier native ordinal.
+            s.db().execute_batch("DELETE FROM messages WHERE kind='scope_break';
+                UPDATE messages SET ordinal=3 WHERE body='yes';
+                UPDATE trace_sources SET cursor=json_remove(cursor,'$.scope_markers')").unwrap();
+        }
+        s.sync();
+        assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='yes'"),2);
+        assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body LIKE 'foreign%'"),0);
+        for args in [vec!["catchup","--topic","Bluebell","--json"],
+            vec!["catchup","--topic","Bluebell","--blind","--json"],
+            vec!["handoff","open","--topic","Bluebell","--focus","test"]] {
+            assert!(!s.run(&args).contains("\"yes\""));
+        }
+        for it in s.turns().as_array().unwrap() {
+            if it["message"]["text"]=="yes" {assert!(it["preceding_context"].is_null());}
+        }
+        assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE kind='scope_break' AND body=''"),2);
+        assert!(s.sync().contains("0 turns"));
+    }
 }
 
 #[test]
@@ -746,8 +790,9 @@ fn claude_mixed_workspaces_resume_at_proven_rows_and_keep_coverage() {
         user("returned",&s.root),assistant("back"),user("foreign-again",&other),
     ]);
     s.sync();
-    assert_eq!(count(&s,"SELECT count(*) FROM messages"),3);
-    assert_eq!(report()["checked_messages"],3);
+    assert_messages_and_boundaries(&s,3,2);
+    assert_eq!(report()["scope_breaks"],2);
+    assert_eq!(report()["checked_messages"],3+2);
     assert_eq!(report()["verified"],true);
     assert_eq!(count(&s,"SELECT count(*) FROM trace_sources"),1);
     append(&path,&[assistant("foreign-after-reopen")]);
@@ -769,8 +814,9 @@ fn claude_mixed_workspaces_resume_at_proven_rows_and_keep_coverage() {
     let logs:Value=serde_json::from_str(&s.run(&["search","answer","--scope","logs","--json"])).unwrap();
     assert_eq!(logs["rows"].as_array().unwrap().len(),1);
     assert!(!logs.to_string().contains(&orphan));
-    assert_eq!(count(&s,"SELECT count(*) FROM messages"),6);
-    assert_eq!(report()["checked_messages"],6);
+    assert_messages_and_boundaries(&s,6,2);
+    assert_eq!(report()["scope_breaks"],2);
+    assert_eq!(report()["checked_messages"],6+2);
     assert_eq!(report()["verified"],true);
     let turns=s.turns();
     assert_eq!(turns[0]["reply"]["text"],"answer");
@@ -796,7 +842,7 @@ fn claude_requires_fresh_workspace_evidence_after_a_foreign_prefix_or_session_ch
     append(&path,&[row("foreign-resumed","switches"),second,row("valid","another")]);
     s.sync();
     assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body LIKE 'foreign%'"),0);
-    assert_eq!(count(&s,"SELECT count(*) FROM messages"),3);
+    assert_messages_and_boundaries(&s,3,1);
     assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE session='another'"),2);
 }
 
@@ -812,7 +858,7 @@ fn claude_progress_can_revoke_a_project_before_an_implicit_message() {
     append(&path,&[json!({"type":"user","timestamp":TS,"message":{"content":"foreign"}}),local("b")]);
     s.sync();
     assert_eq!(count(&s,"SELECT count(*) FROM messages WHERE body='foreign'"),0);
-    assert_eq!(count(&s,"SELECT count(*) FROM messages"),2);
+    assert_messages_and_boundaries(&s,2,1);
 }
 
 #[test]
@@ -985,7 +1031,7 @@ fn antigravity_revokes_inherited_scope_even_for_mapped_conversations() {
         ]);
     }
     s.sync();
-    assert_eq!(count(&s, "SELECT COUNT(*) FROM messages"),12);
+    assert_messages_and_boundaries(&s,12,4);
     assert_eq!(count(&s, "SELECT COUNT(*) FROM messages WHERE body IN ('back','welcome','main','final')"),8);
     assert_eq!(count(&s, "SELECT COUNT(*) FROM messages WHERE body LIKE 'child%' OR body LIKE 'foreign%' OR body='stilloutside'"),0);
     s.run(&["index"]);

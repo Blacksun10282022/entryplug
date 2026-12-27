@@ -48,7 +48,9 @@ pub(super) fn leave(a:&mut Archive,c:&mut Cursor,locator:&str,turn:&str,at:&str)
     // A projection or an earlier copy of this rollout may predate a corrected
     // directory. Reassess its suffix and any prompt preceding a late first context.
     let prefix=locator.rsplit_once("#L").map(|(s,_)|format!("{s}#L"));
-    let pending=!c.turn_cwd && !turn.is_empty() && turn==c.turn;
+    // A previous turn proving its directory says nothing about the pending
+    // voice delegation. Retract its pieces only for a matching turn ID.
+    let pending=c.pending_voice.remove(turn) || (!c.turn_cwd && !turn.is_empty() && turn==c.turn);
     let mut q=a.db.prepare_cached("SELECT id FROM messages WHERE pilot='codex' AND session=?1
         AND (ordinal>?2 OR (?3 AND turn_id=?4)) AND kind<>'scope_break'
         AND (source LIKE 'thread_history_1.sqlite#%' OR substr(source,1,length(?5))=?5)")?;
@@ -57,13 +59,19 @@ pub(super) fn leave(a:&mut Archive,c:&mut Cursor,locator:&str,turn:&str,at:&str)
     }
     c.begin(String::new());
     c.segment=c.line.max(1);
+    marker(a,c,"codex",locator,turn,at)
+}
+
+// The same marker is understood by every reader. Preserve existing Codex IDs.
+pub(super) fn marker(a:&mut Archive,c:&mut Cursor,pilot:&str,locator:&str,turn:&str,at:&str)->Fallible<()> {
     c.ordinal+=1;
     c.seen+=1;
     if !a.dry {
-        let id=util::sha256_hex(format!("scope-break\0{}\0{locator}",c.session).as_bytes());
+        let salt=if pilot=="codex"{""}else{pilot};
+        let id=util::sha256_hex(format!("scope-break{salt}\0{}\0{locator}",c.session).as_bytes());
         a.db.prepare_cached("INSERT OR IGNORE INTO messages VALUES
-            (?,'codex',?,?,'automation','','unknown','scope_break',?,?,?,'')")?
-            .execute(params![id,c.session,at,c.ordinal,locator,turn])?;
+            (?,?,?,?,'automation','','unknown','scope_break',?,?,?,'')")?
+            .execute(params![id,pilot,c.session,at,c.ordinal,locator,turn])?;
     }
     Ok(())
 }
@@ -95,12 +103,13 @@ pub(super) fn allows(a:&mut Archive,c:&mut Cursor,v:&Value,root:&str,locator:&st
         return Ok(false)
     }
     if context || start {
-        c.awaiting_cwd=false;
         let local=match cwd {
             Some(s)=>s.as_str().is_some_and(|s|sources::norm(s)==root),
             None=>*trusted && !c.turn_cwd,
         };
-        if !local && *trusted {leave(a,c,locator,&turn,&parse::date(parse::field(v,"timestamp")))?;}
+        if local {c.pending_voice.remove(&turn);}
+        else if *trusted || c.pending_voice.contains(&turn) {leave(a,c,locator,&turn,&parse::date(parse::field(v,"timestamp")))?;}
+        c.awaiting_cwd=false;
         c.turn_cwd|=cwd.is_some();
         if c.turn_cwd && cwd.and_then(Value::as_str).is_none_or(|s|s.trim().is_empty()) {c.gaps+=1;}
         if !local || !*trusted || turn.is_empty() || turn!=c.turn {c.begin(turn);}
@@ -118,12 +127,14 @@ pub(super) fn allows(a:&mut Archive,c:&mut Cursor,v:&Value,root:&str,locator:&st
         *trusted=false;
         return Ok(false)
     }
-    if c.awaiting_cwd && (turn.is_empty() || turn==c.turn) && realtime(c,v,p) {return Ok(true)}
+    if c.awaiting_cwd && (turn.is_empty() || turn==c.turn) && realtime(c,v,p) {
+        c.pending_voice.insert(c.turn.clone());return Ok(true)
+    }
     if c.awaiting_cwd || message && !turn.is_empty() && turn!=c.turn {
         if message && parse::has_text(p) {
             c.gaps+=1;
             if c.awaiting_cwd {
-                leave(a,c,locator,&turn,&parse::date(parse::field(v,"timestamp")))?;
+                leave(a,c,locator,"",&parse::date(parse::field(v,"timestamp")))?;
                 *trusted=false;
             }
         }

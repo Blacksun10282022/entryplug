@@ -43,6 +43,8 @@ struct Cursor {
     automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String, outside:bool, nested:bool, segment:u64,
     // Older Codex rollouts omit turn directories. Once provided, each new turn must prove its scope.
     scoped:bool, turn_cwd:bool, awaiting_cwd:bool,
+    // Unverified voice turns can outlive the active cursor after a transport gap.
+    #[serde(skip_serializing_if="BTreeSet::is_empty")] pending_voice:BTreeSet<String>,
     // An event can precede a richer response item in the same rollout.
     pending:String, last:String, automated_parent:bool,
     // Persist only row IDs and the normalized digest, never unmasked transcripts.
@@ -50,7 +52,8 @@ struct Cursor {
     // Keep the active Claude node digest for implicit continuations. Only
     // rows inserted here may be withdrawn when an ancestor proves to be a child.
     active_node:Option<[u8;32]>,
-    branch_stops:bool,
+    // Replay pre-marker sources once, including previously admitted voice turns.
+    scope_markers:bool,
     #[serde(skip)] replaying:bool,
     #[serde(skip)] reply:Vec<(String,&'static str)>,
     // Track an immediately preceding quote from the same message so an annotation links to it
@@ -186,10 +189,10 @@ impl Archive<'_> {
                 .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
         };
         // Replay matching source rows without counting an existing message twice.
-        let rebuilt=!added && c.replaying && !self.dry && pilot=="claude-code" && self.db.prepare_cached(
+        let rebuilt=!added && c.replaying && !self.dry && self.db.prepare_cached(
             "UPDATE messages SET turn_id=?,parent_id=?,kind=?,status=?,ordinal=?
-             WHERE id=? AND session=? AND source=? AND body=? AND pilot='claude-code'")?
-            .execute(params![c.turn,parent,kind,row.status,c.ordinal,id,c.session,source,body])?==1;
+             WHERE id=? AND session=? AND source=? AND body=? AND pilot=?")?
+            .execute(params![c.turn,parent,kind,row.status,c.ordinal,id,c.session,source,body,pilot])?==1;
         if added || rebuilt {
             if rebuilt && row.role=="user"{self.db.execute("DELETE FROM trace_interruptions WHERE parent_id=?",[&id])?;}
             if pilot=="claude-code" {c.reply.push((id.clone(),if row.role=="assistant"{row.kind}else if row.role=="quote"{"part"}else{"root"}));}
@@ -238,9 +241,9 @@ impl Archive<'_> {
             "verified":v.checked>=total as usize && total>breaks && gaps==0 && !self.fixture,
             "sources":v.sources,"checked_messages":v.checked,"skipped_children":v.children,
             "database_sessions":v.database,"partial_lines":v.partial,"checked_at":util::now_iso()});
+        if !self.fixture {report["scope_breaks"]=json!(breaks);}
         if pilot=="codex" && !self.fixture {
             report["turn_scope"]=json!(1);
-            report["scope_breaks"]=json!(breaks);
             report["quarantined"]=json!(scope::quarantined(self.db)?);
         }
         self.db.execute("INSERT OR REPLACE INTO trace_checks VALUES(?,?)",params![pilot,report.to_string()])?;

@@ -117,8 +117,10 @@ impl Links {
             }
         }
         if cwd.is_empty() && kind=="outside" {return self.save(a,c,uuid,None,"outside","")}
+        let was=*trusted;
         *trusted=root.is_empty() || if cwd.is_empty() {*trusted && !switched} else {sources::norm(cwd)==root};
         if !*trusted || switched {
+            if was && c.seen>0 && !root.is_empty(){super::scope::marker(a,c,"claude-code",locator,"","")?;}
             c.begin(String::new());c.segment=c.line;owner.clear();
             if !*trusted {return self.save(a,c,uuid,None,"outside","")}
             c.session=safe_id(id);

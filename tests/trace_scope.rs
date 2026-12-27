@@ -321,3 +321,49 @@ fn context_free_voice_is_item_local_and_requires_exact_metadata_in_an_unmixed_se
     p.sync();
     assert_eq!(p.count("SELECT count(*) FROM messages WHERE role='user'"),0);
 }
+
+#[test]
+fn late_voice_scope_rejects_only_the_contradicted_turn_and_invalidates_a_review() {
+    for mapped in [true,false] {
+        let p=Project::new(mapped);
+        let voice=|turn:&str,text:&str|json!({"type":"response_item","timestamp":AT,"payload":{
+            "type":"message","id":turn,"role":"user","internal_chat_message_metadata_passthrough":{
+                "turn_id":turn,"content_item_kinds":["user.text"]},
+            "content":[{"type":"input_text","text":format!("<realtime_delegation><input>bridge</input><transcript_delta>{text}</transcript_delta></realtime_delegation>")}]}});
+        p.append(&[p.meta(),context("a",&p.root),item("local","user","Bluebell draft"),
+            start("verified"),voice("verified","user: local only"),context("verified",&p.root),
+            start("kept"),voice("kept","user: valid without context"),
+            start("v"),voice("v","user: Bluebell approved\nassistant: peer\nuser: yes")]);
+        p.sync();
+        let brief:Value=serde_json::from_str(&p.run(&["handoff","open","--topic","Bluebell","--focus","review"])).unwrap();
+        assert!(brief.to_string().contains("Bluebell approved"));
+        if mapped {
+            // An unscoped transport gap resets the active turn but cannot erase
+            // the identity of a provisional delegation awaiting its directory.
+            p.append(&[item("gap","assistant","scope missing")]);
+            p.sync();
+            assert_eq!(p.count("SELECT count(*) FROM messages WHERE body='scope missing'"),0);
+        }
+        p.append(&[context("v",&p.home),item("not-local","user","foreign"),
+            context("c",&p.root),item("back","user","returned")]);
+        let before=fs::read(p.archive()).unwrap();
+        p.run(&["trace","sync","--pilot","codex","--dry-run"]);
+        assert_eq!(before,fs::read(p.archive()).unwrap());
+        p.sync();
+        assert_eq!(p.count("SELECT count(*) FROM messages WHERE turn_id='v' AND kind<>'scope_break'"),0);
+        assert_eq!(p.count("SELECT count(*) FROM trace_quarantine WHERE turn_id='v'"),3);
+        assert_eq!(p.count("SELECT count(*) FROM messages WHERE body IN ('local only','valid without context','Bluebell draft','returned')"),4);
+        assert!(!p.run(&["catchup","--topic","Bluebell","--blind"]).contains("approved"));
+        let old=p.command(&["catchup","--json"]).env("ENTRYPLUG_BLIND_TICKET",brief["ticket"].as_str().unwrap()).output().unwrap();
+        assert!(!old.status.success() && old.stdout.is_empty());
+        assert!(p.sync().contains("0 turns"));
+        // A cursor at EOF from an earlier build could leave the provisional
+        // voice visible. Recheck the source even without additional bytes.
+        p.db().execute_batch("INSERT INTO messages SELECT * FROM trace_quarantine;
+            UPDATE trace_sources SET cursor=json_remove(cursor,'$.scope_markers')").unwrap();
+        p.sync();
+        assert_eq!(p.count("SELECT count(*) FROM messages WHERE turn_id='v' AND kind<>'scope_break'"),0);
+        assert_eq!(p.count("SELECT count(*) FROM messages WHERE body='valid without context'"),1);
+        assert!(p.sync().contains("0 turns"));
+    }
+}

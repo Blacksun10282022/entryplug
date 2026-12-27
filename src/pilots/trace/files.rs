@@ -90,7 +90,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     }
     let codex=pilot=="codex" && !root.is_empty();
     let claude=pilot=="claude-code";
-    let same=(!claude || c.branch_stops) && (!codex || c.scoped && a.recheck.is_none()) && !mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
+    let same=c.scope_markers && (!codex || c.scoped && a.recheck.is_none()) && !mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
         && anchor(&mut file,c.offset)?==c.anchor;
     if same && length==c.offset {
         a.coverage.sources+=1;a.coverage.checked+=c.seen;a.coverage.gaps+=c.gaps;
@@ -99,7 +99,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("");
     if !same {
         c=Cursor{session:known.map(safe_id).unwrap_or_else(||if root.is_empty(){key.clone()}else{safe_id(stem)}),automation:job,scoped:codex,
-            branch_stops:claude,replaying:claude && c.offset>0,..Cursor::default()};
+            scope_markers:true,replaying:pilot!="codex" && c.offset>0,..Cursor::default()};
     }
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
@@ -124,6 +124,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
                 c.gaps+=1;
                 if !root.is_empty() {
                     if codex && trusted {scope::leave(a,&mut c,&locator,"","")?;}
+                    if !codex && trusted && c.seen>0 {scope::marker(a,&mut c,pilot,&locator,"","")?;}
                     c.segment=c.line;
                     trusted=false;c.begin(String::new());
                 }
@@ -152,15 +153,17 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             if !admitted {return Ok(())}
             if !scope::allows(a,&mut c,&v,root,&locator,&mut trusted)? {continue}
         }
-        if pilot=="claude-code" {
+        if claude {
             links.consume(a,&mut c,&v,&locator,root,&mut trusted)?;
             if !trusted {continue}
         } else {
             if pilot=="antigravity" && !root.is_empty(){
+                let was=trusted;
                 trusted=sources::agy_metadata(&v,root).unwrap_or(trusted);
                 if let Some(depth)=v.get("nesting_depth"){c.nested=depth.as_u64()!=Some(0);}
                 if parse::is_child(&v){c.nested=true;}
                 if c.nested {a.coverage.children+=1;trusted=false;}
+                if was && !trusted && c.seen>0 {scope::marker(a,&mut c,pilot,&locator,"","")?;}
                 if !trusted {c.begin(String::new());continue}
             }
             if !trusted {return Ok(())}

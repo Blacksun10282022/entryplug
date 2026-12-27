@@ -171,8 +171,10 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     ).map_err(err)?;
     // Look back only through short choices in the same pilot and session.
     // Excluded rows, automation, quotations and unrelated prompts end this chain.
+    // On upgrade, a boundary may be inserted after both original messages.
+    // Its native ordinal, not its insertion order, severs the link.
     let mut prior=db.prepare("SELECT id,at,role,kind,body,ordinal FROM messages
-        WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND rowid<(SELECT rowid FROM messages WHERE id=?4)
+        WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND (kind='scope_break' OR rowid<(SELECT rowid FROM messages WHERE id=?4))
         AND role IN ('user','quote','automation') ORDER BY ordinal DESC,rowid DESC LIMIT 4").map_err(err)?;
     // Peer text can only veto a link, never supply an owner-only match.
     let mut prompts=db.prepare("SELECT id,body FROM messages WHERE pilot=?1 AND session=?2
@@ -271,7 +273,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             // A short choice is uninterpretable on its own. Preserve the immediate prior
             // question as context, never infer that it was accepted or that it was owner text.
             if short && (topic.is_empty() || (followup && !pivot)) {
-                item["preceding_context"]=json!(adjacent("ordinal<?3 AND rowid<(SELECT rowid FROM messages WHERE id=?4) AND (role='quote' OR (role='assistant' AND kind='final') OR role='user' OR kind='scope_break') ORDER BY ordinal DESC,rowid DESC")?);
+                item["preceding_context"]=json!(adjacent("ordinal<?3 AND (kind='scope_break' OR (rowid<(SELECT rowid FROM messages WHERE id=?4) AND (role IN ('quote','user') OR (role='assistant' AND kind='final')))) ORDER BY ordinal DESC,rowid DESC")?);
             }
             if !direct {
                 let mut found=None;
@@ -300,7 +302,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         // Do not surface old high ordinals again after a fresh topic anchor.
         let mut later=db.prepare("SELECT id,at,kind,body FROM messages
             WHERE pilot=?1 AND session=?2 AND rowid>(SELECT rowid FROM messages WHERE id=?3)
-            AND (kind='scope_break' OR (role='user' AND (ordinal>?7 OR at>=?8 OR at='')
+            AND ((kind='scope_break' AND ordinal>?7) OR (role='user' AND (ordinal>?7 OR at>=?8 OR at='')
                 AND at>=?4 AND (?5='' OR at<?5) AND (?6=0 OR trim(at)<>'')))
             ORDER BY rowid").map_err(err)?;
         let mut checked=std::collections::HashSet::new();
