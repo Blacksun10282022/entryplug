@@ -90,6 +90,7 @@ fn open(cfg:&Config,args:&[String])->Result<Value,String>{
     let mut out=json!({"ticket":ticket,"focus":focus,"context":ctx,"owner_turns":blind,
         "next":"Give the receiver only this brief in a fresh context. Set ENTRYPLUG_BLIND_TICKET to this ticket in that process. Pipe its independent judgment to plug handoff compare TICKET."});
     if let Some(text)=note{out["context_note"]=json!(text);}
+    if let Some(scope)=full.get("scope_note"){out["scope_note"]=scope.clone();}
     Ok(out)
 }
 
@@ -117,6 +118,7 @@ pub fn brief(cfg:&Config,ticket:&str)->Result<Value,String>{
     let (blind,note)=blind_turns(&full["turns"]);
     let mut out=json!({"owner_turns":blind,"focus":brief["focus"],"context":brief["context"],"ticket":ticket});
     if let Some(text)=note{out["context_note"]=json!(text);}
+    if let Some(scope)=full.get("scope_note"){out["scope_note"]=scope.clone();}
     Ok(out)
 }
 

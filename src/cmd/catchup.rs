@@ -78,17 +78,20 @@ fn continuation(raw:&str)->bool{
     if text.is_empty() || text.chars().count()>48{return false;}
     let t=text.to_ascii_lowercase();
     if different_subject(&t){return false;}
-    let word=t.split(|ch:char| !ch.is_ascii_alphanumeric()).next().unwrap_or("");
-    matches!(word,"a"|"b"|"c"|"d"|"ok"|"okay"|"yes"|"no"|"stop"|"cancel"|"withdraw"|"retract"|"approved"|"approve"|"revoke"|"wait"|"undo"|"proceed"|"hold")
-        || (t.len()<=2 && t.bytes().all(|c|c.is_ascii_digit()))
-        || t.split(['。','！','？','，',',','!','?','；',';']).any(|part|{
+    // Limit Latin-script inferences to short standalone responses. An initial
+    // article or imperative can introduce a new object, also in a mixed sentence.
+    if t.is_ascii() {
+        return matches!(t.as_str(),"a"|"b"|"c"|"d"|"ok"|"okay"|"yes"|"no"|"stop"|"cancel"|"withdraw"|"retract"|"approved"|"approve"|"revoke"|"wait"|"undo"|"proceed"|"hold"
+            |"go ahead"|"do it"|"don't"|"do not"|"never mind"|"scratch that"|"hold on"|"i changed my mind")
+            || (t.len()<=2 && t.bytes().all(|c|c.is_ascii_digit()));
+    }
+    if t.split(|c:char|!c.is_ascii_alphabetic()).any(|word|word.len()>1){return false;}
+    t.split(['。','！','？','，',',','!','?','；',';']).any(|part|{
             let clause=part.trim().trim_start_matches(['我','请','先','您','你']);
             ["反悔","不算","暂停","暂时","停一","别","等我","等会","等下","缓一","再等等","不发","不做","不切","不动","不急"].iter().any(|s|clause.starts_with(s))
                 || (["刚","这","那","上"].iter().any(|s|clause.starts_with(s)) && clause.contains("不算"))
         })
-        || ["go ahead","do it","don't","do not","never mind","scratch that"].iter().any(|s|t.starts_with(s))
-        || ["你也","你再","你看","你觉得","那就","然后","按刚才","先不","上一条","你刚才","刚刚说的",
-            "can you also ","what about ","i changed my mind","also ","and then "].iter().any(|s|t.starts_with(s))
+        || ["你也","你再","你看","你觉得","那就","然后","按刚才","先不","上一条","你刚才","刚刚说的"].iter().any(|s|t.starts_with(s))
         || ["我想了","想了一下","重新考虑","刚刚","先等一下","请","刚才","还是","那条","这条","把它","我决定"].iter().any(|s|t.starts_with(s))
             && ["撤回","撤销","取消发布","别发了","不许发","先别发"].iter().any(|s|t.contains(s))
         || ["刚才不算","追加","补充","更正","改口","刚才那条","先撤回","以这个为准","我改主意","同意","就按","批准","确认","选","允许","不行","别发","可以","就它","撤回","收回","取消","先停","先别","不要","不许","作废","改成","改为","算了","等一下"].iter().any(|s|t.starts_with(s))
@@ -169,8 +172,8 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     // Look back only through short choices in the same pilot and session.
     // Excluded rows, automation, quotations and unrelated prompts end this chain.
     let mut prior=db.prepare("SELECT id,at,role,kind,body,ordinal FROM messages
-        WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND role IN ('user','quote','automation')
-        ORDER BY ordinal DESC LIMIT 4").map_err(err)?;
+        WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND rowid<(SELECT rowid FROM messages WHERE id=?4)
+        AND role IN ('user','quote','automation') ORDER BY ordinal DESC,rowid DESC LIMIT 4").map_err(err)?;
     // Peer text can only veto a link, never supply an owner-only match.
     let mut prompts=db.prepare("SELECT id,body FROM messages WHERE pilot=?1 AND session=?2
         AND ordinal>?3 AND ordinal<?4 AND role='assistant' AND kind='final' AND (?5='' OR at<?5)
@@ -220,7 +223,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         let followup=short && (turn["kind"]=="annotation" || continuation(&body));
         let mut pivot=false;
         if followup && !direct && id.is_empty(){
-            let mut candidates=prior.query(params![p.as_str(),t.as_str(),n.as_i64()]).map_err(err)?;
+            let mut candidates=prior.query(params![p.as_str(),t.as_str(),n.as_i64(),key.as_str()]).map_err(err)?;
             while let Some(r)=candidates.next().map_err(err)?{
                 let get=|i:usize|r.get::<_,String>(i).map_err(err);
                 let (prev,stamp,text)=(get(0)?,get(1)?,get(4)?);
@@ -254,7 +257,8 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         }
         if (blind || owner_only) && !direct {continue;}
         if !blind && turn["role"]=="user" {
-            let reply=adjacent("parent_id=?4 AND ordinal>?3 AND role='assistant' AND
+            // Claude can resolve a child's explicit parent after ingesting its reply.
+            let reply=adjacent("parent_id=?4 AND (ordinal>?3 OR pilot='claude-code') AND role='assistant' AND
                 (kind='final' OR (kind IN ('progress','unknown') AND status IN ('partial','interrupted')))
                 ORDER BY (kind='final') DESC,ordinal DESC")?;
             item["reply_status"]=reply.as_ref().map_or(json!("unknown"),|r|r["status"].clone());
@@ -267,7 +271,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             // A short choice is uninterpretable on its own. Preserve the immediate prior
             // question as context, never infer that it was accepted or that it was owner text.
             if short && (topic.is_empty() || (followup && !pivot)) {
-                item["preceding_context"]=json!(adjacent("ordinal<?3 AND id<>?4 AND (role='quote' OR (role='assistant' AND kind='final') OR role='user' OR kind='scope_break') ORDER BY ordinal DESC")?);
+                item["preceding_context"]=json!(adjacent("ordinal<?3 AND rowid<(SELECT rowid FROM messages WHERE id=?4) AND (role='quote' OR (role='assistant' AND kind='final') OR role='user' OR kind='scope_break') ORDER BY ordinal DESC,rowid DESC")?);
             }
             if !direct {
                 let mut found=None;
@@ -291,16 +295,20 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     // Only the source pointer is public. A review also binds the raw tail.
     if !topic.is_empty() && id.is_empty() && !out.is_empty(){
         use sha2::{Digest,Sha256};
+        // A rotated native file restarts its cursor, reusing ordinal values.
+        // Check later imports within this snapshot even on a timestamp tie.
+        // Do not surface old high ordinals again after a fresh topic anchor.
         let mut later=db.prepare("SELECT id,at,kind,body FROM messages
-            WHERE pilot=?1 AND session=?2 AND ordinal>?3 AND (kind='scope_break' OR
-                (role='user' AND at>=?4 AND (?5='' OR at<?5) AND (?6=0 OR trim(at)<>'')))
-            ORDER BY ordinal").map_err(err)?;
+            WHERE pilot=?1 AND session=?2 AND rowid>(SELECT rowid FROM messages WHERE id=?3)
+            AND (kind='scope_break' OR (role='user' AND (ordinal>?7 OR at>=?8 OR at='')
+                AND at>=?4 AND (?5='' OR at<?5) AND (?6=0 OR trim(at)<>'')))
+            ORDER BY rowid").map_err(err)?;
         let mut checked=std::collections::HashSet::new();
         for item in &mut out {
             let msg=&item["message"];
             let (p,s)=(msg["pilot"].as_str().unwrap(),msg["session"].as_str().unwrap());
             if !checked.insert((p.to_owned(),s.to_owned())){continue;}
-            let mut rows=later.query(params![p,s,msg["ordinal"].as_i64(),since,before,has_win]).map_err(err)?;
+            let mut rows=later.query(params![p,s,msg["id"].as_str(),since,before,has_win,msg["ordinal"].as_i64(),msg["at"].as_str()]).map_err(err)?;
             let mut pending=None;
             let mut hash=Sha256::new();
             while let Some(row)=rows.next().map_err(err)?{
@@ -321,7 +329,11 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             }
         }
     }
-    Ok(json!({"source":"archive-v3","order":"newest first","turns":out,"blind":blind,"since":since,"before":before}))
+    let mut result=json!({"source":"archive-v3","order":"newest first","turns":out,"blind":blind,"since":since,"before":before});
+    if !topic.is_empty() && out.len()==k as usize {
+        result["scope_note"]=json!("Result limit reached. Follow-up checks cover only the sessions shown. Earlier sessions may be missing.");
+    }
+    Ok(result)
 }
 
 pub fn run(cfg:&Config,args:&[String])->i32{
@@ -337,6 +349,7 @@ pub fn run(cfg:&Config,args:&[String])->i32{
         Err(e)=>{eprintln!("catchup: {e}");1},
         Ok(v)=>{
             if json_out{println!("{v}");return 0;}
+            if let Some(note)=v["scope_note"].as_str(){println!("[{note}]");}
             for item in v["turns"].as_array().unwrap(){
                 if let Some(at)=item["unverified_followup"]["at"].as_str(){
                     println!("[{UNVERIFIED} {} · {} · {at}]",item["message"]["pilot"].as_str().unwrap(),item["message"]["session"].as_str().unwrap());
