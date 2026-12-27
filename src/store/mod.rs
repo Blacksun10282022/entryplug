@@ -35,6 +35,18 @@ pub fn open_ro(path: &Path) -> Result<Connection, String> {
     Ok(con)
 }
 
+// Native previews before schema 37 did not separate opt-out conversations.
+// Validate in the same snapshot the caller will read, even for direct ID lookups.
+pub fn open_archive_ro(path:&Path)->Result<Connection,String> {
+    let db=open_ro(path)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|e|e.to_string())?;
+    if !db.query_row("SELECT (SELECT user_version FROM pragma_user_version)=37 AND count(*)=2
+        FROM sqlite_schema WHERE type='table' AND name IN ('trace_controls','trace_isolated')",[],|r|r.get::<_,bool>(0)).unwrap_or(false){
+        return Err("Unverified preview archive. Keep it intact and use trace backfill in a fresh workspace.".into());
+    }
+    Ok(db)
+}
+
 pub fn is_v2_schema(con: &Connection) -> bool {
     con.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get::<_, String>(0)).is_ok_and(|v| v == SCHEMA_VERSION)
 }

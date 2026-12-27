@@ -78,8 +78,7 @@ struct Visibility<'a> {
 impl<'a> Visibility<'a> {
     fn new(cfg: &'a Config, visible: HashSet<String>, scope: &str,history:bool) -> Self {
         let archive = if matches!(scope,"logs"|"all"|"tools,logs") {
-            cfg.readable_archive().ok().and_then(|p| store::open_ro(&p).ok())
-                .filter(|db| db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").is_ok())
+            cfg.readable_archive().ok().and_then(|p| store::open_archive_ro(&p).ok())
         } else { None };
         Self { cfg,history, visible, archive, archive_stale: std::cell::Cell::new(false), spills:Default::default() }
     }

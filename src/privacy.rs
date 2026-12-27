@@ -34,3 +34,14 @@ impl Mode {
         recognized
     }
 }
+
+// Legacy day exports have no session keys. On overlap, use only native
+// evidence on that day. Never let an unreadable policy revive a stale export.
+pub(crate) fn legacy_omit(cfg:&crate::config::Config)->Option<std::collections::HashSet<String>> {
+    if !cfg.kb_dir().join("archive-v3.sqlite").try_exists().ok()? {return Some(Default::default());}
+    let db=crate::store::open_archive_ro(&cfg.readable_archive().ok()?).ok()?;
+    let mut q=db.prepare("SELECT DISTINCT substr(m.at,1,10) FROM trace_controls c
+        JOIN messages m USING(id) WHERE c.isolated OR c.paused").ok()?;
+    let rows=q.query_map([],|r|r.get::<_,String>(0)).ok()?;
+    rows.collect::<Result<_,_>>().ok()
+}

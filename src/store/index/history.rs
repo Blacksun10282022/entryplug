@@ -92,6 +92,7 @@ pub(super) fn legacy(cfg:&Config,wf:&WalkFile,text:&str,date:&str)->(Vec<ChunkRo
         }else{None};
         let raw=spill.as_ref().map_or(raw,|(text,_)|text.as_str());
         let raw=raw.strip_prefix("<USER_REQUEST>").and_then(|x|x.split_once("</USER_REQUEST>")).map(|(v,_)|v.trim()).unwrap_or(raw);
+        if &cap[3]=="主人" && crate::privacy::Mode::default().observe(raw){return (Vec::new(),retry);}
         let automated=raw.starts_with("Another Claude session sent a message:") ||
             raw.starts_with("[Request interrupted") || raw.starts_with("<command-") || raw.starts_with("Base directory for this skill:") ||
             (raw.starts_with(['[','【'])&&["定时","我自己设的","scheduled","check-in","一次性","到点","巡检","轮询","闹钟触发","自动检查"].iter().any(|w|raw.chars().take(64).collect::<String>().contains(w)));
@@ -120,8 +121,7 @@ pub(super) fn project(cfg:&Config, db:&Connection)->Result<(usize,usize),String>
     };
     let mut n=0;
     if let Some(path)=cfg.readable_archive().ok().filter(|p| p.is_file()) {
-        let a=store::open_ro(&path)?;
-        a.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(err)?;
+        let a=store::open_archive_ro(&path)?;
         let mut stmt=a.prepare("SELECT id,pilot,at,role,kind,body,status FROM messages WHERE role IN ('user','assistant') AND kind NOT IN ('progress','quote','automation','unattributed') AND body<>'' ORDER BY rowid").map_err(err)?;
         let mut rows=stmt.query([]).map_err(err)?;
         while let Some(r)=rows.next().map_err(err)? {

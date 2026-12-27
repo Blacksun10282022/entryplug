@@ -10,7 +10,7 @@ plug hash <file>
 plug trace sync [--pilot <p>] [--dry-run] | plug trace backfill --from <absolute-project-root> [--dry-run]
 plug review [--since 7d|30d|2w] [--topic <t>] [--json] [--otel] [--full] [--mark-reviewed] | --recheck FILE --context LABEL
 plug gate <pretool|posttool|prompt|precommit|precompact|stop>
-plug catchup [--pilot <p1,p2>] [--topic TEXT] [--since 2h|ISO] [--blind] [--session <s>] [--before <timestamp>] [--id <id>] [-k N] [--full] [--json]
+plug catchup [--isolated] [--pilot <p1,p2>] [--topic TEXT] [--since 2h|ISO] [--blind] [--session <s>] [--before <timestamp>] [--id <id>] [-k N] [--full] [--json]
 plug memory [--compare <local-directory> --details | --pointers | --resolve KEY [--expect SHA256] | --classify TEXT] [--json]
 plug vectors build [--scope tools|logs|memory|corpus|tools,logs|all] [--history] [--python EXE --encoder FILE --model ONNX --tokenizer JSON --device auto|cpu|cuda --prefix e5|none --batch-size N]
 plug doctor [--json | --html <new-file>]

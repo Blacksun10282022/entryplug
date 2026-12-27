@@ -351,7 +351,8 @@ fn posttool_preserves_prior_rows_on_invalid_input_and_obeys_scope() {
 fn revoking_the_physical_archive_drops_its_virtual_rows_without_editing_messages() {
     let l = Lab::new();
     let db = Connection::open(l.0.join(".kb/archive-v3.sqlite")).unwrap();
-    db.execute_batch("CREATE TABLE messages(id TEXT,pilot TEXT,at TEXT,role TEXT,kind TEXT,body TEXT,status TEXT);
+    db.execute_batch("PRAGMA user_version=37; CREATE TABLE trace_controls(id TEXT, isolated INTEGER, paused INTEGER); CREATE TABLE trace_isolated(id TEXT);
+        CREATE TABLE messages(id TEXT,pilot TEXT,at TEXT,role TEXT,kind TEXT,body TEXT,status TEXT);
         INSERT INTO messages VALUES('sample','codex','2020-01-02T10:00:00','user','prompt','uniquehiddenbody','complete');").unwrap();
     let n = "SELECT CAST(count(*) AS TEXT) FROM files WHERE area='archive'";
     l.index();

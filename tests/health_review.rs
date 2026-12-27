@@ -205,7 +205,8 @@ fn review_obeys_exclusions_and_counts_each_visible_log_source_separately() {
     .unwrap();
     let db = Connection::open(r.0.join(".kb/archive-v3.sqlite")).unwrap();
     db.execute_batch(
-        "CREATE TABLE messages(id TEXT,at TEXT,role TEXT,kind TEXT,body TEXT);
+        "PRAGMA user_version=37; CREATE TABLE trace_controls(id TEXT, isolated INTEGER, paused INTEGER); CREATE TABLE trace_isolated(id TEXT);
+        CREATE TABLE messages(id TEXT,at TEXT,role TEXT,kind TEXT,body TEXT);
         INSERT INTO messages VALUES ('past','2022-11-01T00:00:00','user','prompt','H3'),
             ('kept','2022-11-02T01:00:00','user','prompt','H3 H30 H3'),
             ('hidden','2022-11-02T02:00:00','assistant','final','H3'),

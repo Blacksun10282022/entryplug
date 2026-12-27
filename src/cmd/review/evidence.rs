@@ -169,18 +169,18 @@ pub(super) fn collect_matching_logs(
     if !cfg.is_excluded("archive-v3/messages.md") && !cfg.is_excluded(&cfg.rel(&archive))
         && archive.symlink_metadata().is_ok_and(|m| m.is_file())
     {
-        match store::open_ro(&archive).ok().and_then(|db| archive_days(cfg, &db, cutoff_day, tm).ok()) {
+        match store::open_archive_ro(&archive).ok().and_then(|db| archive_days(cfg, &db, cutoff_day, tm).ok()) {
             Some(native) => days = native,
             None => eprintln!("review: archive counts unavailable"),
         }
     }
-    if let Some(dir) = cfg.logs_rel.as_ref().map(|p| cfg.root.join(p))
-        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+    if let Some((dir,omit)) = cfg.logs_rel.as_ref().map(|p| cfg.root.join(p))
+        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())).and_then(|dir|Some((dir,crate::privacy::legacy_omit(cfg)?)))
     {
         for entry in fs::read_dir(dir).ok().into_iter().flatten().flatten() {
             let p = entry.path();
             let Some(day) = p.file_name().and_then(|s| s.to_str()).and_then(|n| n.strip_suffix(".md")) else { continue };
-            if !allowed_day(cfg, day, cutoff_day) || !p.symlink_metadata().is_ok_and(|m| m.is_file())
+            if omit.contains(day) || !allowed_day(cfg, day, cutoff_day) || !p.symlink_metadata().is_ok_and(|m| m.is_file())
                 || cfg.is_excluded(&cfg.rel(&p)) {
                 continue;
             }
