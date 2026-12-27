@@ -82,7 +82,8 @@ impl<'a> Visibility<'a> {
     // Do this only for competitive candidates, before taking a slot. An archive deletion,
     // role change or redaction must take effect even before a subsequent index refresh.
     fn current(&self, file: &str, digest: &str, pos: &str) -> bool {
-        if file.strip_prefix(self.cfg.memory_rel.trim_end_matches(['/', '\\'])).is_some_and(|tail|tail.starts_with('/')){
+        if let Some(key)=self.cfg.memory_key(file){
+            if !crate::config::memory_leaf(key) {return false;}
             if let Some(&ok)=self.spills.borrow().get(file){return ok;}
             let data=store::index::plain_path(&self.cfg.root,file).then(||std::fs::read_to_string(self.cfg.root.join(file)).ok()).flatten();
             let fresh=data.as_ref().is_some_and(|s|crate::util::sha1_hex(s.as_bytes())==digest);

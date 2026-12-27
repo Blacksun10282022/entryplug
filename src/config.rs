@@ -148,6 +148,14 @@ impl Config {
     pub fn self_dir(&self) -> PathBuf { self.root.join(&self.self_rel) }
     pub fn records_dir(&self) -> PathBuf { self.self_dir().join("records") }
     pub fn memory_dir(&self) -> PathBuf { self.root.join(&self.memory_rel) }
+    // Memory owns this subtree, including leaves deliberately omitted from
+    // recall. A wider book or corpus mount must not import a second copy.
+    pub fn memory_key<'a>(&self,rel:&'a str)->Option<&'a str> {
+        let (dir,tail)=rel.split_at_checked(self.memory_rel.len())?;
+        if dir==self.memory_rel || cfg!(windows) && dir.eq_ignore_ascii_case(&self.memory_rel) {
+            tail.strip_prefix('/')
+        } else {None}
+    }
     pub fn proposals_dir(&self) -> PathBuf { self.root.join(&self.proposals_rel) }
     pub fn index_path(&self) -> PathBuf { self.root.join(&self.index_rel) }
     pub fn books_index_path(&self) -> PathBuf { self.root.join(&self.books_index_rel) }
@@ -262,6 +270,11 @@ pub fn meta_stat(m: &std::fs::Metadata) -> (i64, i64) {
     (m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i64).unwrap_or(0), m.len() as i64)
 }
 
+pub fn memory_leaf(key:&str)->bool {
+    key.rsplit_once('.').is_some_and(|(_,ext)|ext.eq_ignore_ascii_case("md")) &&
+    !key.split('/').any(|s|s.is_empty() || s.starts_with('.') || s=="__pycache__" ||
+        s.eq_ignore_ascii_case("retired") || s.eq_ignore_ascii_case("MEMORY.md"))
+}
 fn collect_dir(dir: &Path, recursive: bool, exts: &[&str], out: &mut Vec<(PathBuf, i64, i64)>) {
     for ent in std::fs::read_dir(dir).ok().into_iter().flatten().flatten() {
         let Ok(ft) = ent.file_type() else { continue };
@@ -291,6 +304,9 @@ pub(crate) fn walk_scoped(cfg:&Config, scope:Option<&str>) -> Vec<WalkFile> {
         for (p, mtime_ns, size) in buf.drain(..) {
             if skip.map(|sk| p.file_name().and_then(|s| s.to_str()).map(|n| n.eq_ignore_ascii_case(sk)).unwrap_or(false)).unwrap_or(false) { continue; }
             let rel = cfg.rel(&p);
+            if let Some(key)=cfg.memory_key(&rel) {
+                if area!="memory" || !memory_leaf(key) {continue;}
+            }
             if !cfg.is_excluded(&rel) { out.push(WalkFile { path: p, rel, area: area.into(), sub: sub.into(), tool: tool.into(), mtime_ns, size }); }
         }
     };
@@ -307,7 +323,7 @@ pub(crate) fn walk_scoped(cfg:&Config, scope:Option<&str>) -> Vec<WalkFile> {
             collect_dir(&t.dir.join(sd), rec, exts, &mut buf); push_buf(&mut out, &mut buf, a, sub, &t.name, sk);
         }
     }
-    for c in cfg.corpus.iter().filter(|_|wants("corpus")) { collect_dir(&cfg.root.join(&c.path), true, &["md", "txt"], &mut buf); push_buf(&mut out, &mut buf, "corpus", &c.sub, &c.tool, None); }
+    for c in cfg.corpus.iter().filter(|_|wants("corpus")) { collect_dir(&util::resolve_existing_or_lexical(&cfg.root.join(&c.path)), true, &["md", "txt"], &mut buf); push_buf(&mut out, &mut buf, "corpus", &c.sub, &c.tool, None); }
     if let Some(ldir) = wants("logs").then(||cfg.logs_dir()).flatten() {
         // The same virtual logs/ path can refer to a different mounted source.
         let mount=util::sha256_hex(util::posix_str(&ldir).as_bytes());
@@ -325,8 +341,8 @@ pub(crate) fn walk_scoped(cfg:&Config, scope:Option<&str>) -> Vec<WalkFile> {
 pub fn walk_books(cfg: &Config) -> Vec<WalkFile> {
     let (mut out, mut buf) = (Vec::new(), Vec::new());
     for b in &cfg.books {
-        collect_dir(&cfg.root.join(&b.path), true, &["md", "txt"], &mut buf);
-        for (p, mtime_ns, size) in buf.drain(..) { let rel = cfg.rel(&p); if !cfg.is_excluded(&rel) { out.push(WalkFile { path: p, rel, area: "book".into(), sub: b.sub.clone(), tool: b.tool.clone(), mtime_ns, size }); } }
+        collect_dir(&util::resolve_existing_or_lexical(&cfg.root.join(&b.path)), true, &["md", "txt"], &mut buf);
+        for (p, mtime_ns, size) in buf.drain(..) { let rel = cfg.rel(&p); if cfg.memory_key(&rel).is_none() && !cfg.is_excluded(&rel) { out.push(WalkFile { path: p, rel, area: "book".into(), sub: b.sub.clone(), tool: b.tool.clone(), mtime_ns, size }); } }
     }
     out
 }
@@ -337,10 +353,10 @@ pub fn classify_rel(cfg: &Config, rel: &str) -> Option<(String, String, String)>
     let eq = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
     let sw = |s: &str, p: &str| if cfg!(windows) { s.to_lowercase().starts_with(&p.to_lowercase()) } else { s.starts_with(p) };
     let is_md = rp.to_lowercase().ends_with(".md");
+    if let Some(key)=cfg.memory_key(rp) {return memory_leaf(key).then(||("memory".into(),"".into(),"".into()));}
     if eq(rp, &format!("{}/RULES.md", cfg.self_rel)) { return Some(("rules".into(), "".into(), "".into())); }
     if eq(rp, &format!("{}/style.md", cfg.self_rel)) { return Some(("style".into(), "".into(), "".into())); }
     if sw(rp, &format!("{}/facts/", cfg.self_rel)) && is_md { return Some(("facts".into(), "".into(), "".into())); }
-    if sw(rp, &format!("{}/", cfg.memory_rel.trim_end_matches('/'))) && is_md && !rp.to_lowercase().ends_with("/memory.md") { return Some(("memory".into(), "".into(), "".into())); }
     let rec_pre = format!("{}/records/", cfg.self_rel);
     if sw(rp, &rec_pre) && is_md && !rp[rec_pre.len()..].contains('/') { return Some(("record".into(), "".into(), "".into())); }
     let prop_pre = format!("{}/", cfg.proposals_rel.trim_end_matches('/'));

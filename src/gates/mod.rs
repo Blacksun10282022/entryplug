@@ -83,8 +83,8 @@ pub fn run_posttool() -> i32 {
     let mut advs = Vec::new();
     for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_from(&cfg.root, call.cwd.as_deref(), p)) {
         let Some((area, _, _)) = config::classify_rel(&cfg, &rel) else { continue };
-        if index::index_one_file(&cfg, &rel).is_err() {
-            advs.push("entryplug: local index update failed, run plug index".into());
+        if let Err(error)=index::index_one_file(&cfg, &rel) {
+            advs.push(if error==index::EDITED_PAGE {error} else {"entryplug: local index update failed, run plug index".into()});
         }
         if !matches!(area.as_str(), "record" | "memory") { continue; }
         let Ok(text) = fs::read_to_string(cfg.root.join(&rel)) else { continue };

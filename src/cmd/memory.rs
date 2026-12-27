@@ -1,5 +1,5 @@
 //! Audit local copies against shared memory. Never promote a copy on name or mtime alone.
-use crate::{config::Config,domain::shapes,store::runtime,util};
+use crate::{config::{memory_leaf,Config},domain::shapes,store::runtime,util};
 use std::{collections::{BTreeMap,BTreeSet},fs,path::Path};
 use serde_json::json;
 
@@ -22,8 +22,7 @@ pub fn resolve(cfg:&Config,key:&str,expected:Option<&str>)->Result<serde_json::V
     let rel=format!("{}/{}",cfg.memory_rel.trim_end_matches(['/', '\\']),key);
     let unavailable=json!({"state":"unavailable","action":"discard client copy"});
     if cfg.plug_off() || !cfg.shape_ok(){return Err("shared memory unavailable".into());}
-    if !key.ends_with(".md")
-        || key.split('/').any(|p|p.starts_with('.') || p.eq_ignore_ascii_case("MEMORY.md") || p.eq_ignore_ascii_case("retired"))
+    if !memory_leaf(key)
         || cfg.is_excluded(&rel) || !crate::store::index::plain_path(&cfg.root,&rel){return Ok(unavailable);}
     let mut path=cfg.memory_dir();
     for part in key.split('/') {
@@ -41,7 +40,7 @@ pub fn resolve(cfg:&Config,key:&str,expected:Option<&str>)->Result<serde_json::V
     let (fm,body,_)=shapes::split_frontmatter(&raw);
     let field=|k:&str|fm.as_ref().map(|m|shapes::fm_str(m,k)).filter(|s|!s.is_empty());
     Ok(json!({"state":if expected.is_some_and(|v|v!=sha){"changed"}else{"active"},
-        "file":rel,"sha256_lf":sha,"text":body,"scope":field("scope"),"expires":field("expires"),"status":field("status")}))
+        "key":key,"file":rel,"sha256_lf":sha,"text":body,"scope":field("scope"),"expires":field("expires"),"status":field("status")}))
 }
 
 fn classify(text:&str)->&'static str{
@@ -81,7 +80,7 @@ fn inventory(dir:&Path,prefix:&str,cfg:&Config)->Result<BTreeMap<String,Entry>,S
             let key=util::posix_str(p.strip_prefix(dir).map_err(|_|"invalid path")?);
             if key.split('/').any(|part|part.starts_with('.')||part.eq_ignore_ascii_case("retired"))||cfg.is_excluded(&format!("{prefix}/{key}")) {continue;}
             if ty.is_dir(){stack.push(p);continue;}
-            if !ty.is_file() || !key.ends_with(".md") || key.rsplit('/').next().is_some_and(|s|s.eq_ignore_ascii_case("MEMORY.md")){continue;}
+            if !ty.is_file() || !memory_leaf(&key){continue;}
             let raw=fs::read_to_string(&p).map_err(|_|"unreadable memory file")?.replace("\r\n","\n");
             let (_,body,_)=shapes::split_frontmatter(&raw);
             out.insert(key,Entry{raw:util::sha256_hex(raw.as_bytes()),body:util::sha256_hex(body.trim().as_bytes()),active:active(&raw)});
@@ -133,7 +132,7 @@ fn audit(cfg:&Config,args:&[String])->Result<serde_json::Value,String>{
                 _=>"use shared reference"}}));}
         if let Some(e)=primary.get(key){
             if e.active{
-                refs.push(json!({"file":format!("{}/{key}",cfg.memory_rel.trim_end_matches(['/', '\\'])),"sha256_lf":e.raw}));
+                refs.push(json!({"key":key,"file":format!("{}/{key}",cfg.memory_rel),"sha256_lf":e.raw}));
             }
         }
     }
