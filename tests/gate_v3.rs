@@ -627,7 +627,7 @@ fn conversation_privacy_does_not_change_any_client_lock_or_log_gated_calls() {
         (Pilot::Codex,"shell",json!({"turn_id":"one","session_id":sid,"cwd":&rs})),
         (Pilot::Antigravity,"run_command",json!({"hookEventName":"PreInvocation","conversationId":sid,"workspacePaths":[&rs]})),
     ] {
-        for directive in ["/base off","/record off","/base on"] {
+        for directive in ["<quoted_text><b>sample</b></quoted_text>\n/base off","/record off","/base on"] {
             prompt["prompt"]=json!(directive);
             let out=sb.run(&["gate","prompt"],Some(&prompt.to_string()),&[],&[]);
             assert!(out.status.success() && !out.stdout.is_empty());

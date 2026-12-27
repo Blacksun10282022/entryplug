@@ -9,6 +9,7 @@ mod scope;
 mod sources;
 
 pub use mask::mask_sensitive;
+pub(crate) use parse::owner_prompt;
 use crate::{config::Config, privacy::Mode, store::runtime, util};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};

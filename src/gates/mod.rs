@@ -162,7 +162,8 @@ pub fn run_prompt() -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
     if cfg.plug_off() { return agy_empty(call.pilot); }
     let prompt = call.prompt.as_deref().unwrap_or("");
-    if let Some(note)=privacy(&cfg,&call,prompt) {
+    let owner=pilots::trace::owner_prompt(prompt).unwrap_or_default();
+    if let Some(note)=privacy(&cfg,&call,&owner) {
         println!("{}",pilots::format_context(call.pilot,"UserPromptSubmit",Some(note))); return 0;
     }
     // Writable topic names and configured hint IDs are data, never path components.
