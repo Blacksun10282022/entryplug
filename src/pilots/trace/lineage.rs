@@ -81,6 +81,7 @@ impl Links {
             if kind=="child" {
                 let n=a.db.prepare_cached("DELETE FROM messages WHERE id=? AND session=? AND pilot='claude-code'")?
                     .execute(params![id,c.session])?;
+                if n>0 {c.mode=None;}
                 c.seen=c.seen.saturating_sub(n);a.coverage.children+=n;
             } else {
                 let phase=match kind {"prompt"=>r.get::<_,String>(1)?,"automation"=>"automation".into(),_=>"unattributed".into()};
@@ -123,6 +124,7 @@ impl Links {
             if was && c.seen>0 && !root.is_empty(){super::scope::marker(a,c,"claude-code",locator,"","")?;}
             c.begin(String::new());c.segment=c.line;owner.clear();
             if !*trusted {return self.save(a,c,uuid,None,"outside","")}
+            if switched {c.mode=None;}
             c.session=safe_id(id);
         }
         let active=(c.parent.clone(),c.automated_parent);

@@ -140,7 +140,8 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
     let key=util::sha256_hex(format!("codex-db\0{root}\0{id}").as_bytes());
     a.coverage.database+=1;
     if a.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE pilot='codex' AND session=?
-        AND kind='scope_break' AND source NOT LIKE 'thread_history_1.sqlite#%')")?
+        AND kind='scope_break' AND source NOT LIKE 'thread_history_1.sqlite#%'
+        AND NOT EXISTS(SELECT 1 FROM trace_controls t WHERE t.id=messages.id))")?
         .query_row([safe_id(id)],|r|r.get::<_,bool>(0))? {
         a.coverage.gaps+=1;return Ok(())
     }

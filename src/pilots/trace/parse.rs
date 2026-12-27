@@ -1,10 +1,10 @@
-use super::{safe_id, util, Archive, Cursor, Fallible};
+use super::{safe_id, util, Archive, Cursor, Fallible, Mode};
 use chrono::{DateTime, Local, NaiveDateTime};
 use serde_json::Value;
 
 pub(super) struct Row {
     pub text:String, pub role:&'static str, pub kind:&'static str, pub status:&'static str,
-    pub at:String, pub identity:String, pub new_turn:bool,
+    pub at:String, pub identity:String, pub new_turn:bool, pub cover:Mode, pub event:bool,
 }
 pub(super) fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
 fn flag(v:&Value,k:&str)->bool {v[k].as_bool()==Some(true)}
@@ -192,7 +192,7 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
             // its owner through the same graph as text, including late child flags.
             let key=if id.is_empty(){format!("stop-{locator}")}else{id.into()};
             a.insert(pilot,c,&Row{text:String::new(),role:"assistant",kind:"progress",status:"interrupted",
-                identity:format!("{key}:0"),at,new_turn:false},locator,None)?;
+                identity:format!("{key}:0"),at,new_turn:false,cover:Mode::default(),event:false},locator,None)?;
             return Ok(())
         }
         return a.finish_turn(pilot,c,&c.turn,"interrupted",&at)
@@ -220,12 +220,17 @@ pub(super) fn consume(a:&mut Archive<'_>, pilot:&str, c:&mut Cursor,v:&Value,loc
     let mut ids=Vec::new();
     let key=if !id.is_empty(){id.to_string()}else if let Some(i)=v["step_index"].as_u64(){format!("step-{i}")}
         else {format!("{}:{}:{}",at,c.line,util::sha256_hex(pieces.first().map_or("",|p|&p.2).as_bytes()))};
-    for (i,(role,kind,text)) in pieces.into_iter().enumerate() {
+    let mut parts=pieces.into_iter().enumerate().peekable();
+    while let Some((i,(role,kind,text)))=parts.next() {
         let st=if role!="assistant" {"complete"} else if who=="user" {"unknown"}
             else if kind=="progress" && status(state)!="interrupted" {"partial"}
             else {status(state)};
         let new_turn=pilot!="codex" || c.turn.is_empty() || c.turn==c.parent;
-        let row=Row{text,role,kind,status:st,identity:format!("{key}:{i}"),at:at.clone(),new_turn};
+        let mut cover=Mode::default();
+        if role=="quote" {
+            if let Some((_,("user","annotation",annotation)))=parts.peek() {cover.observe(annotation);}
+        }
+        let row=Row{text,role,kind,status:st,identity:format!("{key}:{i}"),at:at.clone(),new_turn,cover,event};
         ids.push(a.insert(pilot,c,&row,locator,mirror.as_ref().and_then(|v|v.get(i)).map(String::as_str))?);
     }
     if pairable && mirror.is_none(){c.mirrors.push_back(ids);}

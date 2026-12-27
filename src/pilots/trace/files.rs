@@ -142,6 +142,7 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             if !id.is_empty(){
                 if known.is_some_and(|k|k!=id){a.coverage.gaps+=1;return Ok(())}
                 if codex && admitted && safe_id(id)!=c.session {a.coverage.gaps+=1;return Ok(())}
+                if c.session!=safe_id(id) {c.mode=None;}
                 c.session=safe_id(id);
             }
             if parse::is_child(p){a.coverage.children+=1;return Ok(())}

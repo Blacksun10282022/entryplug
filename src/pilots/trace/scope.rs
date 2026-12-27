@@ -9,7 +9,8 @@ use serde_json::Value;
 pub(super) fn start(a:&mut Archive)->Fallible<()> {
     if !a.db.query_row("SELECT EXISTS(SELECT 1 FROM trace_checks WHERE pilot='codex'
         AND json_extract(report,'$.turn_scope')=1)",[],|r|r.get::<_,bool>(0))? {
-        let mut q=a.db.prepare("SELECT id FROM messages WHERE pilot='codex' AND kind<>'scope_break'")?;
+        let mut q=a.db.prepare("SELECT id FROM messages WHERE pilot='codex' AND (kind<>'scope_break'
+            OR EXISTS(SELECT 1 FROM trace_isolated i WHERE i.id=messages.id))")?;
         let ids=q.query_map([],|r|r.get(0))?.collect::<Result<std::collections::HashSet<String>,_>>()?;
         if !ids.is_empty(){a.recheck=Some(ids);}
     }
@@ -52,7 +53,8 @@ pub(super) fn leave(a:&mut Archive,c:&mut Cursor,locator:&str,turn:&str,at:&str)
     // voice delegation. Retract its pieces only for a matching turn ID.
     let pending=c.pending_voice.remove(turn) || (!c.turn_cwd && !turn.is_empty() && turn==c.turn);
     let mut q=a.db.prepare_cached("SELECT id FROM messages WHERE pilot='codex' AND session=?1
-        AND (ordinal>?2 OR (?3 AND turn_id=?4)) AND kind<>'scope_break'
+        AND (ordinal>?2 OR (?3 AND turn_id=?4)) AND (kind<>'scope_break'
+        OR EXISTS(SELECT 1 FROM trace_isolated i WHERE i.id=messages.id))
         AND (source LIKE 'thread_history_1.sqlite#%' OR substr(source,1,length(?5))=?5)")?;
     for row in q.query_map(params![c.session,c.ordinal,pending,turn,prefix],|r|r.get(0))? {
         a.recheck.get_or_insert_with(Default::default).insert(row?);

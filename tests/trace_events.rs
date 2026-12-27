@@ -2319,14 +2319,15 @@ fn preview_archive_guard_edges() {
     s.sync();
     {
         let db = s.db();
-        db.execute_batch("PRAGMA user_version = 37;").unwrap();
+        // 37 stores private capture state. The next unknown version must still fail closed.
+        db.execute_batch("PRAGMA user_version = 38;").unwrap();
     }
     let out = s.command(&["trace", "sync"]).output().unwrap();
     assert!(!out.status.success());
     {
         let db = s.db();
         let ver: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 37);
+        assert_eq!(ver, 38);
         db.execute_batch("DROP TABLE IF EXISTS trace_links; CREATE TABLE trace_links(x TEXT);")
             .unwrap();
     }
@@ -2342,7 +2343,7 @@ fn preview_archive_guard_edges() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, 37);
+        assert_eq!(ver, 38);
         assert!(has_x);
     }
 }

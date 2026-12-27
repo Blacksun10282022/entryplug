@@ -1,5 +1,6 @@
 //! V3 uses native sources only. The private archive and its source cursors commit together.
 //! A searchable index can be dropped and rebuilt without resetting ingestion.
+mod capture;
 mod files;
 mod lineage;
 mod mask;
@@ -8,7 +9,7 @@ mod scope;
 mod sources;
 
 pub use mask::mask_sensitive;
-use crate::{config::Config, store::runtime, util};
+use crate::{config::Config, privacy::Mode, store::runtime, util};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,6 +33,13 @@ CREATE INDEX IF NOT EXISTS session_order ON messages(pilot,session,ordinal);
 CREATE INDEX IF NOT EXISTS message_at ON messages(at,id);
 CREATE INDEX IF NOT EXISTS reply_parent ON messages(parent_id) WHERE role='assistant' AND kind='final';
 CREATE INDEX IF NOT EXISTS by_turn ON messages(pilot,session,turn_id);
+CREATE TABLE IF NOT EXISTS trace_isolated(
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  body TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trace_controls(
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  pilot TEXT NOT NULL, session TEXT NOT NULL, isolated INTEGER NOT NULL, paused INTEGER NOT NULL, directive INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS session_controls ON trace_controls(pilot,session) WHERE directive;
 CREATE TABLE IF NOT EXISTS trace_interruptions(parent_id TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_sources(key TEXT PRIMARY KEY,cursor TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT NULL);";
@@ -54,6 +62,9 @@ struct Cursor {
     active_node:Option<[u8;32]>,
     // Replay pre-marker sources once, including previously admitted voice turns.
     scope_markers:bool,
+    // Durable state is per pilot/session, never per path, turn or caller.
+    #[serde(skip)] mode:Option<Mode>,
+    #[serde(skip)] replay_prefix:bool,
     #[serde(skip)] replaying:bool,
     #[serde(skip)] reply:Vec<(String,&'static str)>,
     // Track an immediately preceding quote from the same message so an annotation links to it
@@ -105,13 +116,22 @@ impl Archive<'_> {
             // A richer item confirms the existing event, including one from an earlier sync.
             // Preserve the original identity, ordinal and links to the owner's prompt.
             if !self.dry {
-                let role:String=self.db.prepare_cached("UPDATE messages SET
+                if matches!(row.role,"automation"|"quote") {self.disown(pilot,c,id,row)?;}
+                if row.role=="user" {self.confirm(id,row)?;}
+                let role:Option<String>=self.db.prepare_cached("UPDATE messages SET
                     role=CASE WHEN role='automation' OR (role='quote' AND ?1='user') THEN role ELSE ?1 END,
                     kind=CASE WHEN kind='automation' OR (role='quote' AND ?1='user') OR ?2='unknown' THEN kind ELSE ?2 END,
                     status=CASE WHEN ?3='unknown' OR status='interrupted' THEN status ELSE ?3 END,
                     source=CASE WHEN source LIKE 'thread_history_1.sqlite#%' THEN source ELSE ?4 END,
-                    at=CASE WHEN at='' THEN ?5 ELSE at END WHERE id=?6 AND session=?7 RETURNING role")?
-                    .query_row(params![row.role,kind,row.status,source,row.at,id,c.session],|r|r.get(0))?;
+                    at=CASE WHEN at='' THEN ?5 ELSE at END WHERE id=?6 AND session=?7 AND kind<>'scope_break' RETURNING role")?
+                    .query_row(params![row.role,kind,row.status,source,row.at,id,c.session],|r|r.get(0)).optional()?;
+                let Some(role)=role else {
+                    self.db.prepare_cached("UPDATE trace_isolated SET
+                        kind=CASE WHEN kind='automation' OR ?1='unknown' THEN kind ELSE ?1 END,
+                        status=CASE WHEN ?2='unknown' OR status='interrupted' THEN status ELSE ?2 END WHERE id=?3")?
+                        .execute(params![kind,row.status,id])?;
+                    return Ok(id.into())
+                };
                 match role.as_str() {
                     "user"=>{c.automated_parent=false;}
                     "automation"=>{
@@ -131,10 +151,10 @@ impl Archive<'_> {
             }
             return Ok(id.into())
         }
-        let (body,n)=mask_sensitive(&row.text);
         // A Claude fork copies transcript rows under a new session, retaining their UUID.
         let scope=if pilot=="claude-code" && row.identity.split_once(':').is_some_and(|(x,_)|x.len()==36 && x.matches('-').count()==4) {""} else {&c.session};
         let mut id=util::sha256_hex(format!("{pilot}\0{scope}\0{}\0{}",row.identity,row.role).as_bytes());
+        let projection=source.starts_with("thread_history_1.sqlite#");
         let msg_key=row.identity.rsplit_once(':').map_or(row.identity.as_str(),|(k,_)|k);
         // A quote stays unattributed unless a valid user parent already owns the turn;
         // keep existing user attribution intact and clear only stale automation ownership.
@@ -145,13 +165,21 @@ impl Archive<'_> {
         }
         // A projected Codex user item can have a different ID from its rollout.
         // Reconcile only across backends. Two real identical messages still count twice.
-        if pilot=="codex" && !c.turn.is_empty(){
-            let alternative:Option<String>=self.db.prepare_cached(
-                "SELECT id FROM messages WHERE pilot='codex' AND session=? AND turn_id=? AND role=?
-                 AND (source LIKE 'thread_history_1.sqlite#%')<>? AND body=? AND ordinal=? LIMIT 1")?
-                .query_row(params![c.session,c.turn,row.role,source.starts_with("thread_history_1.sqlite#"),body,c.ordinal+1],|r|r.get(0)).optional()?;
-            if let Some(original)=alternative {id=original;}
+        if pilot=="codex" && !c.turn.is_empty() {
+            let alternate=self.db.prepare_cached(
+                "SELECT m.id,coalesce(i.body,m.body),coalesce(t.paused,0)
+                 FROM messages m LEFT JOIN trace_isolated i USING(id) LEFT JOIN trace_controls t USING(id)
+                 WHERE m.pilot='codex' AND m.session=? AND turn_id=? AND (source LIKE 'thread_history_1.sqlite#%')<>?
+                 AND ordinal=? AND (coalesce(i.role,m.role)=? OR t.paused) LIMIT 1")?
+                .query_row(params![c.session,c.turn,projection,c.ordinal+1,row.role],|r|
+                    Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
+            if let Some((original,saved,paused))=alternate {
+                if paused || saved==mask_sensitive(&row.text).0 {id=original;}
+            }
         }
+        let (mode,directive,provisional)=self.policy(pilot,c,row,&id)?;
+        let hidden=mode.isolated || mode.paused || provisional;
+        let (body,n)=if mode.paused || provisional {(String::new(),0)} else {mask_sensitive(&row.text)};
         let previous=c.parent.clone();
         let quoted=if row.role=="quote" {
             c.quote=Some((msg_key.into(),id.clone()));
@@ -172,37 +200,46 @@ impl Archive<'_> {
         c.ordinal+=1;
         c.seen+=1;
         if row.at.is_empty() { c.gaps+=1; }
+        let (public_role,public_body,public_status,public_kind)=if hidden {
+            ("automation","","unknown","scope_break")
+        } else {(row.role,body.as_str(),row.status,kind)};
         if pilot=="codex" && self.recheck.as_mut().is_some_and(|old|old.remove(&id)) && !self.dry {
             // A rejected segment may previously have owned an in-scope reply.
             self.db.prepare_cached("UPDATE messages SET ordinal=?,turn_id=?,parent_id=?,
-                kind=CASE WHEN ?='unattributed' THEN 'unattributed' ELSE kind END WHERE id=?")?
-                .execute(params![c.ordinal,c.turn,parent,kind,id])?;
+                kind=CASE WHEN ?='unattributed' AND kind<>'scope_break' THEN 'unattributed' ELSE kind END WHERE id=?")?
+                .execute(params![c.ordinal,c.turn,parent,public_kind,id])?;
         }
         let added=if self.dry {
             !self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?
         } else {
             self.db.prepare_cached("INSERT INTO messages(id,pilot,session,at,role,body,status,kind,ordinal,source,turn_id,parent_id)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                    status=excluded.status,kind=excluded.kind,body=excluded.body
-                WHERE messages.source LIKE 'thread_history_1.sqlite#%' AND excluded.source LIKE 'thread_history_1.sqlite#%'
-                  AND (messages.status<>excluded.status OR messages.kind<>excluded.kind OR messages.body<>excluded.body)")?
-                .execute(params![id,pilot,c.session,row.at,row.role,body,row.status,kind,c.ordinal,source,c.turn,parent])?>0
+                    role=excluded.role,status=excluded.status,kind=excluded.kind,body=excluded.body
+                WHERE messages.kind<>'scope_break' AND messages.session=excluded.session AND (excluded.kind='scope_break'
+                  OR (messages.source LIKE 'thread_history_1.sqlite#%' AND excluded.source LIKE 'thread_history_1.sqlite#%'
+                    AND (messages.status<>excluded.status OR messages.kind<>excluded.kind OR messages.body<>excluded.body)))")?
+                .execute(params![id,pilot,c.session,row.at,public_role,public_body,public_status,public_kind,c.ordinal,source,c.turn,parent])?>0
         };
+        if !self.dry && (directive || hidden) {
+            self.route(pilot,c,&id,mode,directive)?;
+            if mode.isolated && !mode.paused && !provisional && (added || projection) {self.isolate(&id,&body,row,kind,projection)?;}
+        }
         // Replay matching source rows without counting an existing message twice.
         let rebuilt=!added && c.replaying && !self.dry && self.db.prepare_cached(
             "UPDATE messages SET turn_id=?,parent_id=?,kind=?,status=?,ordinal=?
-             WHERE id=? AND session=? AND source=? AND body=? AND pilot=?")?
-            .execute(params![c.turn,parent,kind,row.status,c.ordinal,id,c.session,source,body,pilot])?==1;
+             WHERE id=? AND session=? AND source=? AND body=? AND pilot=? AND (kind<>'scope_break' OR ?='scope_break')")?
+            .execute(params![c.turn,parent,public_kind,public_status,c.ordinal,id,c.session,source,public_body,pilot,public_kind])?==1;
         if added || rebuilt {
             if rebuilt && row.role=="user"{self.db.execute("DELETE FROM trace_interruptions WHERE parent_id=?",[&id])?;}
             if pilot=="claude-code" {c.reply.push((id.clone(),if row.role=="assistant"{row.kind}else if row.role=="quote"{"part"}else{"root"}));}
             if rebuilt {return Ok(id)}
-            if !self.dry && self.legacy.is_some() && !body.is_empty(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
+            if !self.dry && self.legacy.is_some() && !public_body.is_empty(){self.db.execute("INSERT INTO mirrored VALUES(?)",[&id])?;}
             self.stats.turns_written+=1;
             self.stats.masked_hits+=n;
             if let Some(day)=row.at.get(..10) { self.days.insert(day.to_string()); }
         } else if pilot=="claude-code" {
-            let existing:Option<(String,String)>=self.db.prepare_cached("SELECT session,body FROM messages WHERE id=?")?
+            let existing:Option<(String,String)>=self.db.prepare_cached("SELECT session,coalesce(i.body,m.body)
+                FROM messages m LEFT JOIN trace_isolated i USING(id) WHERE m.id=?")?
                 .query_row([&id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             if let Some((session,stored))=existing {
                 let conflict=stored!=body;
@@ -219,6 +256,10 @@ impl Archive<'_> {
             self.db.execute("UPDATE messages SET status=? WHERE pilot=? AND session=? AND turn_id=? AND role='assistant'
                              AND status<>? AND status<>'interrupted' AND (kind='final' OR ?='interrupted')",
                              params![status,pilot,c.session,turn,status,status])?;
+            self.db.prepare_cached("UPDATE trace_isolated SET status=?1 WHERE role='assistant' AND status<>'interrupted'
+                AND (kind='final' OR ?1='interrupted') AND id IN
+                (SELECT id FROM messages WHERE pilot=?2 AND session=?3 AND turn_id=?4 AND kind='scope_break')")?
+                .execute(params![status,pilot,c.session,turn])?;
             // An explicit cancellation before any assistant text is evidence of a stop,
             // not a reason to synthesize an empty message or modify the owner's prompt.
             if status=="interrupted" {
@@ -267,17 +308,19 @@ impl Archive<'_> {
 }
 
 fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fallible<TraceStats>{
+    if root.join(".plug-off").try_exists()? {return Err("plug is out at source; capture is disabled".into())}
     let filter=if filter=="all" {"all"} else {super::PilotKind::from_str(filter).ok_or("unknown pilot")?.name()};
     let path=cfg.kb_dir().join("archive-v3.sqlite");
     let _guard=if dry {None} else {Some(runtime::state_lock(&cfg.kb_dir(),"trace-v3.lock")?)};
     // Old preview archives may contain misattributed messages. Replaying just
     // their cursors cannot remove those rows. Check before any writable open.
-    const LINK_VER:i64=36;
+    const ARCHIVE_VER:i64=37;
     let mut upgrade_links=false;
+    let mut preview_existing=false;
     if path.is_file() {
         let saved=crate::store::open_ro(&path)?;
         let ver:i64=saved.query_row("PRAGMA user_version",[],|r|r.get(0))?;
-        if ver>LINK_VER || ver<0 {
+        if ver>ARCHIVE_VER || ver<0 {
             return Err(format!("unsupported archive schema version {ver}; keep it intact and upgrade plug").into())
         }
         let (has_msgs,has_links,cols):(bool,bool,i64)=saved.query_row(
@@ -287,9 +330,14 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
             [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let old=has_msgs && cols!=3;
         upgrade_links=has_links && cols!=3;
-        let unverified=old || upgrade_links || (has_msgs || has_links) && ver<LINK_VER;
+        let private=ver==ARCHIVE_VER && saved.query_row("SELECT count(*)=2 FROM sqlite_schema
+            WHERE type='table' AND name IN ('trace_controls','trace_isolated')",[],|r|r.get::<_,bool>(0))?;
+        preview_existing=private;
+        let unverified=old || upgrade_links || (has_msgs || has_links) && !private;
         let stale_links=unverified && has_links && saved.query_row("SELECT EXISTS(SELECT 1 FROM trace_links)",[],|r|r.get(0))?;
-        if stale_links || unverified && has_msgs && saved.query_row(if old {
+        if stale_links || unverified && has_msgs && saved.query_row(if !private {
+            "SELECT EXISTS(SELECT 1 FROM messages)"
+        } else if old {
             "SELECT EXISTS(SELECT 1 FROM messages WHERE pilot IN ('claude-code','antigravity'))"
         } else {
             "SELECT EXISTS(SELECT 1 FROM messages WHERE pilot='claude-code')"
@@ -297,11 +345,11 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
             return Err("unverified preview archive; keep it intact and run trace backfill --from <original-project-root> in a fresh workspace".into())
         }
     }
-    let db=if dry && path.is_file() {
+    let db=if dry && preview_existing {
         crate::store::open_ro(&path)?
     } else {
         let db=if dry {Connection::open_in_memory()?} else {Connection::open(&path)?};
-        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;")?;
+        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         db.execute_batch(SCHEMA)?;
         db
     };
@@ -311,8 +359,9 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
         db.execute_batch("BEGIN IMMEDIATE")?;
         if upgrade_links {db.execute_batch("ALTER TABLE trace_links ADD COLUMN parent BLOB;
             ALTER TABLE trace_links ADD COLUMN reply TEXT; ALTER TABLE trace_links ADD COLUMN phase TEXT;")?;}
-        if db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?<LINK_VER {
-            db.execute_batch(&format!("PRAGMA user_version={LINK_VER};"))?;
+        if db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?<ARCHIVE_VER {
+            db.execute_batch(&format!("PRAGMA user_version={ARCHIVE_VER};"))?;
+            db.execute_batch("DELETE FROM trace_sources; DELETE FROM trace_checks")?;
         }
         if a.legacy.is_some(){db.execute_batch("CREATE TEMP TABLE mirrored(id TEXT PRIMARY KEY)")?;}
     }
