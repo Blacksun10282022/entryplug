@@ -62,6 +62,80 @@ impl Project {
     }
 }
 
+
+#[test]
+fn separate_excerpts_require_intent_and_never_join_an_ordinary_handoff() {
+    let p=Project::new();
+    let at="2026-12-26T12:01:11+11:00";
+    for (i,body) in ["不用素体，OrchidSample","不要记录。OrchidPaused","恢复记录，OrchidExtra","恢复素体，ordinarybird"].iter().enumerate(){
+        p.update(i==0,"sample",i as u32,at,body);
+    }
+    p.run(&["trace","sync"]);
+    p.run(&["index"]);
+    let find=|args:&[&str]|serde_json::from_str::<Value>(&p.run(args)).unwrap();
+    let hidden=find(&["catchup","--isolated","--topic","oRCHID","--blind","--json"]);
+    assert_eq!(hidden["turns"].as_array().unwrap().len(),2);
+    assert!(!hidden.to_string().contains("peer-only") && !hidden.to_string().contains("Paused"));
+    let row=&hidden["turns"][0]["message"];
+    let id=row["id"].as_str().unwrap();
+    let session=row["session"].as_str().unwrap();
+    assert_eq!(find(&["catchup","--isolated","--id",id,"--json"])["turns"][0]["message"],*row);
+    assert_eq!(find(&["catchup","--isolated","--session",session,"--json"])["turns"].as_array().unwrap().len(),4);
+    assert_eq!(find(&["catchup","--isolated","--session",session,"--before","2026-01-01","--json"])["turns"],json!([]));
+    for args in [&["catchup","--isolated"][..],&["catchup","--isolated","--id",id,"--blind"],
+        &["handoff","open","--topic","Orchid","--focus","test","--isolated","yes"]] {
+        assert!(!p.command(args).output().unwrap().status.success());
+    }
+    let plain=p.run(&["catchup","--json"]);
+    assert!(plain.contains("ordinarybird") && !plain.contains("Orchid"));
+    assert!(!p.run(&["search","OrchidSample","--scope","logs","--history","--json"]).contains("不用素体"));
+    for args in [&["catchup","--id",id,"--json"][..],&["handoff","open","--topic","Orchid","--focus","test"]] {
+        let output=p.command(args).output().unwrap();
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("OrchidSample"));
+    }
+    let mut child=p.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut pipe=child.stdin.take().unwrap();
+    for (i,a) in [json!({"id":id}),json!({"isolated":true}),json!({"isolated":true,"id":id})].iter().enumerate() {
+        writeln!(pipe,"{}",json!({"jsonrpc":"2.0","id":i+1,"method":"tools/call","params":{"name":"catchup","arguments":a}})).unwrap();
+    }
+    drop(pipe);
+    let reply=String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let results=reply.lines().map(|s|serde_json::from_str::<Value>(s).unwrap()["result"].clone()).collect::<Vec<_>>();
+    assert_eq!(results.len(),3);
+    assert!(!results[0].to_string().contains("Orchid"));
+    assert_eq!(results[1]["isError"],true);
+    assert!(results[2].to_string().contains("Orchid"));
+    fs::write(p.0.join("plug.yaml"),format!("shape_version: 2\nexclude: ['archive-v3/{id}.md']\n")).unwrap();
+    assert_eq!(find(&["catchup","--isolated","--id",id,"--json"])["turns"],json!([]));
+    fs::write(p.0.join(".plug-off"),"").unwrap();
+    assert!(!p.command(&["catchup","--isolated","--topic","Orchid"]).output().unwrap().status.success());
+}
+
+#[test]
+fn a_separate_day_cannot_reappear_through_a_legacy_mirror_or_preview() {
+    let p=Project::new();
+    fs::write(p.0.join("plug.yaml"),"shape_version: 2\nlogs: daily\n").unwrap();
+    fs::create_dir(p.0.join("daily")).unwrap();
+    p.update(true,"demo",1,"2026-11-06T12:00:00Z","不用素体，confidentialjasper");
+    p.update(true,"other",1,"2026-11-06T14:00:00Z","daylightamber");
+    p.run(&["trace","sync"]);
+    let db=rusqlite::Connection::open(p.0.join(".kb/archive-v3.sqlite")).unwrap();
+    let day:String=db.query_row("SELECT substr(at,1,10) FROM messages WHERE kind='scope_break' LIMIT 1",[],|r|r.get(0)).unwrap();
+    fs::write(p.0.join(format!("daily/{day}.md")),"## 12:00 · codex · 主人\nconfidentialjasper").unwrap();
+    fs::write(p.0.join("daily/2025-01-01.md"),"## 12:00 · codex · 主人\nordinaryarchive").unwrap();
+    fs::write(p.0.join("daily/2025-01-02.md"),"## 12:00 · codex · 主人\n不用素体，confidentialjasper").unwrap();
+    p.run(&["index"]);
+    let find=|topic:&str|p.run(&["search",topic,"--scope","logs","--history","--json"]);
+    assert!(find("daylightamber").contains("archive-v3/"));
+    assert!(find("ordinaryarchive").contains("2025-01-01.md"));
+    assert!(!find("confidentialjasper").contains("logs/"));
+    assert!(!p.run(&["review","--topic","confidentialjasper","--since","2025-01-01","--json"]).contains(&format!("{day}.md")));
+    assert!(!p.run(&["review","--topic","confidentialjasper","--since","2025-01-01","--json"]).contains("2025-01-02.md"));
+    db.execute_batch("PRAGMA user_version=36").unwrap();
+    assert!(!p.command(&["catchup","--json"]).output().unwrap().status.success());
+    assert!(!find("daylightamber").contains("archive-v3/"));
+}
+
 #[test]
 fn rotated_same_session_restarts_ordinals_without_erasing_later_owner_input() {
     let p=Project::new();

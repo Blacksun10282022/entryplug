@@ -45,3 +45,18 @@ pub(crate) fn legacy_omit(cfg:&crate::config::Config)->Option<std::collections::
     let rows=q.query_map([],|r|r.get::<_,String>(0)).ok()?;
     rows.collect::<Result<_,_>>().ok()
 }
+
+// Legacy files lack session IDs. Check the speaker, not arbitrary mentions.
+pub(crate) fn controlled_export(text:&str)->bool {
+    let mut owner=false;
+    for line in text.lines().map(str::trim).filter(|s|!s.is_empty()) {
+        if line.starts_with("## ") && line.contains(" · ") {
+            owner=line.ends_with(" · 主人");
+        } else if owner {
+            let input=line.strip_prefix("<USER_REQUEST>").unwrap_or(line).split("</USER_REQUEST>").next().unwrap();
+            if Mode::default().observe(input){return true;}
+            owner=false;
+        }
+    }
+    false
+}

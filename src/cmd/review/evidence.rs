@@ -184,7 +184,7 @@ pub(super) fn collect_matching_logs(
                 || cfg.is_excluded(&cfg.rel(&p)) {
                 continue;
             }
-            let hits = tm.map_or(1, |m| fs::read_to_string(&p).map_or(0, |t| m.count_mentions(&t)));
+            let hits = tm.map_or(1, |m| fs::read_to_string(&p).ok().filter(|t|!crate::privacy::controlled_export(t)).map_or(0, |t| m.count_mentions(&t)));
             if hits > 0 {
                 days.entry(day.into()).or_default().1 = hits;
             }
