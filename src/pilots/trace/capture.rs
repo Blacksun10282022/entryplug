@@ -59,8 +59,13 @@ impl Archive<'_>{
             // A rotated file may repeat only the public preamble. Recheck the
             // current session before allowing the first genuinely new item.
             if c.mode.is_none() || !c.replay_prefix {
+                // Another stream cannot inherit an unconfirmed release. Until
+                // its native item arrives, this event has neither a public
+                // message nor an isolated body nor an explicit pause.
                 let prior=self.db.prepare_cached("SELECT isolated,paused FROM trace_controls t CROSS JOIN messages m USING(id)
-                    WHERE t.pilot=? AND t.session=? AND directive AND m.rowid<? ORDER BY m.rowid DESC LIMIT 1")?
+                    WHERE t.pilot=? AND t.session=? AND directive AND m.rowid<?
+                    AND (paused OR m.kind<>'scope_break' OR EXISTS(SELECT 1 FROM trace_isolated i WHERE i.id=t.id))
+                    ORDER BY m.rowid DESC LIMIT 1")?
                     .query_row(params![pilot,c.session,known.unwrap_or(i64::MAX)],read).optional()?.unwrap_or_default();
                 restrict(&mut mode,prior);
             }

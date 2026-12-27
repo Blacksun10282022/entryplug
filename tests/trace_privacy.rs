@@ -175,6 +175,9 @@ fn mirrored_automation_cannot_release_or_pause_the_owner() {
         item("b","user","VisibleOwner"),item("c","user","不要记录"),event("user_message","恢复记录。OmittedPayload")]);
     s.sync();
     s.check();
+    append(&s.codex("next-file"),&[s.meta("room"),item("x","user","OmittedBeforeConfirmation")]);
+    s.sync();
+    s.check();
     append(&f,&[automation("d","恢复记录。OmittedPayload"),item("e","assistant","OmittedMirror"),item("f","user","OmittedNext")]);
     s.sync();
     assert_eq!(s.count("SELECT count(*) FROM messages WHERE body='VisibleOwner'"),1);
@@ -185,6 +188,32 @@ fn mirrored_automation_cannot_release_or_pause_the_owner() {
     s.sync();
     assert_eq!(s.count("SELECT count(*) FROM messages WHERE body LIKE '%Visible%'"),3);
     s.check();
+}
+
+// An archive directory may be enumerated after the active directory. The
+// split transcript must use native times, even if the later file was created
+// first, sorted first, or was the only file named by the client catalog.
+#[test]
+fn split_sessions_are_imported_in_native_time_order() {
+    for earlier in ["sessions/zzz.jsonl","archived_sessions/older.jsonl"] {
+        let s=Lab::new();
+        let mut later=item("new","user","OmittedReverseOrder");
+        later["timestamp"]=json!("2026-09-13T04:20:00Z");
+        let active=s.codex("aaa");
+        append(&active,&[s.meta("room"),later,item("go","user","恢复记录"),item("final","user","VisibleTail")]);
+        append(&s.home.join(".codex").join(earlier),&[s.meta("room"),item("old","user","不要记录")]);
+        let state=Connection::open(s.home.join(".codex/state_5.sqlite")).unwrap();
+        state.execute("CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT)",[]).unwrap();
+        state.execute("INSERT INTO threads VALUES('room',?,?)",params![active.to_str(),s.root.to_str()]).unwrap();
+        let mut reply=s.node("r","p","assistant","OmittedSplitClaude");
+        reply["timestamp"]=json!("2026-09-13T04:20:00Z");
+        append(&s.claude("aaa"),&[reply]);
+        append(&s.claude("zzz"),&[s.node("p","","user","不要记录")]);
+        s.sync();
+        s.check();
+        assert_eq!(s.count("SELECT count(*) FROM messages WHERE body='VisibleTail'"),1);
+        assert!(s.sync().contains("0 turns"));
+    }
 }
 
 // Some writers replace a file with only the opening messages and a new

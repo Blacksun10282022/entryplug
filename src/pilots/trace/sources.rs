@@ -57,12 +57,14 @@ pub(super) fn native(a:&mut Archive<'_>,pilot:&str,root:&str)->Fallible<()>{
             let base=std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(||home.join(".claude"));
             let slug=root.replace([':', '/'],"-");
             let sanitized=root.chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'-'}).collect::<String>();
+            let mut batch=files::Batch::default();
             for dir in list(&base.join("projects")){
                 let s=norm(&dir.file_name().unwrap_or_default().to_string_lossy());
                 if s!=slug && s!=sanitized{continue}
                 let mut paths=Vec::new();jsonl(&dir,1,&mut paths);
-                for path in paths {files::ingest(a,pilot,&path,root,Session::Unknown,false)?;}
+                for path in paths {batch.scan(a,pilot,&path,root,Session::Unknown,false)?;}
             }
+            batch.finish(a,pilot,root)?;
         }
         "codex"=>{
             let base=std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(||home.join(".codex"));
@@ -76,6 +78,7 @@ pub(super) fn native(a:&mut Archive<'_>,pilot:&str,root:&str)->Fallible<()>{
 }
 
 fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
+    let mut batch=files::Batch::default();
     let mut paths=Vec::new();
     for d in ["sessions","archived_sessions"] {jsonl(&base.join(d),5,&mut paths)}
     let existing:HashSet<String>=paths.iter().map(|p|norm(&util::posix_str(p))).collect();
@@ -101,7 +104,7 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
                 let job=parse::is_job(&source)||parse::is_job(&origin);
                 if existing.contains(&p) {
                     if let Some(path)=paths.iter().find(|f|norm(&util::posix_str(f))==p) {
-                        files::ingest(a,"codex",path,root,Session::Mapped(&id),job)?;
+                        batch.scan(a,"codex",path,root,Session::Mapped(&id),job)?;
                         mapped.insert(p);
                     }
                 } else {
@@ -118,8 +121,9 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
         }
     }
     for p in paths{
-        if !mapped.contains(&norm(&util::posix_str(&p))) {files::ingest(a,"codex",&p,root,Session::Unknown,false)?;}
+        if !mapped.contains(&norm(&util::posix_str(&p))) {batch.scan(a,"codex",&p,root,Session::Unknown,false)?;}
     }
+    batch.finish(a,"codex",root)?;
     // A moved rollout can still be discovered above. Its workspace boundary
     // must be known before considering a projection with only thread metadata.
     if !fallback.is_empty() {

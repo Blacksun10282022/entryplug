@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs::{self,File};
 use std::io::{BufRead,BufReader,Read,Seek,SeekFrom,Write};
-use std::path::Path;
+use std::path::{Path,PathBuf};
 
 const PREFIX:u64=4096;
 const MAX_LINE:u64=32*1024*1024;
@@ -72,7 +72,56 @@ fn next(reader:&mut impl BufRead, pilot:&str, buf:&mut Vec<u8>)->std::io::Result
 
 // A directory name identifies the conversation, never its workspace.
 pub(super) enum Session<'a> {Unknown, Candidate(&'a str), Mapped(&'a str)}
+
+// A rollout can be split between active and archived directories. A path,
+// directory order or catalog row order is not a chronology. Queue only files
+// with new bytes, keep independent sessions in discovery order, and inspect
+// timestamps only when multiple changed files name the same native session.
+struct Pending {path:PathBuf,mapped:Option<String>,job:bool,offset:u64}
+#[derive(Default)]
+pub(super) struct Batch {
+    index:std::collections::HashMap<String,usize>,
+    groups:Vec<Vec<Pending>>,
+}
+impl Batch {
+    pub fn scan(&mut self,a:&mut Archive,pilot:&str,path:&Path,root:&str,session:Session<'_>,job:bool)->Fallible<()>{
+        stream(a,pilot,path,root,session,job,Some(self))
+    }
+    pub fn finish(self,a:&mut Archive,pilot:&str,root:&str)->Fallible<()>{
+        for mut group in self.groups {
+            if group.len()>1 {group.sort_by_cached_key(|p|p.first_time(pilot));}
+            for p in group {
+                let session=p.mapped.as_deref().map_or(Session::Unknown,Session::Mapped);
+                ingest(a,pilot,&p.path,root,session,p.job)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Pending {
+    fn first_time(&self,pilot:&str)->Option<(std::time::SystemTime,Option<std::time::SystemTime>)>{
+        let mut f=File::open(&self.path).ok()?;
+        let fallback=f.metadata().ok().and_then(|m|m.created().or_else(|_|m.modified()).ok());
+        f.seek(SeekFrom::Start(self.offset)).ok()?;
+        let mut input=BufReader::new(f.take(MAX_LINE));
+        let mut buf=Vec::new();
+        for _ in 0..32 {
+            match next(&mut input,pilot,&mut buf).ok()?.0 {
+                Record::Json(v) if v["type"]!="session_meta"=> {
+                    if let Ok(t)=chrono::DateTime::parse_from_rfc3339(parse::field(&v,"timestamp")) {return Some((t.into(),fallback))}
+                }
+                Record::End|Record::Incomplete=>break,
+                _=>{}
+            }
+        }
+        fallback.map(|at|(at,fallback))
+    }
+}
+
 pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:Session<'_>,job:bool)->Fallible<()>{
+    stream(a,pilot,path,root,session,job,None)
+}
+fn stream(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:Session<'_>,job:bool,batch:Option<&mut Batch>)->Fallible<()>{
     let (known,mapped)=match session {
         Session::Unknown=>(None,false), Session::Candidate(id)=>(Some(id),false), Session::Mapped(id)=>(Some(id),true)
     };
@@ -104,6 +153,22 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
+    if let Some(batch)=batch {
+        let mut id=c.session.clone();
+        if !same && !mapped {
+            if let Record::Json(v)=next(&mut rd,pilot,&mut buf)?.0 {
+                if codex && v["type"]=="session_meta" {
+                    if sources::norm(parse::field(&v["payload"],"cwd"))!=root {return Ok(())}
+                    if parse::is_child(&v["payload"]) {a.coverage.children+=1;return Ok(())}
+                }
+                let native=if codex {parse::field(&v["payload"],"id")} else {parse::field(&v,"sessionId")};
+                if !native.is_empty(){id=safe_id(native);}
+            }
+        }
+        let idx=*batch.index.entry(id).or_insert_with(||{batch.groups.push(Vec::new());batch.groups.len()-1});
+        batch.groups[idx].push(Pending{path:path.into(),mapped:known.map(String::from),job,offset:c.offset});
+        return Ok(())
+    }
     let mut trusted=if same {!c.outside} else {root.is_empty() || mapped};
     let mut admitted=same || mapped;
     let links=Links(hex::decode(&key)?);
