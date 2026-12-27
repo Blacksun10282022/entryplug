@@ -28,7 +28,7 @@ jobs:
             bin: target/release/plug
             asset: plug-linux-x86_64
             arch: X64
-          - os: macos-latest
+          - os: macos-15
             bin: target/release/plug
             asset: plug-macos-arm64
             arch: ARM64
