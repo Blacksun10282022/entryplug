@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="560" viewBox="0 0 1000 560" role="img" aria-labelledby="title desc">
-<title id="title">entryplug 架构：素体与装备</title>
-<desc id="desc">驾驶员（Claude Code、Codex 或 Antigravity）向机器查询；机器是纯 Rust 单文件二进制，提供只读 MCP 搜索，读取素体（规则、记录、记忆、事实）和装备（说明书与字典）。直接改受保护文件会被暴走封锁（三驾驶员统一的 PreToolUse 工作区锁、Claude deny 规则加 pre-commit 钩子）拦下。驾驶员改为写记录和 Unified Diff 改装申请，交给主人；主人是唯一的批准者，由他写入素体和装备。任何对外的动作都会被出击封锁（plug gate pretool）拦下。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="670" viewBox="0 0 1000 670" lang="zh-CN" role="img" aria-labelledby="title desc">
+<title id="title">EntryPlug 怎样让三个 AI 客户端共享本机项目资料</title>
+<desc id="desc">三个客户端通过只读 MCP 工具查项目资料、接续已同步的对话、核对共享记忆。直接改受保护文件会被拦下，驾驶员可以提交改装申请，由主人审阅决定。外发前要征得许可，钩子会拦截能识别的外发命令。</desc>
 <style>
 .title{font-family:'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;font-size:26px;font-weight:700;letter-spacing:0.5px}
 .subt{font-family:'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;font-size:18.5px}
@@ -52,23 +52,77 @@
 @keyframes f31{0%,46.67%{opacity:0}48.75%{opacity:1.0}77.50%{opacity:1.0}80.00%,100%{opacity:0}}
 @keyframes f32{0%,80.00%{opacity:0}82.08%{opacity:1.0}95.83%{opacity:1.0}98.33%,100%{opacity:0}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+@keyframes tracking{to{transform:rotate(360deg)}}.scanner{animation:tracking 26s linear infinite}.cmd{font:700 20px Consolas,"Liberation Mono",monospace}.why{font:500 15.5px "Segoe UI",Arial,"Microsoft YaHei",sans-serif}.tag{font-weight:700}.subt{font-size:17.5px}
+.spin{animation:tracking 48s linear infinite}.counter{animation:tracking 36s linear infinite reverse}.hull{animation:breatheSmall 5s ease-in-out infinite}@keyframes breatheSmall{50%{transform:translateY(-5px)}}
 </style>
 <defs>
+
+<radialGradient id="well"><stop stop-color="#122e41"/><stop offset=".65" stop-color="#0c1f31"/><stop offset=".94" stop-color="#05111e"/><stop offset="1" stop-color="#285568"/></radialGradient>
+<linearGradient id="shell" ><stop offset="0%" stop-color="#415570"/><stop offset="8%" stop-color="#a7bfcb"/><stop offset="30%" stop-color="#fff"/><stop offset="52%" stop-color="#e3edf3"/><stop offset="80%" stop-color="#7f97ab"/><stop offset="94%" stop-color="#465970"/><stop offset="100%" stop-color="#829bad"/></linearGradient>
+<linearGradient id="ceramic" ><stop offset="0%" stop-color="#621a0d"/><stop offset="18%" stop-color="#fa480e"/><stop offset="30%" stop-color="#ffd39a"/><stop offset="46%" stop-color="#ff7536"/><stop offset="75%" stop-color="#f44b10"/><stop offset="100%" stop-color="#822712"/></linearGradient>
+<linearGradient id="rim" ><stop offset="0%" stop-color="#020a12"/><stop offset="10%" stop-color="#6a7b8b"/><stop offset="32%" stop-color="#c8d7e9"/><stop offset="41%" stop-color="#536984"/><stop offset="62%" stop-color="#14283e"/><stop offset="90%" stop-color="#09131f"/><stop offset="100%" stop-color="#2c4758"/></linearGradient>
+<linearGradient id="metal" x1="0" x2=".6" y1="0" y2="1"><stop offset="0%" stop-color="#0d2239"/><stop offset="24%" stop-color="#3a5468"/><stop offset="47%" stop-color="#102137"/><stop offset="70%" stop-color="#223952"/><stop offset="100%" stop-color="#07111c"/></linearGradient>
+<linearGradient id="rail" ><stop offset="0%" stop-color="#034f54"/><stop offset="21%" stop-color="#44ffdc"/><stop offset="38%" stop-color="#effffd"/><stop offset="72%" stop-color="#29ffc8"/><stop offset="100%" stop-color="#019595"/></linearGradient>
+<filter id="light" x="-70%" y="-70%" width="240%" height="240%"><feGaussianBlur stdDeviation="3.2" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<path id="ticks" d="M0-153v6 M8-152.8v2 M16-152.2v2 M24-151v2 M31.8-149.7v2" fill="none" stroke="#88a8bc" stroke-width="1.4"/>
+<path id="bolt" d="M-3-2 0-4 3-2V2L0 4-3 2Z" fill="#0a1322" stroke="#8fabbc" stroke-width=".6"/>
+
 <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#d8dee4"/></pattern>
 <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="1"/><stop offset=".42" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
 <radialGradient id="halo-o" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#bc4c00" stop-opacity="0.08"/><stop offset="1" stop-color="#bc4c00" stop-opacity="0"/></radialGradient>
 <radialGradient id="halo-p" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#8250df" stop-opacity="0.08"/><stop offset="1" stop-color="#8250df" stop-opacity="0"/></radialGradient>
 <filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1000" height="560"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-<clipPath id="card"><rect x="1" y="1" width="998" height="558" rx="16"/></clipPath>
+<clipPath id="card"><rect x="1" y="1" width="998" height="668" rx="16"/></clipPath>
 <marker id="ar-1a7f37" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1 L9,5 L1,9 z" fill="#1a7f37" fill-opacity="0.85"/></marker><marker id="ar-bc4c00" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1 L9,5 L1,9 z" fill="#bc4c00" fill-opacity="0.85"/></marker><marker id="ar-cf222e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1 L9,5 L1,9 z" fill="#cf222e" fill-opacity="0.85"/></marker>
 </defs>
-<rect x="1" y="1" width="998" height="558" rx="16" fill="#ffffff"/>
-<g clip-path="url(#card)"><rect width="1000" height="560" fill="url(#dots)"/><rect width="1000" height="560" fill="url(#fade)"/><ellipse cx="804" cy="300" rx="270" ry="210" fill="url(#halo-o)"/><ellipse cx="150" cy="260" rx="190" ry="150" fill="url(#halo-p)"/></g>
-<rect x="1" y="1" width="998" height="558" rx="16" fill="none" stroke="#d0d7de"/>
-<text x="48" y="54" class="kick hk" fill="#bc4c00">ENTRYPLUG · 插入栓</text>
-<text x="952" y="54" class="kick hc" fill="#59636e" text-anchor="end">素体与装备</text>
-<text x="48" y="94" class="title" fill="#1f2328">读，畅通无阻；写，必须经过主人。</text>
-<text x="48" y="126" class="subt" fill="#59636e">不以主人的名义送出任何东西——先问。<tspan class="cursor" fill="#bc4c00"> ▍</tspan></text>
+<rect x="1" y="1" width="998" height="668" rx="16" fill="#ffffff"/>
+<g clip-path="url(#card)"><rect width="1000" height="670" fill="url(#dots)"/><rect width="1000" height="670" fill="url(#fade)"/><ellipse cx="804" cy="300" rx="270" ry="210" fill="url(#halo-o)"/><ellipse cx="150" cy="260" rx="190" ry="150" fill="url(#halo-p)"/></g>
+<rect x="1" y="1" width="998" height="668" rx="16" fill="none" stroke="#d0d7de"/>
+<g transform="translate(909 70) scale(.267)">
+<circle r="174" stroke="#a9bac7" stroke-width="1" fill="none" stroke-dasharray="2 6"/>
+<circle r="158" fill="url(#well)" stroke="#05101c" stroke-width="8"/>
+<circle r="161" stroke="#425569" stroke-width="2" fill="none" />
+<circle r="112" stroke="#174256" stroke-width="1" fill="none" />
+<circle r="93" stroke="#256273" stroke-width="1" fill="none" stroke-dasharray="4 11"/>
+<circle r="68" stroke="#1a3d51" stroke-width="1" fill="none" />
+<path d="M-107 0H107M0-107V107" fill="none" stroke="#3e7187" stroke-width="1" stroke-dasharray="1 4"/>
+<g class="spin">
+<use href="#ticks" transform="rotate(0)"/><use href="#ticks" transform="rotate(15)"/><use href="#ticks" transform="rotate(30)"/><use href="#ticks" transform="rotate(45)"/><use href="#ticks" transform="rotate(60)"/><use href="#ticks" transform="rotate(75)"/><use href="#ticks" transform="rotate(90)"/><use href="#ticks" transform="rotate(105)"/><use href="#ticks" transform="rotate(120)"/><use href="#ticks" transform="rotate(135)"/><use href="#ticks" transform="rotate(150)"/><use href="#ticks" transform="rotate(165)"/><use href="#ticks" transform="rotate(180)"/><use href="#ticks" transform="rotate(195)"/><use href="#ticks" transform="rotate(210)"/><use href="#ticks" transform="rotate(225)"/><use href="#ticks" transform="rotate(240)"/><use href="#ticks" transform="rotate(255)"/><use href="#ticks" transform="rotate(270)"/><use href="#ticks" transform="rotate(285)"/><use href="#ticks" transform="rotate(300)"/><use href="#ticks" transform="rotate(315)"/><use href="#ticks" transform="rotate(330)"/><use href="#ticks" transform="rotate(345)"/>
+<circle r="143" stroke="#4effd8" stroke-width="2" fill="none" stroke-dasharray="122 33 40 118 10 126"/>
+<circle r="156" stroke="#ff6327" stroke-width="3" fill="none" stroke-dasharray="12 18 23 160 139 138"/>
+</g>
+<g transform="rotate(0)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#ff6327" stroke-width="4" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(30)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(60)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(90)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#ff6327" stroke-width="4" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(120)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(150)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(180)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#ff6327" stroke-width="4" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(210)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(240)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(270)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#ff6327" stroke-width="4" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(300)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g><g transform="rotate(330)" ><path d="M-34-133Q0-142 34-133L31-122L24-115Q0-120-24-115L-31-122Z" fill="url(#metal)" stroke="#486377"/><path d="M-27-129Q0-135 27-129" fill="none" stroke="#496b82" stroke-width="2" /><use href="#bolt" x="-21" y="-123"/><use href="#bolt" x="21" y="-123"/><path d="M-12-124H12" fill="none" stroke="#0b1828" stroke-width="3" stroke-dasharray="2 2"/></g>
+<g class="counter">
+<circle r="111" stroke="#4effd8" stroke-width="2" fill="none" stroke-dasharray="130 55 32 132" filter="url(#light)"/>
+<circle r="105" stroke="#3d849a" stroke-width="4" fill="none" stroke-dasharray="1 6"/>
+</g>
+<g transform="rotate(0)" ><path d="M-11-175H11L0-165Z" fill="#00736d" /><path d="M-23-169h-11m57 0h11" fill="none" stroke="#455768" stroke-width="2" /></g><g transform="rotate(90)" ><path d="M-11-175H11L0-165Z" fill="#00736d" /><path d="M-23-169h-11m57 0h11" fill="none" stroke="#455768" stroke-width="2" /></g><g transform="rotate(180)" ><path d="M-11-175H11L0-165Z" fill="#00736d" /><path d="M-23-169h-11m57 0h11" fill="none" stroke="#455768" stroke-width="2" /></g><g transform="rotate(270)" ><path d="M-11-175H11L0-165Z" fill="#c73709" /><path d="M-23-169h-11m57 0h11" fill="none" stroke="#455768" stroke-width="2" /></g>
+<g transform="rotate(32)"><g class="hull">
+<path d="M-15-109Q0-127 15-109L29-90L34-73V60L24 95L10 122H-10L-24 95L-34 60V-73L-29-90Z" fill="#020b14" stroke="#02101a" stroke-width="10"/>
+<path d="M-19-103Q0-130 19-103L27-87H-27Z" fill="url(#ceramic)" />
+<path d="M-26-91H26L30-75V65L17 100H-17L-30 65V-75Z" fill="url(#rim)" />
+<path d="M-28-84H28M-24 85H24" fill="none" stroke="url(#rail)" stroke-width="4" filter="url(#light)" class="pulse"/>
+<path d="M-34-72L-26-80H26L34-72V-59L30-54H-30L-34-59Z" fill="url(#ceramic)" />
+<path d="M-33-65H33" fill="none" stroke="#4a201b" stroke-width="1" />
+<path d="M-27-50H27V-39H-27Z" fill="url(#rim)" />
+<path d="M-31-46L-25-51H25L31-46V59L25 74H-25L-31 59Z" fill="url(#shell)" />
+<path d="M-31 34H31V44H-31Z" fill="url(#ceramic)" />
+<path d="M-31 51H31M-30-35H30" fill="none" stroke="#2a3f52" stroke-width="1" />
+<path d="M-20-44H-15V32H-20Z" fill="#fcfdff" opacity=".78"/>
+<path d="M15-47H23V19L19 26H15Z" fill="#101e31" />
+<path d="M19-39V12" fill="none" stroke="#4effd8" stroke-width="2.5" filter="url(#light)"/>
+<path d="M-31-6H-25V25L-31 19Z" fill="#101c27" />
+<text x="0" y="7" fill="#173144" class="mono" text-anchor="middle" font-size="15" transform="rotate(90)">PLUG</text>
+<path d="M-18 60H18" fill="none" stroke="#283a46" stroke-width="9" stroke-dasharray="2 3"/>
+<path d="M-19 90H19L15 105H-15Z" fill="url(#ceramic)" />
+<path d="M-14 106H14L10 120H-10Z" fill="url(#rim)" />
+<path d="M-10 119H10" fill="none" stroke="#4effd8" stroke-width="4" class="pulse" filter="url(#light)"/>
+</g></g></g>
+<path d="M48 56l6-16h6l-6 16zm10 0 6-16h6l-6 16zm10 0 6-16h6l-6 16z" fill="#a73a02"/>
+<text x="87" y="54" class="kick hk" style="font-size:15px" fill="#bc4c00">ENTRYPLUG  /  插入栓</text>
+<text x="845" y="54" class="kick hc" fill="#59636e" text-anchor="end">本机工作区</text>
+<text x="48" y="94" class="title" fill="#1f2328">三个 AI 客户端，共用一份本机项目记忆。</text>
+<text x="48" y="126" class="subt" fill="#59636e">换个客户端也能接着做。改受保护文件或对外发送，先问你。<tspan class="cursor" fill="#bc4c00"> ▍</tspan></text>
 <clipPath id="vclip"><rect x="656" y="136" width="296" height="252" rx="14"/></clipPath>
 <rect x="656" y="136" width="296" height="252" rx="14" fill="#f6f8fa" fill-opacity="0.75" stroke="#d0d7de" stroke-width="1.4"/>
 <g clip-path="url(#vclip)">
@@ -81,8 +135,8 @@
 <path d="M650,382 V394 H662" fill="none" stroke="#818b98" stroke-width="1.4"/>
 <path d="M958,382 V394 H946" fill="none" stroke="#818b98" stroke-width="1.4"/>
 <rect x="682" y="157" width="14" height="10" rx="2" fill="none" stroke="#cf222e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M685,157 v-3 a4,4 0 0 1 8,0 v3 M689,161 v2" fill="none" stroke="#cf222e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="704" y="162" class="kick" fill="#cf222e">暴走封锁</text>
-<text x="704" y="181" class="small" fill="#59636e">PreToolUse + deny + pre-commit</text>
+<text x="704" y="162" class="kick" fill="#cf222e">暴走封锁 · 保护指定文件</text>
+<text x="704" y="181" class="small" fill="#59636e">客户端钩子 + Git 提交检查</text>
 <path d="M678,192 H934" stroke="#d0d7de" stroke-dasharray="3 4"/>
 <rect x="672" y="143" width="266" height="44" rx="8" fill="#cf222e" fill-opacity="0.16" opacity="0" style="animation:f3 12s ease-in-out infinite both"/>
 <rect x="684" y="200" width="246" height="72" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
@@ -90,13 +144,13 @@
 <rect x="684" y="200" width="246" height="72" rx="10" fill="#bc4c00" fill-opacity="0.1" stroke="#bc4c00" stroke-width="1.8" opacity="0" style="animation:f5 12s ease-in-out infinite both"/>
 <path d="M702,214 h9 l5,5 v13 h-14 z M711,214 v5 h5 M705,224 h7 M705,228 h5" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="728" y="228" class="kick" fill="#0969da">素体</text>
-<text x="700" y="256" class="node" fill="#1f2328">规则 · 记录 · 记忆 · 事实</text>
+<text x="700" y="256" class="node" fill="#1f2328">规则、决策记录、共享记忆</text>
 <rect x="684" y="284" width="246" height="72" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
 <rect x="684" y="284" width="246" height="72" rx="10" fill="#1a7f37" fill-opacity="0.1" stroke="#1a7f37" stroke-width="1.8" opacity="0" style="animation:f6 12s ease-in-out infinite both"/>
 <rect x="684" y="284" width="246" height="72" rx="10" fill="#bc4c00" fill-opacity="0.1" stroke="#bc4c00" stroke-width="1.8" opacity="0" style="animation:f7 12s ease-in-out infinite both"/>
 <rect x="700" y="303" width="18" height="12" rx="2" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M706,303 v-3 h6 v3 M700,308 h18 M709,307 v3" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="728" y="312" class="kick" fill="#0969da">装备</text>
-<text x="700" y="340" class="node" fill="#1f2328">说明书 + 字典</text>
+<text x="700" y="340" class="node" fill="#1f2328">技能说明书与配套资料</text>
 <rect class="ringed" x="48" y="200" width="212" height="96" rx="12" fill="none" stroke="#8250df" stroke-width="1.5" vector-effect="non-scaling-stroke" opacity="0" style="animation:r8 12s ease-out infinite both"/>
 <rect class="ringed" x="48" y="200" width="212" height="96" rx="12" fill="none" stroke="#8250df" stroke-width="1.5" vector-effect="non-scaling-stroke" opacity="0" style="animation:r9 12s ease-out infinite both"/>
 <rect class="ringed" x="48" y="200" width="212" height="96" rx="12" fill="none" stroke="#8250df" stroke-width="1.5" vector-effect="non-scaling-stroke" opacity="0" style="animation:r10 12s ease-out infinite both"/>
@@ -107,26 +161,26 @@
 <text x="92" y="230" class="kick" fill="#8250df">驾驶员</text>
 <circle cx="242" cy="225" r="4" fill="#1a7f37" class="breathe"/>
 <text x="64" y="262" class="node b" style="font-size:12.5px" textLength="182" lengthAdjust="spacingAndGlyphs" fill="#1f2328">Claude Code · Codex · Antigravity</text>
-<text x="64" y="282" class="small" fill="#59636e">携带装备</text>
+<text x="64" y="282" class="small" fill="#59636e">在你的项目里工作</text>
 <polygon class="ringed" points="344,234 370,188 574,188 600,234 574,280 370,280" fill="none" stroke="#1a7f37" stroke-width="1.5" opacity="0" style="animation:r12 12s ease-out infinite both"/>
 <polygon points="344,234 370,188 574,188 600,234 574,280 370,280" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
 <polygon points="344,234 370,188 574,188 600,234 574,280 370,280" fill="#1a7f37" fill-opacity="0.1" stroke="#1a7f37" stroke-width="1.8" opacity="0" style="animation:f13 12s ease-in-out infinite both"/>
-<circle cx="451.5" cy="207.5" r="5.5" fill="none" stroke="#1a7f37" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M455.5,211.5 l5,5" fill="none" stroke="#1a7f37" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="484" y="214" class="kick" fill="#1a7f37" text-anchor="middle">机器</text>
-<text x="472" y="239" class="node b" fill="#1f2328" text-anchor="middle">索引 + 搜索</text>
-<text x="472" y="260" class="small" fill="#59636e" text-anchor="middle">纯 Rust 单文件 · 只读 MCP</text>
+<g transform="translate(-12 0)"><circle cx="451.5" cy="207.5" r="5.5" fill="none" stroke="#1a7f37" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M455.5,211.5 l5,5" fill="none" stroke="#1a7f37" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="484" y="214" class="kick" fill="#1a7f37" text-anchor="middle">插入栓</text>
+<text x="472" y="239" class="node b" fill="#1f2328" text-anchor="middle">只读 MCP 工具</text>
+<text x="472" y="260" class="small" fill="#59636e" text-anchor="middle">Rust 程序 + 本机索引</text>
 <rect x="354" y="432" width="236" height="44" rx="22.0" fill="#ffffff" stroke="#d0d7de" stroke-width="1.4"/>
 <rect x="354" y="432" width="236" height="44" rx="22.0" fill="#bc4c00" fill-opacity="0.1" stroke="#bc4c00" stroke-width="1.8" opacity="0" style="animation:f14 12s ease-in-out infinite both"/>
 <rect class="ringed" x="354" y="432" width="236" height="44" rx="22.0" fill="none" stroke="#bc4c00" stroke-width="1.5" vector-effect="non-scaling-stroke" opacity="0" style="animation:r15 12s ease-out infinite both"/>
 <path d="M373,446 h10 M373,446 v16 h14 v-6 M376,452 h5 M376,456 h4 M382,456 l7,-7 l2,2 l-7,7 h-2 z" fill="none" stroke="#bc4c00" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="400" y="459" class="node" fill="#1f2328">记录 + 改装申请</text>
+<text x="400" y="459" class="node" fill="#1f2328">改装申请 · 提议改规则</text>
 <rect class="ringed" x="707" y="424" width="200" height="80" rx="12" fill="none" stroke="#bc4c00" stroke-width="1.5" vector-effect="non-scaling-stroke" opacity="0" style="animation:r16 12s ease-out infinite both"/>
 <rect x="707" y="424" width="200" height="80" rx="12" fill="#ffffff" stroke="#bc4c00" stroke-opacity="0.7" stroke-width="1.5"/>
 <rect x="707" y="424" width="200" height="80" rx="12" fill="#bc4c00" fill-opacity="0.1" stroke="#bc4c00" stroke-width="1.8" opacity="0" style="animation:f17 12s ease-in-out infinite both"/>
 <circle cx="728" cy="446" r="4.2" fill="none" stroke="#bc4c00" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M732.2,446 h9 M737.5,446 v3.5 M740.5,446 v2.5" fill="none" stroke="#bc4c00" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="751" y="452" class="kick" fill="#bc4c00">主人</text>
-<text x="723" y="478" class="node b" fill="#1f2328">持有规则</text>
-<text x="723" y="496" class="small" fill="#59636e">唯一的批准者</text>
+<text x="723" y="478" class="node b" fill="#1f2328">审阅改动</text>
+<text x="723" y="496" class="small" fill="#59636e">批准或驳回</text>
 <clipPath id="sclip"><rect x="48" y="352" width="212" height="58" rx="12"/></clipPath>
 <rect x="48" y="352" width="212" height="58" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.4"/>
 <g clip-path="url(#sclip)">
@@ -134,12 +188,12 @@
 </g>
 <rect x="48" y="352" width="212" height="58" rx="12" fill="#cf222e" fill-opacity="0.16" stroke="#cf222e" stroke-width="2.2" opacity="0" style="animation:f18 12s ease-in-out infinite both"/>
 <rect x="64" y="372" width="14" height="10" rx="2" fill="none" stroke="#cf222e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M67,372 v-3 a4,4 0 0 1 8,0 v3 M71,376 v2" fill="none" stroke="#cf222e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="88" y="376" class="kick" fill="#cf222e">出击封锁</text>
-<text x="88" y="394" class="small" fill="#59636e">plug gate pretool</text>
+<text x="88" y="376" class="kick" fill="#cf222e">出击封锁 · 外发检查</text>
+<text x="88" y="394" class="small" fill="#59636e">拦截能识别的命令</text>
 <rect x="48" y="448" width="212" height="56" rx="12" fill="none" stroke="#818b98" stroke-width="1.3" stroke-dasharray="4 4"/>
 <path d="M72,461 h-6 v14 h14 v-6 M75,460 h6 v6 M81,460 l-8,8" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="92" y="472" class="node" fill="#59636e">任何对外的动作</text>
-<text x="64" y="493" class="small" fill="#818b98">push · gh · 邮件 · 发布</text>
+<text x="92" y="472" class="node" fill="#59636e">对外操作</text>
+<text x="64" y="493" class="small" fill="#818b98">推送、发布、发送邮件</text>
 <path d="M260,234 L344,234" fill="none" stroke="#1a7f37" stroke-opacity="0.6" stroke-width="1.6" marker-end="url(#ar-1a7f37)"/>
 <path d="M600,234 L684,234" fill="none" stroke="#1a7f37" stroke-opacity="0.6" stroke-width="1.6" marker-end="url(#ar-1a7f37)"/>
 <path d="M260,276 C312,276 312,320 372,320 L652,320" fill="none" stroke="#cf222e" stroke-opacity="0.6" stroke-width="1.6" stroke-dasharray="5 6"/>
@@ -154,12 +208,12 @@
 <rect x="791.0" y="385" width="32" height="6" rx="3" fill="#bc4c00" opacity="0" style="animation:f19 12s ease-in-out infinite both"/>
 <text x="302" y="225" class="lbl" fill="#1a7f37" text-anchor="middle">查询</text>
 <text x="626" y="225" class="lbl" fill="#1a7f37" text-anchor="middle">读取</text>
-<text x="470" y="311" class="lbl" fill="#cf222e" text-anchor="middle">改</text>
-<text x="316" y="376" class="lbl" fill="#bc4c00">写入</text>
-<text x="648" y="450" class="lbl" fill="#bc4c00" text-anchor="middle">提交申请</text>
-<text x="819" y="410" class="lbl" fill="#bc4c00">批准并写入</text>
+<text x="470" y="311" class="lbl" fill="#cf222e" text-anchor="middle">直接改受保护文件</text>
+<text x="316" y="376" class="lbl" fill="#bc4c00">起草</text>
+<text x="648" y="450" class="lbl" fill="#bc4c00" text-anchor="middle">提交</text>
+<text x="819" y="410" class="lbl" fill="#bc4c00">批准后写入</text>
 <text x="100" y="326" class="lbl" fill="#cf222e" text-anchor="end">外发</text>
-<text x="120" y="433" class="lbl" fill="#bf8700">把守</text>
+<text x="120" y="433" class="lbl" fill="#bf8700">先征得同意</text>
 <path class="pulse" d="M260,234 L344,234" pathLength="100" fill="none" stroke="#1a7f37" stroke-width="3.2" stroke-linecap="round" filter="url(#glow)" opacity="0" style="stroke-dasharray:42.00 200;stroke-dashoffset:42.00;animation:p20 12s linear infinite both"/>
 <path class="pulse" d="M600,234 L684,234" pathLength="100" fill="none" stroke="#1a7f37" stroke-width="3.2" stroke-linecap="round" filter="url(#glow)" opacity="0" style="stroke-dasharray:42.00 200;stroke-dashoffset:42.00;animation:p21 12s linear infinite both"/>
 <path class="pulse" d="M260,276 C312,276 312,320 372,320 L652,320" pathLength="100" fill="none" stroke="#cf222e" stroke-width="3.2" stroke-linecap="round" filter="url(#glow)" opacity="0" style="stroke-dasharray:13.89 200;stroke-dashoffset:13.89;animation:p22 12s linear infinite both"/>
@@ -169,16 +223,12 @@
 <path class="pulse" d="M110,296 L110,348" pathLength="100" fill="none" stroke="#cf222e" stroke-width="3.2" stroke-linecap="round" filter="url(#glow)" opacity="0" style="stroke-dasharray:42.00 200;stroke-dashoffset:42.00;animation:p26 12s linear infinite both"/>
 <g class="pop" opacity="0" style="animation:b27 12s ease-out infinite both"><rect x="574.0" y="280" width="60.1" height="24" rx="12" fill="#cf222e"/><text x="604" y="296" class="lbl" fill="#ffffff" text-anchor="middle" font-weight="700" letter-spacing="1.2">已拦下</text></g>
 <g class="pop" opacity="0" style="animation:b28 12s ease-out infinite both"><rect x="128.0" y="318" width="109.8" height="24" rx="12" fill="#cf222e"/><text x="182.9" y="334" class="lbl" fill="#ffffff" text-anchor="middle" font-weight="700" letter-spacing="1.2">已拦下 · 先问</text></g>
-<rect x="40" y="521" width="90.0" height="24" rx="12" fill="#1a7f37" fill-opacity="0.13" stroke="#1a7f37" stroke-opacity="0.55" opacity="0" style="animation:f29 12s ease-in-out infinite both"/>
-<path d="M48,533 h18" stroke="#1a7f37" stroke-width="2.4" stroke-linecap="round"/>
-<text x="74" y="537" class="legend" fill="#59636e"><tspan fill="#1a7f37" font-weight="700">01</tspan> 读取</text>
-<rect x="142.0" y="521" width="102.0" height="24" rx="12" fill="#cf222e" fill-opacity="0.13" stroke="#cf222e" stroke-opacity="0.55" opacity="0" style="animation:f30 12s ease-in-out infinite both"/>
-<path d="M150.0,533 h18" stroke="#cf222e" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="4 3"/>
-<text x="176.0" y="537" class="legend" fill="#59636e"><tspan fill="#cf222e" font-weight="700">02</tspan> 改规则</text>
-<rect x="256.0" y="521" width="114.0" height="24" rx="12" fill="#bc4c00" fill-opacity="0.13" stroke="#bc4c00" stroke-opacity="0.55" opacity="0" style="animation:f31 12s ease-in-out infinite both"/>
-<path d="M264.0,533 h18" stroke="#bc4c00" stroke-width="2.4" stroke-linecap="round"/>
-<text x="290.0" y="537" class="legend" fill="#59636e"><tspan fill="#bc4c00" font-weight="700">03</tspan> 改装申请</text>
-<rect x="382.0" y="521" width="114.0" height="24" rx="12" fill="#cf222e" fill-opacity="0.13" stroke="#cf222e" stroke-opacity="0.55" opacity="0" style="animation:f32 12s ease-in-out infinite both"/>
-<path d="M390.0,533 h18" stroke="#cf222e" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="4 3"/>
-<text x="416.0" y="537" class="legend" fill="#59636e"><tspan fill="#cf222e" font-weight="700">04</tspan> 对外发送</text>
+<g transform="translate(42 519)"><rect width="215" height="29" rx="6" fill="#067765" fill-opacity=".13" stroke="#067765" stroke-opacity=".55" opacity="0" style="animation:f29 12s ease-in-out infinite both"/><path d="M10 14H29" stroke="#067765" stroke-width="2.5" /><text x="39" y="19" class="legend" style="font-size:13px" fill="#14273a"><tspan fill="#067765" font-weight="700">01</tspan> 查阅同一份项目资料</text></g>
+<g transform="translate(275 519)"><rect width="215" height="29" rx="6" fill="#c3212a" fill-opacity=".13" stroke="#c3212a" stroke-opacity=".55" opacity="0" style="animation:f30 12s ease-in-out infinite both"/><path d="M10 14H29" stroke="#c3212a" stroke-width="2.5" stroke-dasharray="4 3"/><text x="39" y="19" class="legend" style="font-size:13px" fill="#14273a"><tspan fill="#c3212a" font-weight="700">02</tspan> 拦下直接修改</text></g>
+<g transform="translate(508 519)"><rect width="215" height="29" rx="6" fill="#a73a02" fill-opacity=".13" stroke="#a73a02" stroke-opacity=".55" opacity="0" style="animation:f31 12s ease-in-out infinite both"/><path d="M10 14H29" stroke="#a73a02" stroke-width="2.5" /><text x="39" y="19" class="legend" style="font-size:13px" fill="#14273a"><tspan fill="#a73a02" font-weight="700">03</tspan> 由你决定是否应用</text></g>
+<g transform="translate(741 519)"><rect width="215" height="29" rx="6" fill="#c3212a" fill-opacity=".13" stroke="#c3212a" stroke-opacity=".55" opacity="0" style="animation:f32 12s ease-in-out infinite both"/><path d="M10 14H29" stroke="#c3212a" stroke-width="2.5" stroke-dasharray="4 3"/><text x="39" y="19" class="legend" style="font-size:13px" fill="#14273a"><tspan fill="#c3212a" font-weight="700">04</tspan> 先征得外发许可</text></g>
+<path d="M48 559H952M334 581V644M654 581V644" stroke="#b3c5d5"/>
+<g transform="translate(48 596)"><path d="M2 1a7 7 0 1 0 14 0 7 7 0 1 0-14 0M14 6l6 6" stroke="#067765" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round" transform="translate(0 -9)"/><text x="32" fill="#067765" class="cmd">search</text><text x="122" class="node b" fill="#14273a">查依据</text><text y="33" class="why" fill="#45546a">从项目索引找到原文和位置。</text></g>
+<g transform="translate(366 596)"><path d="M1 1a9 9 0 1 1 3 8M1-6v7h7M11-3v5l3 2" stroke="#075abb" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round" transform="translate(0 -9)"/><text x="32" fill="#075abb" class="cmd">catchup</text><text x="135" class="node b" fill="#14273a">接手任务</text><text y="33" class="why" fill="#45546a">同步后，另一端能查到对话原文。</text></g>
+<g transform="translate(686 596)"><path d="M0-2 10-7l10 5-10 5zM0 3l10 5 10-5M0 8l10 5 10-5" stroke="#a73a02" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round" transform="translate(0 -9)"/><text x="32" fill="#a73a02" class="cmd">memory</text><text x="122" class="node b" fill="#14273a">核对记忆</text><text y="33" class="why" fill="#45546a">跟随指针，核对最新的共享笔记。</text></g>
 </svg>

@@ -1,14 +1,21 @@
 [English](README.md) | 简体中文
 
-# Entry Plug 3.0 · 插入栓
+# EntryPlug · 插入栓
 
 上次为什么选这条路，最后怎么做的，后来有没有验证？Entry Plug 让 Claude Code、Codex 和 Antigravity 在本机查阅同一套判断记录。Rust 命令 `plug` 负责索引 Markdown，通过 MCP 提供三个只读工具。用 `search` 查依据，用 `catchup` 回看对话，用 `memory` 核对共享笔记的最新版本。项目还可以安装钩子，保护文件并检查外发命令。
 
 公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。使用它的客户端叫**驾驶员**，可复用的说明书和配套资料叫**装备**。默认检索在本机运行，无需 Python、模型权重或在线账户。
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
+  <img src="docs/architecture-zh-light.svg" width="100%" alt="Claude Code、Codex 和 Antigravity 通过检索、会话回看和共享记忆接续同一项目。受保护文件的改动由主人审核。">
+</picture>
+
 ## 五分钟上手
 
-先在引擎仓库运行 `cargo build --release --locked`。依赖已缓存时可以加 `--offline`。将 `target/release` 加到 PATH，然后转到引擎仓库外、由你管理的目录，运行下面几条命令。
+从 [3.0.0 下载页](https://github.com/Blacksun10282022/entryplug/releases/tag/v3.0.0) 选择 Windows x64、Linux x64 或苹果芯片 Mac 版本。Windows 下改名为 `plug.exe`，Linux 和 macOS 下改名为 `plug` 并运行 `chmod +x plug`。把程序放到 PATH 中已有的目录，运行 `plug --version` 确认版本。
+
+从源码编译时，在引擎仓库运行 `cargo build --release --locked`，将 `target/release` 加到 PATH。依赖已缓存时可以加 `--offline`。接下来转到引擎仓库外、由你管理的目录，运行下面几条命令。
 
 ```sh
 plug init my-base
@@ -21,6 +28,12 @@ plug doctor
 `my-base` 必须为空或尚未创建。打开检索结果对应的 Markdown，核对虚构的部署判断。新建工作区不会安装钩子或导入会话，第一次诊断可能提示钩子缺失、归档覆盖未知。
 
 [3.0 操作指南](docs/V3.md) 介绍如何接入客户端、核对权限、同步本地会话、启用可选的语义检索和回滚版本。
+
+### 第一次自检
+
+在工作目录运行 `plug status`。下图用的是公开的[孙子示例](example-tool)，刚建好索引，还没有初始化 Git 或接入客户端。警告会指出哪些保护仍需配置。
+
+![公开示例在接入 Git 和客户端前的自检画面](docs/boot-panel.svg)
 
 ## 造你自己的素体
 
@@ -74,6 +87,8 @@ plug review --since 7d --topic deployment --json
 先用 `plug trace sync --dry-run` 预览，再用 `plug trace sync` 将符合项目范围、经过遮蔽的可见消息写入 `.kb/archive-v3.sqlite`。用 `plug catchup` 按轮次回看，用 `plug index` 更新索引后再按 `--scope logs` 搜索。已有的逐日 Markdown 仍可作为只读来源。遮蔽后的归档仍应按敏感资料保管。
 
 MCP 提供 `search`、`catchup` 和 `memory` 三个读取工具，都不会启动同步或安装。用 `python -I -B extras/try_local.py <程序路径>` 在临时目录体验一次决定、更正、六向模拟交接、撤回和复原。详见[使用指南](docs/CONTINUITY.md)。回看短答时可能附上此前的问题，缺少最终回答时标为未知。在接收窗口可以说「接手 Orchid Trail」或「取消接手」。之前的批准只对原会话有效。
+
+**上次改口没查到？** 配好接线后，Claude Code 和 Codex 可在一轮结束时同步，Antigravity 没有这一步。首次接手可能只查到旧答复。需要马上接手时，在主工作区运行 `plug trace sync --pilot antigravity`，再运行 `plug catchup --pilot antigravity --topic "Orchid Trail"`。前一条导入该客户端在本项目内符合条件的新增对话，主题只限制后一条查询。若要求全程只读，说明记录可能滞后，等自动同步后再查。
 
 `plug review` 显示实际观测与覆盖范围，无法计算的比例会留空。复盘完成后才用 `--mark-reviewed` 标记。`plug doctor --html report.html` 在新文件中生成仅含计数和检查结果的离线报告。配置检查和客户端实测需要分开核实。
 

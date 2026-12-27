@@ -1,14 +1,21 @@
 English | [Simplified Chinese](README.zh-CN.md)
 
-# Entry Plug 3.0
+# EntryPlug
 
 Entry Plug gives Claude Code, Codex and Antigravity a shared **local record of decisions**. Write down a recommendation, see what the owner chose, and return to the evidence when the outcome is due. The Rust command `plug` indexes your Markdown and exposes three read-only MCP tools. Use `search` to find evidence, `catchup` to review a conversation and `memory` to check the latest shared note. Project hooks can protect files and flag outbound commands.
 
 The public repository contains the engine and synthetic examples. Keep your own workspace, called a **Base**, in a separate directory. Each client is a **pilot**. A reusable manual and its supporting material form a piece of **equipment**. The defaults work offline without Python, model files or a hosted account.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg">
+  <img src="docs/architecture-en-light.svg" width="100%" alt="Claude Code, Codex and Antigravity share project evidence through search, catchup and memory. The owner reviews changes to protected files.">
+</picture>
+
 ## Five minutes
 
-Build in the engine checkout with `cargo build --release --locked`. With cached dependencies you can add `--offline`. Put `target/release` on your PATH, then run the following **outside the checkout** in a directory you control.
+Download the [3.0.0 release](https://github.com/Blacksun10282022/entryplug/releases/tag/v3.0.0) for Windows x64, Linux x64 or Apple silicon. Rename it to `plug.exe` on Windows or `plug` on Linux and macOS. On Linux and macOS run `chmod +x plug`. Put the executable in a directory on your PATH and check `plug --version`.
+
+To build from source, run `cargo build --release --locked` in the engine checkout and put `target/release` on your PATH. With cached dependencies you can add `--offline`. Start **outside the checkout** in a directory you control.
 
 ```sh
 plug init my-base
@@ -21,6 +28,12 @@ plug doctor
 `my-base` must be absent or empty. The starter includes a fictional deployment decision. Inspect its Markdown next to the search result. The first diagnostic can report missing hooks and unknown archive coverage because creating a workspace installs no client hooks and imports no conversations.
 
 [Follow the 3.0 guide](docs/V3.md) to connect a client, inspect permissions, import eligible local sessions, try semantic search or roll back an upgrade.
+
+### What the first check looks like
+
+Run `plug status` inside your workspace. This example shows a fresh copy of [example-en](example-en) after indexing, before Git setup or client installation. The warnings identify protections that still need setup.
+
+![Example project before Git and client setup](docs/boot-panel-en.svg)
 
 ## Your own Base
 
@@ -74,6 +87,8 @@ Optional local semantic retrieval uses an external ONNX encoder and a separate c
 Run `plug trace sync --dry-run` before importing sessions. `plug trace sync` stores eligible, masked messages in `.kb/archive-v3.sqlite`. Use `plug catchup` to review recent turns and `plug index` to make the archive searchable through `--scope logs`. Older daily Markdown exports remain read-only inputs. Treat the archive as sensitive even after masking.
 
 MCP exposes `search`, `catchup` and `memory`. These tools do not start a sync or install anything. See the [disposable tour and continuity guide](docs/CONTINUITY.md). A short choice can include its preceding question. A missing final reply remains unknown. For a conversation handoff, say `take over Orchid Trail` or `cancel handoff`. A prior approval stays with its original conversation.
+
+**Missing the last correction?** In a configured primary workspace, Claude Code and Codex can sync conversations when a turn ends. Antigravity has no end-of-turn sync hook. A first lookup can still show an older answer. For an immediate handoff, run `plug trace sync --pilot antigravity` in that workspace, then repeat `plug catchup --pilot antigravity --topic "Orchid Trail"`. This imports eligible new turns from that client across this project. The topic filters the lookup only. A read-only lookup can report the gap and wait for the next sync.
 
 `plug review` reports observed activity and coverage. A missing rate means the available events cannot support it. Use `--mark-reviewed` only after completing a review. `plug doctor --html report.html` creates a new, offline report of counts and check results. Check configuration and a real client session separately.
 

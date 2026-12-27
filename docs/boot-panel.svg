@@ -1,14 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1088" height="250" viewBox="0 0 1088 250" role="img" aria-label="entry plug boot panel on the Sunzi example equipment">
-<title>entry plug boot panel — plug --root example-tool status</title>
-<rect x="0.5" y="0.5" width="1087" height="249" rx="8" fill="#0d1117" stroke="#30363d"/>
-<g font-family="ui-monospace, SFMono-Regular, &apos;Cascadia Mono&apos;, Consolas, &apos;Liberation Mono&apos;, Menlo, monospace" font-size="14" xml:space="preserve">
-<text x="28" y="30" fill="#e6edf3" font-weight="600">ENTRY PLUG — INSERTION SEQUENCE</text>
-<text x="28" y="52"><tspan fill="#3fb950">[OK]</tspan><tspan fill="#c9d1d9"> LCL pressure ....... index.sqlite (38 docs, 0ms)</tspan></text>
-<text x="28" y="74"><tspan fill="#3fb950">[OK]</tspan><tspan fill="#c9d1d9"> A10 nerve link ..... self/ (RULES 8 · style · facts 1 · records 3)</tspan></text>
-<text x="28" y="96"><tspan fill="#f85149">[NG]</tspan><tspan fill="#c9d1d9"> AT-Field ........... deny MISSING · pre-commit NOT installed</tspan></text>
-<text x="28" y="118"><tspan fill="#f85149">[NG]</tspan><tspan fill="#c9d1d9"> Berserk lock ....... no pre-commit hook </tspan><tspan fill="#f85149">[NG]</tspan><tspan fill="#c9d1d9"> Sortie lock ... no pilot hooks wired (run plug init --pilot all)</tspan></text>
-<text x="28" y="140"><tspan fill="#3fb950">[OK]</tspan><tspan fill="#c9d1d9"> Worktree ........... clean (protected paths match HEAD)</tspan></text>
-<text x="28" y="162"><tspan fill="#3fb950">[OK]</tspan><tspan fill="#c9d1d9"> Equipment bay ...... 1 registered (sunzi) · 1 pending</tspan></text>
-<text x="28" y="184"><tspan fill="#8b949e">[--]</tspan><tspan fill="#c9d1d9"> plug-off ........... not present</tspan></text>
-<text x="28" y="206" fill="#d29922">SYNC RATE 57.1% — PATTERN ORANGE: AT-Field · Berserk lock · Sortie lock degraded</text>
-</g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="944" height="496" viewBox="0 0 944 496" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">Entry Plug 3.0 的公开孙子示例自检面板</title>
+  <desc id="desc">在可抛弃的公开示例副本内先建索引，再运行状态检查。此时还未初始化 Git 或安装客户端。</desc>
+  <!-- Export example-tool to a fresh directory, then run plug index and plug status in it.
+       The terminal wraps the two lock results onto separate lines. Timing varies by machine. -->
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace; font-size: 16.5px; fill: #e6edf3; }
+    .prompt { font-weight: 600; }
+    .sample { font-family: 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; font-weight: 600; font-size: 14px; letter-spacing: 1.4px; fill: #afbdd0; }
+    .title { font-weight: 700; fill: #96ccff; }
+    .dots { fill: #657186; }
+    .ok { fill: #56d58c; }
+    .ng { fill: #ff847e; }
+    .dim { fill: #a6b4c4; }
+    .value, .continuation { fill: #c9d4e2; }
+    .summary { fill: #ffc06e; font-weight: 600; }
+  </style>
+
+  <rect x=".5" y=".5" width="943" height="495" rx="13" fill="#0d1117" stroke="#364254"/>
+  <path d="M1 13Q1 1 13 1H931Q943 1 943 13V56H1Z" fill="#161e29"/>
+  <path d="M1 56H943M29 439H915" stroke="#344052"/>
+  <path d="M31 22L38 29 31 36M43 36H52" fill="none" stroke="#56d58c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="68" y="34" class="prompt">plug --root example-tool status</text>
+  <text x="914" y="34" text-anchor="end" class="sample">孙子示例</text>
+  <text x="30" y="92" class="title">ENTRY PLUG — INSERTION SEQUENCE · v3.0.0</text>
+  <g xml:space="preserve">
+    <text x="30" y="125"><tspan class="ok">[OK]</tspan> LCL pressure <tspan class="dots">.......</tspan> <tspan class="value">index.sqlite (38 docs, 3ms)</tspan></text>
+    <text x="30" y="151"><tspan class="ok">[OK]</tspan> A10 nerve link <tspan class="dots">.....</tspan> <tspan class="value">self/ (RULES 8 · style · facts 1 · records 3)</tspan></text>
+    <text x="30" y="177"><tspan class="ng">[NG]</tspan> AT-Field <tspan class="dots">...........</tspan> <tspan class="value">deny MISSING · pre-commit NOT installed</tspan></text>
+    <text x="30" y="203"><tspan class="ng">[NG]</tspan> Berserk lock <tspan class="dots">.......</tspan> <tspan class="value">no pre-commit hook</tspan></text>
+    <text x="30" y="229"><tspan class="ng">[NG]</tspan> Sortie lock <tspan class="dots">...</tspan> <tspan class="value">no pilot hooks wired (run plug init --pilot all)</tspan></text>
+    <text x="30" y="255"><tspan class="ok">[OK]</tspan> Worktree <tspan class="dots">...........</tspan> <tspan class="value">not a git repo</tspan></text>
+    <text x="30" y="281"><tspan class="ok">[OK]</tspan> Equipment bay <tspan class="dots">......</tspan> <tspan class="value">1 registered (sunzi) · 1 pending</tspan></text>
+    <text x="30" y="307"><tspan class="dim">[--]</tspan> plug-off <tspan class="dots">...........</tspan> <tspan class="value">not present</tspan></text>
+    <text x="30" y="333"><tspan class="dim">[--]</tspan> Records due <tspan class="dots">........</tspan> <tspan class="value">2 due, no outcome yet:</tspan></text>
+    <text x="81" y="359" class="continuation">self/records/2026-07-20-supplier-delay.md (no outcome since 2026-07-20)</text>
+    <text x="81" y="385" class="continuation">— check later records and logs before asking the owner</text>
+    <text x="30" y="411"><tspan class="dim">[--]</tspan> Review due <tspan class="dots">.........</tspan> <tspan class="value">never reviewed — run `plug review`</tspan></text>
+  </g>
+  <text x="30" y="474" class="summary">SYNC RATE 57.1% — PATTERN ORANGE: AT-Field · Berserk lock · Sortie lock degraded</text>
+</svg>
