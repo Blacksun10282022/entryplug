@@ -186,7 +186,7 @@ pub fn validate(shape: &str, fm: Option<&Fm>, body: &str) -> Vec<String> {
                 if fm_str(fm, "situation").is_empty() && fm_str(fm, "title").is_empty() && body.trim().is_empty() { errs.push("note record needs situation, title, or body".into()); }
             } else {
                 req(&["tool", "by", "situation", "verdict"], &mut errs);
-                unk(&["kind", "tool", "by", "situation", "verdict", "chosen", "outcome", "due", "supersedes", "extends", "amends", "topic", "tags", "status", "date"], &mut errs);
+                unk(&["kind", "tool", "by", "situation", "verdict", "chosen", "outcome", "due", "supersedes", "extends", "amends", "topic", "tags", "status", "date", "amended"], &mut errs);
                 for (h, en) in [("依据", "Basis"), ("最强反证", "Strongest counter"), ("什么会改判", "What would change this")] { if !secs.contains_key(h) { errs.push(format!("body is missing section ## {} (or ## {})", h, en)); } }
             }
             if !fm_str(fm, "due").is_empty() && due_date(fm).is_none() { errs.push("due must be YYYY-MM-DD".into()); }

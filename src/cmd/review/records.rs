@@ -204,6 +204,7 @@ struct EffectiveRecord {
     eff_topics: Vec<String>,
     eff_tags: Vec<String>,
     is_amendment: bool,
+    revised: bool,
     due_owned_by_parent: bool,
     superseded: bool,
 }
@@ -213,7 +214,7 @@ impl EffectiveRecord {
         if self.superseded || !self.eff_outcome.is_empty() || self.due_owned_by_parent {return false;}
         if let Some(day)=self.eff_due {return day<=today;}
         let days=tool_outcome_days(cfg,&self.tool);
-        self.kind==RecordKind::Decision && days>0 && shapes::parse_day(&self.date).is_some_and(|d|(today-d).num_days()>=days)
+        !self.is_amendment && self.kind==RecordKind::Decision && days>0 && shapes::parse_day(&self.date).is_some_and(|d|(today-d).num_days()>=days)
     }
 
     fn kind_str(&self) -> &'static str {
@@ -380,95 +381,47 @@ pub(in crate::cmd) fn pending_dates<'a>(cfg:&Config, today:NaiveDate,
     resolve_effective(&rows).into_iter().filter(|r|r.pending(cfg,today)).map(|r|(r.file,r.eff_due)).collect()
 }
 
-fn load_sqlite_records(cfg: &Config) -> Vec<LoadedRecord> {
-    let Ok(con) = store::open_ro(&cfg.index_path()) else {
-        return Vec::new();
-    };
-    let Ok(mut st) = con.prepare(
-        &format!("SELECT file, doc, kind, tool, situation, verdict, chosen, outcome, due, supersedes, superseded_by, topic, date, retired FROM {}",store::RECORDS),
-    ) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<LoadedRecord> = st
-        .query_map([], |r| {
-            let file: String = r.get(0)?;
-            let doc: String = r.get(1)?;
-            let kind_s: String = r.get(2)?;
-            let tool: String = r.get(3)?;
-            let situation: String = r.get(4)?;
-            let verdict: String = r.get(5)?;
-            let chosen: String = r.get(6)?;
-            let outcome: String = r.get(7)?;
-            let due_raw: String = r.get(8)?;
-            let sup_raw: String = r.get(9)?;
-            let sup_by: String = r.get(10)?;
-            let topic: String = r.get(11)?;
-            let date: String = r.get(12)?;
-            Ok(LoadedRecord {
-                file,
-                doc,
-                kind: if kind_s.eq_ignore_ascii_case("note") {
-                    RecordKind::Note
-                } else {
-                    RecordKind::Decision
-                },
-                tool,
-                activity_date: date.clone(),
-                date,
-                situation,
-                title: String::new(),
-                body_head: String::new(),
-                verdict,
-                chosen,
-                outcome,
-                due_day: shapes::parse_day(&due_raw),
-                topic,
-                tags: Vec::new(),
-                status: String::new(),
-                supersedes: sup_raw,
-                amends: Vec::new(),
-                sqlite_superseded: !sup_by.trim().is_empty() || r.get::<_,bool>(13)?,
-            })
+fn load_sqlite_records(cfg: &Config) -> Option<Vec<LoadedRecord>> {
+    let con=store::open_ro(&cfg.index_path()).ok()?;
+    con.execute_batch("BEGIN").ok()?;
+    let mut st=con.prepare(&format!(
+        "SELECT file, doc, kind, tool, situation, verdict, chosen, outcome, due, supersedes,
+         superseded_by, topic, date, retired FROM {}",store::RECORDS)).ok()?;
+    let mut rows=st.query_map([], |r| {
+        let date:String=r.get(12)?;
+        Ok(LoadedRecord {
+            file:r.get(0)?, doc:r.get(1)?, tool:r.get(3)?,
+            kind:if r.get::<_,String>(2)?.eq_ignore_ascii_case("note"){RecordKind::Note}else{RecordKind::Decision},
+            situation:r.get(4)?, verdict:r.get(5)?, chosen:r.get(6)?, outcome:r.get(7)?,
+            due_day:shapes::parse_day(&r.get::<_,String>(8)?), supersedes:r.get(9)?,
+            sqlite_superseded:!r.get::<_,String>(10)?.trim().is_empty() || r.get::<_,bool>(13)?,
+            topic:r.get(11)?, activity_date:date.clone(), date, title:String::new(), body_head:String::new(),
+            tags:Vec::new(), status:String::new(), amends:Vec::new(),
         })
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|r| !cfg.is_excluded(&r.file))
-        .collect();
-
-    if let Ok(mut est) = con.prepare(
-        "SELECT src, dst FROM edges WHERE kind='amends'",
-    ) {
-        let edges: Vec<(String, String)> = est
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect();
-        let by_file: HashMap<String, usize> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.file.clone(), i))
-            .collect();
-        for (src, dst) in edges {
-            let Some(&idx) = by_file.get(&src) else {
-                continue;
-            };
-            if !rows[idx].amends.iter().any(|x| x == &dst) {
-                rows[idx].amends.push(dst);
-            }
+    }).ok()?.collect::<rusqlite::Result<Vec<_>>>().ok()?;
+    rows.retain(|r| !cfg.is_excluded(&r.file));
+    let by_file:HashMap<_,_>=rows.iter().enumerate().map(|(i,r)|(r.file.clone(),i)).collect();
+    let mut st=con.prepare("SELECT src, dst FROM edges WHERE kind='amends'").ok()?;
+    let mut edges=st.query([]).ok()?;
+    while let Some(row)=edges.next().ok()? {
+        if let Some(&idx)=by_file.get(&row.get::<_,String>(0).ok()?) {
+            rows[idx].amends.push(row.get(1).ok()?);
         }
     }
-    rows
+    Some(rows)
+}
+
+// Use the same path and active-chain rules for reuse as for reminders.
+pub(super) fn corrected_files(cfg:&Config)->Option<HashSet<String>> {
+    let rows=load_sqlite_records(cfg)?;
+    Some(resolve_effective(&rows).into_iter().filter(|r|r.superseded || r.revised).map(|r|r.file).collect())
 }
 
 fn load_records(cfg: &Config) -> Vec<LoadedRecord> {
     if cfg.records_dir().is_dir() {
         load_live_records(cfg)
     } else {
-        load_sqlite_records(cfg)
+        load_sqlite_records(cfg).unwrap_or_default()
     }
 }
 
@@ -548,6 +501,9 @@ fn resolve_effective(recs: &[LoadedRecord]) -> Vec<EffectiveRecord> {
         }
     }
 
+    // Breadth-first discovery puts a same-day correction after the entry it
+    // revises. The stable date sort below preserves that order across ties.
+    for children in &mut active_children {children.sort_by_key(|&i| &recs[i].file);}
     let mut eff: Vec<EffectiveRecord> = recs
         .iter()
         .enumerate()
@@ -575,6 +531,7 @@ fn resolve_effective(recs: &[LoadedRecord]) -> Vec<EffectiveRecord> {
                 eff_topics,
                 eff_tags: r.tags.clone(),
                 is_amendment: !active_parents[i].is_empty(),
+                revised: !active_children[i].is_empty(),
                 due_owned_by_parent: false,
                 superseded: superseded[i],
             }
@@ -587,17 +544,11 @@ fn resolve_effective(recs: &[LoadedRecord]) -> Vec<EffectiveRecord> {
             continue;
         }
         let mut desc = collect_reachable(p, &active_children);
-        desc.sort_by(|&a, &b| {
-            recs[a]
-                .date
-                .is_empty()
-                .cmp(&recs[b].date.is_empty())
-                .then_with(|| recs[a].date.cmp(&recs[b].date))
-                .then_with(|| recs[a].file.cmp(&recs[b].file))
-        });
+        desc.sort_by_key(|&i| (&recs[i].activity_date, &recs[i].date));
         let p_tracks_due = recs[p].kind == RecordKind::Decision || recs[p].due_day.is_some();
         let mut settled_so_far = !recs[p].outcome.is_empty();
         for d in desc {
+            if recs[d].activity_date > eff[p].activity_date {eff[p].activity_date.clone_from(&recs[d].activity_date);}
             if !recs[d].verdict.is_empty() {
                 eff[p].eff_verdict = recs[d].verdict.clone();
             }
@@ -698,7 +649,7 @@ pub(super) fn select_records(
                 stats.duplicate_active_records += 1;
             }
         }
-        if er.kind == RecordKind::Decision
+        if !er.is_amendment && er.kind == RecordKind::Decision
             && er.eff_chosen.is_empty()
             && er.eff_outcome.is_empty()
         {

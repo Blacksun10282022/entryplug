@@ -129,8 +129,7 @@ fn main() {
                         Err(e)=>{eprintln!("trace: {e}");1}
                     }
                 }
-                "review" if rest.first().is_some_and(|s|s=="--recheck")=>cmd::review::recheck::run(&cfg,&rest[1..]),
-                "review" => cmd::review::run(&cfg, flag_val(rest, &["--since"]).unwrap_or("7d"), flag_val(rest, &["--topic"]), rest.iter().any(|a| a == "--json"), rest.iter().any(|a| a == "--otel"), rest.iter().any(|a| a == "--full"), rest.iter().any(|a| a == "--mark-reviewed")),
+                "review" => cmd::review::run(&cfg,rest),
                 other => { eprintln!("plug: unknown command '{}'", other); 1 }
             }
         }

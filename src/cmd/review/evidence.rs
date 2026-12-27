@@ -59,6 +59,15 @@ fn infer_day_from_path(p: &Path) -> Option<NaiveDate> {
         .and_then(shapes::parse_day)
 }
 
+pub(super) fn material_expired(tool:&crate::config::ToolDecl,path:&Path,fm:&shapes::Fm,today:NaiveDate)->bool {
+    if let Some(day)=shapes::parse_day(&shapes::fm_str(fm,"expires")) {return day<today;}
+    if !path.starts_with(tool.dir.join("materials")) {return false;}
+    let day=shapes::parse_day(&shapes::fm_str(fm,"date")).or_else(||infer_day_from_path(path));
+    let kind=shapes::fm_str(fm,"kind");
+    let ttl=tool.ttl_days.get(&kind).or_else(||tool.ttl_days.get("default")).copied().unwrap_or(90);
+    day.is_some_and(|d| (today-d).num_days().max(0)>ttl)
+}
+
 pub(super) fn collect_memory(
     cfg: &Config,
     tm: Option<&TopicMatcher>,
@@ -75,11 +84,14 @@ pub(super) fn collect_memory(
             continue;
         };
         let (fm_opt, body, _) = shapes::split_frontmatter(&txt);
-        let st = fm_opt
+        let mut st = fm_opt
             .as_ref()
             .map(|f| shapes::fm_str(f, "status"))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unverified".into());
+        if !crate::cmd::memory::active(&txt) && st.eq_ignore_ascii_case("verified") {
+            st="inactive".into();
+        }
         *counts.entry(st.clone()).or_insert(0) += 1;
 
         if let Some(m) = tm {
@@ -247,30 +259,7 @@ pub(super) fn collect_repo_evidence(cfg: &Config, today: NaiveDate) -> RepoEvide
                     continue;
                 };
                 let fm = shapes::split_frontmatter(&txt).0.unwrap_or_default();
-                if let Some(exp) = shapes::parse_day(&shapes::fm_str(&fm, "expires")) {
-                    if exp < today {
-                        ev.expired_materials += 1;
-                    }
-                    continue;
-                }
-                if sub == "kit" {
-                    continue;
-                }
-                let mday = shapes::parse_day(&shapes::fm_str(&fm, "date"))
-                    .or_else(|| infer_day_from_path(&p));
-                if let Some(d) = mday {
-                    let age = (today - d).num_days().max(0);
-                    let k = shapes::fm_str(&fm, "kind");
-                    let ttl = t
-                        .ttl_days
-                        .get(&k)
-                        .or_else(|| t.ttl_days.get("default"))
-                        .copied()
-                        .unwrap_or(90);
-                    if age > ttl {
-                        ev.expired_materials += 1;
-                    }
-                }
+                if material_expired(t,&p,&fm,today) {ev.expired_materials+=1;}
             }
         }
 

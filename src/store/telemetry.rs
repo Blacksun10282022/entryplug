@@ -91,13 +91,6 @@ pub fn bump_topic_pulse(cfg: &Config, topic: &str, add_session: i64, add_fragmen
     let _ = con.execute("INSERT INTO topic_pulse(topic, sessions_since, fragments_since, last_seen, last_reviewed) VALUES(?1,?2,?3,?4,'') ON CONFLICT(topic) DO UPDATE SET sessions_since=sessions_since+excluded.sessions_since, fragments_since=fragments_since+excluded.fragments_since, last_seen=excluded.last_seen", rusqlite::params![t, add_session, add_fragment, util::now_iso()]);
 }
 
-pub fn reset_topic_pulse(cfg: &Config, topic: Option<&str>) {
-    let Ok(con) = store::open_rw(&cfg.index_path()) else { return }; if !store::is_v2_schema(&con) { return; }
-    let now = util::now_iso();
-    if let Some(t) = topic { let _ = con.execute("UPDATE topic_pulse SET sessions_since=0, fragments_since=0, last_reviewed=?1 WHERE lower(topic)=lower(?2)", rusqlite::params![now, t]); }
-    else { let _ = con.execute("UPDATE topic_pulse SET sessions_since=0, fragments_since=0, last_reviewed=?1", [&now]); }
-}
-
 pub fn list_topic_pulse(cfg: &Config) -> Vec<TopicPulseRow> {
     let Ok(con) = store::open_ro(&cfg.index_path()) else { return Vec::new() };
     let Ok(mut st) = con.prepare("SELECT topic, sessions_since, fragments_since, last_seen, last_reviewed FROM topic_pulse ORDER BY (sessions_since + fragments_since) DESC, last_seen DESC") else { return Vec::new() };

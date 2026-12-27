@@ -1,4 +1,4 @@
-pub mod recheck;
+mod recheck;
 mod evidence;
 mod records;
 pub(super) use records::pending_dates;
@@ -118,15 +118,11 @@ fn parse_cutoff_day(since: &str, today: NaiveDate) -> Option<String> {
         return Some(day.to_string());
     }
     let days = if let Some(n) = s.strip_suffix('d') {
-        n.parse::<i64>().unwrap_or(7).max(1)
-    } else if let Some(n) = s.strip_suffix('w') {
-        match n.parse::<i64>() {
-            Ok(w) => w.checked_mul(7)?.max(1),
-            Err(_) => 7,
-        }
+        n.parse::<i64>().ok()?
     } else {
-        7
+        s.strip_suffix('w')?.parse::<i64>().ok()?.checked_mul(7)?
     };
+    if days <= 0 {return None;}
     Duration::try_days(days)
         .and_then(|d| today.checked_sub_signed(d))
         .map(|d| d.to_string())
@@ -319,15 +315,52 @@ fn render_text(cfg: &Config, digest: &ReviewDigest) -> String {
     out.join("\n")
 }
 
-pub fn run(
-    cfg: &Config,
-    since: &str,
-    topic: Option<&str>,
-    as_json: bool,
-    as_otel: bool,
-    full: bool,
-    mark_reviewed: bool,
-) -> i32 {
+// Reset only the rows selected by the digest's own matcher. A mark must
+// not erase newer activity or advance the global clock for a topic review.
+fn complete(cfg:&Config, since:&str, digest:&mut ReviewDigest)->Result<(),String>{
+    let mut db = if cfg.index_path().is_file(){
+        let db=crate::store::open_rw(&cfg.index_path())?;
+        if !crate::store::is_v2_schema(&db) {return Err("update the index before marking review".into());}
+        Some(db)
+    } else if digest.topic_pulses.is_empty() {None}
+    else {return Err("topic index disappeared during review".into());};
+    let tx = db.as_mut().map(|db|db.transaction()).transpose().map_err(|e|e.to_string())?;
+    if let Some(tx)=&tx {
+        let now=util::now_iso();
+        for row in &digest.topic_pulses {
+            let n=tx.execute("UPDATE topic_pulse SET sessions_since=sessions_since-?1,
+                fragments_since=fragments_since-?2, last_reviewed=?3
+                WHERE topic=?4 AND last_reviewed=?5 AND sessions_since>=?1 AND fragments_since>=?2",
+                rusqlite::params![row.sessions_since,row.fragments_since,now,row.topic,row.last_reviewed])
+                .map_err(|e|e.to_string())?;
+            if n!=1 {return Err("topic changed during review".into());}
+        }
+    }
+    let ts=journal::mark_reviewed(cfg,since,digest.topic.as_deref()).map_err(|e|e.to_string())?;
+    if let Some(tx)=tx {tx.commit().map_err(|e|e.to_string())?;}
+    if digest.topic.is_none(){digest.last_review=Some(ts);}
+    Ok(())
+}
+
+pub fn run(cfg:&Config, args:&[String])->i32 {
+    if args.first().is_some_and(|a|a=="--recheck"){return recheck::run(cfg,&args[1..]);}
+    let (mut since,mut topic)=(None,None);
+    let mut words=args.iter().map(String::as_str);
+    while let Some(word)=words.next(){
+        match word{
+            "--since" if since.is_none()=>since=words.next().or(Some("")),
+            "--topic" if topic.is_none()=>topic=words.next().map(str::trim).or(Some("")),
+            "--json"|"--otel"|"--full"|"--mark-reviewed"=>(),
+            _=>{eprintln!("review: invalid or repeated argument");return 1;}
+        }
+    }
+    let since=since.unwrap_or("7d");
+    let has=|name:&str|args.iter().any(|a|a==name);
+    let (as_json,as_otel,full,mark_reviewed)=(has("--json"),has("--otel"),has("--full"),has("--mark-reviewed"));
+    if topic.is_some_and(|s|s.starts_with("--") || records::TopicMatcher::new(s).is_none()){
+        eprintln!("review: invalid or missing topic");return 1;
+    }
+    if as_otel && mark_reviewed {eprintln!("review: telemetry export cannot mark a review");return 1;}
     let today = util::today();
     let Some(cutoff_day) = parse_cutoff_day(since, today) else {
         eprintln!("review: invalid date range");
@@ -368,15 +401,9 @@ pub fn run(
         &events,
     );
     if mark_reviewed {
-        match journal::mark_reviewed(cfg, since, topic_clean) {
-            Ok(ts) => {
-                telemetry::reset_topic_pulse(cfg, topic_clean);
-                digest.last_review = Some(ts);
-            }
-            Err(e) => {
-                eprintln!("review completion could not be confirmed: {e}");
-                return 1;
-            }
+        if let Err(e)=complete(cfg,since,&mut digest){
+            eprintln!("review completion could not be confirmed: {e}");
+            return 1;
         }
     }
     if as_json {

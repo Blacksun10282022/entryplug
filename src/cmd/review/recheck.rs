@@ -1,21 +1,22 @@
 //! Rerun portable checks without promoting, deleting or rewriting experience.
 use crate::{config::Config,store::{index::plain_path,search::{self,SearchOpts}},util};
 use serde_json::{json,Value};
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet};
 
 // A filename establishes retrieval only. A review also needs unchanged evidence
 // and no incoming corrections. Never return the contents of a check target.
-fn verify(cfg:&Config,file:&str)->Option<(String,bool)>{
+fn verify(cfg:&Config,file:&str,corrections:&OnceCell<Option<HashSet<String>>>)->Option<(String,bool)>{
     if cfg.is_excluded(file) || !plain_path(&cfg.root,file) || !file.ends_with(".md"){return None;}
     let path=cfg.root.join(file);
     if path.metadata().ok()?.len()>4*1024*1024{return None;}
     let text=std::fs::read_to_string(&path).ok()?.replace("\r\n","\n");
-    let db=crate::store::open_ro(&cfg.index_path()).ok()?;
-    let basename=path.file_name()?.to_str()?;
-    let stem=path.file_stem()?.to_str()?;
-    let corrected:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM edges WHERE kind IN ('amends','supersedes')
-        AND dst IN (?1,?2,?3))",[file,basename,stem],|r|r.get(0)).ok()?;
-    Some((util::sha256_hex(text.as_bytes()),!corrected && crate::cmd::memory::active(&text)))
+    let corrected=path.parent()==Some(cfg.records_dir().as_path())
+        && corrections.get_or_init(||super::records::corrected_files(cfg)).as_ref()?.contains(file);
+    let expired=cfg.tools.iter().find(|tool|path.starts_with(tool.dir.join("materials"))).is_some_and(|tool|{
+        let fm=super::shapes::split_frontmatter(&text).0.unwrap_or_default();
+        super::evidence::material_expired(tool,&path,&fm,util::today())
+    });
+    Some((util::sha256_hex(text.as_bytes()),!corrected && !expired && crate::cmd::memory::active(&text)))
 }
 
 fn check(cfg:&Config, args:&[String])->Result<Value,String>{
@@ -28,6 +29,7 @@ fn check(cfg:&Config, args:&[String])->Result<Value,String>{
     let pack:Value=serde_json::from_slice(&raw).map_err(|_|"expected a JSON check file")?;
     let label=pack["context"].as_str().filter(|s|!s.is_empty()).ok_or("missing reference context")?;
     let cases=pack["cases"].as_array().filter(|a|(1..=64).contains(&a.len())).ok_or("expected 1..64 checks")?;
+    let corrections=OnceCell::new();
     let mut ids=HashSet::new();
     let mut rows=vec![];
     let mut review=0;
@@ -46,7 +48,7 @@ fn check(cfg:&Config, args:&[String])->Result<Value,String>{
                     .filter(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit()))
                     .ok_or("expected a 64-digit expect_sha256")).transpose()?;
                 if !result.rows.iter().any(|r|r.file==*f){"miss"}
-                else if let Some((digest,active))=verify(cfg,f){
+                else if let Some((digest,active))=verify(cfg,f,&corrections){
                     observed=Some(digest.clone());
                     if !active{"review status"}else if let Some(pin)=pin{
                         if pin.eq_ignore_ascii_case(&digest){"pass"}else{"changed"}
