@@ -2,22 +2,29 @@ English | [Simplified Chinese](README.zh-CN.md)
 
 # EntryPlug
 
-**EntryPlug gives Claude Code, Codex and Antigravity shared project memory on your computer.** Switch clients, resume a synced conversation and trace a decision to its source. Project rules control which files agents can edit and which commands need your approval.
+**Give Claude Code, Codex and Antigravity a shared project memory on your computer.** Pick up a synced conversation in another client, trace a decision to its source and reuse your skills. Project hooks protect selected files and flag matching outbound commands for approval.
+
+[Get started in five minutes](#five-minutes) · [See the test results](#how-it-is-measured)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg">
-  <img src="docs/architecture-en-light.svg" width="100%" alt="Claude Code, Codex and Antigravity share project evidence through search, catchup and memory. The owner reviews changes to protected files.">
+  <img src="docs/architecture-en-light.svg" width="100%" alt="Three clients read indexed sources, synced conversations and shared notes. Agents record decisions and outcomes. You review proposed changes to protected files. Hooks check outbound commands.">
 </picture>
 
-One Rust CLI, `plug`, manages local conversation archives, indexing and reviews. Its read-only MCP server exposes `catchup` for synced conversations, `search` for indexed evidence and `memory` for current shared notes. Syncing a conversation leaves the shared note unchanged.
-
-The public repository contains the engine and synthetic examples. Keep your own workspace, called a **Base**, in a separate directory. Each client is a **pilot**. A reusable manual and its supporting material form a piece of **equipment**. The defaults work offline without Python, model files or a hosted account.
+The Rust CLI `plug` indexes files and archives eligible conversations locally. Its read-only MCP server gives clients three tools. `search` finds sources, `catchup` reads synced turns and `memory` checks the current shared note. Syncing a conversation leaves that note unchanged.
 
 ## Five minutes
 
-Check [Releases](https://github.com/Blacksun10282022/entryplug/releases) for a matching 3.x build for Windows x64, Linux x64 or Apple silicon. If only 0.x is available, use the source build below. Rename the download to `plug.exe` on Windows or `plug` on Linux and macOS. On Linux and macOS run `chmod +x plug`. Put the executable in a directory on your PATH and check `plug --version`.
+Download `plug` for your system from [Releases](https://github.com/Blacksun10282022/entryplug/releases). Choose Windows x64, Linux x64 or macOS on Apple silicon. Rename the file to `plug.exe` on Windows or `plug` on Linux and macOS. On Linux and macOS run `chmod +x plug`. Put it on your PATH and check `plug --version` for 3.x. The default search works offline without Python, a model download or a hosted account.
 
-To build from source, run `cargo build --release --locked` in the engine checkout and put `target/release` on your PATH. With cached dependencies you can add `--offline`. Start **outside the checkout** in a directory you control.
+<details>
+<summary>Build from source</summary>
+
+Run `cargo build --release --locked` in the engine checkout and add `target/release` to your PATH. With cached dependencies you can add `--offline`.
+
+</details>
+
+Start in a directory you control, outside the engine checkout.
 
 ```sh
 plug init my-base
@@ -29,7 +36,11 @@ plug doctor
 
 `my-base` must be absent or empty. The starter includes a fictional deployment decision. Inspect its Markdown next to the search result. The first diagnostic can report missing hooks and unknown archive coverage because creating a workspace installs no client hooks and imports no conversations.
 
-[Follow the 3.0 guide](docs/V3.md) to connect a client, inspect permissions, import eligible local sessions, try semantic search or roll back an upgrade.
+### What do you want to do next?
+
+- **[Find the last decision](#finding-evidence).** Check what was proposed, what you chose and how it turned out. Follow the source lines to verify a correction.
+- **[Work across coding clients](#permissions).** Resume a synced conversation, protect files and review proposed edits yourself. [Test a handoff](docs/V3.md#verify-a-handoff-between-live-clients).
+- **[Keep a long-term assistant](#your-own-base).** Share notes and reusable skills across clients. Use [decision reviews](#conversation-recovery-and-review-coverage) to revisit outcomes and decide what to keep.
 
 ### What the first check looks like
 
@@ -38,6 +49,8 @@ Run `plug status` inside your workspace. This example shows a fresh copy of [exa
 ![Example project before Git and client setup](docs/boot-panel-en.svg)
 
 ## Your own Base
+
+Keep your project files in a separate workspace called a **Base**. Each connected client is a **pilot**. A reusable skill and its supporting files form a piece of **equipment**. This repository contains the engine and synthetic examples.
 
 Edit `plug.yaml` and the starter policy **before** installing hooks. Replace the sample files, review `.gitignore`, and inspect every file you plan to commit. Keep credentials out of notes, records and Git.
 
@@ -82,7 +95,9 @@ If the first search lacks evidence, keep those results and repeat it with `--vie
 - `extends` links a separate judgment. Its choice, outcome and due date belong to that judgment.
 - `amends` explicitly revises an earlier record for review and reminders. Earlier review code also treated `extends` as a revision. Check your reminders after upgrading. No records are rewritten.
 
-Optional local semantic retrieval uses an external ONNX encoder and a separate cache. `--mode hybrid` combines lexical and semantic candidates. `--mode vector` requests semantic neighbors. Check the returned `mode` and `fallback` before interpreting a result. See [offline setup](docs/V3.md#optional-offline-semantic-search).
+**Remember the idea but not the wording?** [Optional semantic search](docs/V3.md#optional-offline-semantic-search) uses a local ONNX encoder. `--mode hybrid` combines keyword and semantic matches. `--mode vector` finds similar passages. Refresh the vector cache after indexing changes. Check `mode` and `fallback` to see whether a query fell back to keywords.
+
+In a retrieval-augmented generation (RAG) workflow, EntryPlug returns passages and source locations. Your AI client uses that evidence to write the answer.
 
 ## Conversation recovery and review coverage
 
@@ -95,6 +110,9 @@ MCP exposes `search`, `catchup` and `memory`. These tools do not start a sync or
 `plug review` reports observed activity and coverage. A missing rate means the available events cannot support it. Use `--mark-reviewed` only after completing a review. `plug doctor --html report.html` creates a new, offline report of counts and check results. Check configuration and a real client session separately.
 
 ## How it is measured
+
+- **Source retrieval.** Default keyword search returned the expected document in the top ten for **49 of 50** [public queries](bench/README.md) on one Chinese and English benchmark. This measures retrieval. The client still has to interpret the source correctly.
+- **Cross-client handoff.** On [one Windows installation](STATUS.md#local-validation-on-windows), all **six directions** between the three clients returned the expected result and source message ID after sync. One reader needed tool permission. Results cover individual turns.
 
 Run `cargo test --locked --offline` with cached dependencies. The suite includes the English fixture, Chinese retrieval, indexing, recovery, permission checks, concurrency, telemetry privacy and source budgets. For a separate lexical evaluation, index a disposable copy of `example-tool/` and run `plug --root <copy> eval bench/public/goldset-sunzi.yaml` from the engine checkout.
 

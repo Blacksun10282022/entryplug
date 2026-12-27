@@ -2,22 +2,29 @@
 
 # EntryPlug · 插入栓
 
-**EntryPlug 让 Claude Code、Codex 和 Antigravity 共享一份本机项目记忆。** 换个客户端，可以接着已同步的对话做，查清当前决定和原始依据。项目规则约束哪些文件能改，哪些命令需要你先批准。
+**EntryPlug 让 Claude Code、Codex 和 Antigravity 在本机共用一份项目记忆。** 换个客户端，能接着已同步的对话做，查到决定的原始依据，复用同一套技能。项目钩子保护指定文件，遇到能识别的外发命令会先拦下，等你批准。
+
+[五分钟上手](#五分钟上手) · [查看实测结果](#怎么衡量)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
-  <img src="docs/architecture-zh-light.svg" width="100%" alt="Claude Code、Codex 和 Antigravity 通过检索、会话回看和共享记忆接续同一项目。受保护文件的改动由主人审核。">
+  <img src="docs/architecture-zh-light.svg" width="100%" alt="三个客户端查阅项目原文、已同步的对话和共享笔记。驾驶员记录决定与结果，按期复盘。你审核受保护文件的改动，钩子检查外发命令。">
 </picture>
 
-一个 Rust 程序 `plug` 负责对话归档、文件索引和复盘。它提供三个只读 MCP 工具。用 `catchup` 接续对话，用 `search` 找到依据，用 `memory` 核对共享笔记。对话同步与更新共享笔记是两步操作。
-
-公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。使用它的客户端叫**驾驶员**，可复用的说明书和配套资料叫**装备**。默认检索在本机运行，无需 Python、模型权重或在线账户。
+Rust 命令行程序 `plug` 在本机给文件建索引，归档允许保存的对话。客户端通过三个只读 MCP 工具查资料。用 `search` 找原文，用 `catchup` 接续已同步的对话，用 `memory` 核对当前共享笔记。同步对话不会改写共享笔记。
 
 ## 五分钟上手
 
-在 [Releases](https://github.com/Blacksun10282022/entryplug/releases) 选择适合 Windows x64、Linux x64 或苹果芯片 Mac 的 3.x 版。如果页面只有 0.x 版，请用下一段的源码编译方式。Windows 下改名为 `plug.exe`，Linux 和 macOS 下改名为 `plug` 并运行 `chmod +x plug`。把程序放到 PATH 中已有的目录，运行 `plug --version` 确认版本。
+在 [Releases](https://github.com/Blacksun10282022/entryplug/releases) 按系统下载 `plug`，支持 Windows x64、Linux x64 和苹果芯片 Mac。Windows 下改名为 `plug.exe`，Linux 和 macOS 下改名为 `plug` 并运行 `chmod +x plug`。把程序放到 PATH 中已有的目录，运行 `plug --version` 确认是 3.x 版。默认检索离线运行，无需 Python、模型权重或在线账户。
 
-从源码编译时，在引擎仓库运行 `cargo build --release --locked`，将 `target/release` 加到 PATH。依赖已缓存时可以加 `--offline`。接下来转到引擎仓库外、由你管理的目录，运行下面几条命令。
+<details>
+<summary>从源码编译</summary>
+
+在引擎仓库运行 `cargo build --release --locked`，将 `target/release` 加到 PATH。依赖已缓存时可以加 `--offline`。
+
+</details>
+
+接下来转到引擎仓库外、由你管理的目录。
 
 ```sh
 plug init my-base
@@ -29,7 +36,11 @@ plug doctor
 
 `my-base` 必须为空或尚未创建。打开检索结果对应的 Markdown，核对虚构的部署判断。新建工作区不会安装钩子或导入会话，第一次诊断可能提示钩子缺失、归档覆盖未知。
 
-[3.0 操作指南](docs/V3.md) 介绍如何接入客户端、核对权限、同步本地会话、启用可选的语义检索和回滚版本。
+### 接下来想做什么？
+
+- **[找回上次的决定](#找回判断和依据)**。分清当时的建议、你最后的选择和实际结果，沿着出处核对后来改了什么。
+- **[换个客户端接着写代码](#权限边界)**。接续已同步的对话，保护指定文件，亲自审核改动提案。可以先[验证一次跨端交接](docs/V3.md#verify-a-handoff-between-live-clients)。
+- **[长期使用自己的助手](#造你自己的素体)**。让几个客户端共用笔记和技能，定期[复盘决定与结果](#会话续接和复盘)，由你判断哪些经验值得留下。
 
 ### 第一次自检
 
@@ -38,6 +49,8 @@ plug doctor
 ![公开示例在接入 Git 和客户端前的自检画面](docs/boot-panel.svg)
 
 ## 造你自己的素体
+
+公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。接入的客户端叫**驾驶员**，可复用的技能说明书和配套资料叫**装备**。
 
 在安装钩子前修改 `plug.yaml` 和初始规则，替换演示文件，检查 `.gitignore` 和准备提交的内容。凭据不要写进笔记、判断记录或 Git。
 
@@ -82,7 +95,9 @@ plug review --since 7d --topic deployment --json
 - `extends` 把另一条独立判断关联到旧记录。它有自己的选择、结果和期限。
 - `amends` 明确修订原判断，复盘和到期提醒会采用修订信息。早期复盘还会把 `extends` 当成修订，升级后请复核提醒。程序不会改写原始记录。
 
-可选语义检索依靠本地 ONNX 编码器和独立缓存。`--mode hybrid` 合并词法与语义候选，`--mode vector` 请求语义近邻。请看返回的 `mode` 和 `fallback`，核对实际生效的模式。[离线配置说明](docs/V3.md#optional-offline-semantic-search)
+**只记得大意，想不起原话？** 可以[选装本机语义检索](docs/V3.md#optional-offline-semantic-search)。`--mode hybrid` 合并关键词与语义结果，`--mode vector` 查找意思相近的片段。索引内容变化后，记得刷新向量缓存。查看返回的 `mode` 和 `fallback`，就能知道这次是否退回了关键词检索。
+
+在检索增强生成（RAG）流程里，EntryPlug 找出原文片段和出处，AI 客户端据此组织回答。
 
 ## 会话续接和复盘
 
@@ -95,6 +110,9 @@ MCP 提供 `search`、`catchup` 和 `memory` 三个读取工具，都不会启�
 `plug review` 显示实际观测与覆盖范围，无法计算的比例会留空。复盘完成后才用 `--mark-reviewed` 标记。`plug doctor --html report.html` 在新文件中生成仅含计数和检查结果的离线报告。配置检查和客户端实测需要分开核实。
 
 ## 怎么衡量
+
+- **能不能找到原文？** 在一套[中英文公开测试](bench/README.md)里，默认关键词检索有 **49 / 50** 道题把目标文档排进前十。这个数字衡量找资料的能力，客户端还要读懂原文才能答对。
+- **换个客户端能不能接上？** [一台 Windows 电脑的实测](STATUS.md#local-validation-on-windows)覆盖三个客户端的**全部六个交接方向**。同步后，每个方向都找到了预期结果和源消息编号。其中一个客户端需要先获得工具权限。这项测试只核对了指定轮次。
 
 依赖已缓存时运行 `cargo test --locked --offline`。测试覆盖英文示例、中文召回、索引、恢复、权限、并发、遥测隐私和源码预算。需要单独验证词法检索时，给 `example-tool/` 的临时副本建索引，再从引擎仓库运行 `plug --root <副本目录> eval bench/public/goldset-sunzi.yaml`。
 
