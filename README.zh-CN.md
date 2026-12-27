@@ -2,18 +2,22 @@
 
 # EntryPlug · 插入栓
 
-上次为什么选这条路，最后怎么做的，后来有没有验证？Entry Plug 让 Claude Code、Codex 和 Antigravity 在本机查阅同一套判断记录。Rust 命令 `plug` 负责索引 Markdown，通过 MCP 提供三个只读工具。用 `search` 查依据，用 `catchup` 回看对话，用 `memory` 核对共享笔记的最新版本。项目还可以安装钩子，保护文件并检查外发命令。
+在 Claude Code 里把试点上限从 12 改到 24。换到 Codex 或 Antigravity，怎样知道这次改动仅限试点？**EntryPlug 让三个 AI 客户端共用一份本机项目记忆。** 你可以查到已同步的原话、当前有效的决定，以及支持它的文件。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/handoff-zh-dark.svg">
+  <img src="docs/handoff-zh-light.svg" width="100%" alt="试点上限从 12 改到 24。另一个客户端用 catchup 查看已同步原话，用 search 找到取代旧记录的决定，再用 memory 核对共享笔记。">
+</picture>
+
+[运行图中的本地示例](docs/CONTINUITY.md) · [查看文件保护与外发检查](#权限边界)
+
+Rust 命令 `plug` 提供三个只读 MCP 工具。用 `catchup` 查已归档的对话，用 `search` 在索引里找依据，用 `memory` 核对最新的共享笔记。更新决定时保留旧记录，明确写出替代关系。会话同步和共享笔记更新是两步操作。
 
 公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。使用它的客户端叫**驾驶员**，可复用的说明书和配套资料叫**装备**。默认检索在本机运行，无需 Python、模型权重或在线账户。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
-  <img src="docs/architecture-zh-light.svg" width="100%" alt="Claude Code、Codex 和 Antigravity 通过检索、会话回看和共享记忆接续同一项目。受保护文件的改动由主人审核。">
-</picture>
-
 ## 五分钟上手
 
-从 [3.0.0 下载页](https://github.com/Blacksun10282022/entryplug/releases/tag/v3.0.0) 选择 Windows x64、Linux x64 或苹果芯片 Mac 版本。Windows 下改名为 `plug.exe`，Linux 和 macOS 下改名为 `plug` 并运行 `chmod +x plug`。把程序放到 PATH 中已有的目录，运行 `plug --version` 确认版本。
+在 [Releases](https://github.com/Blacksun10282022/entryplug/releases) 选择适合 Windows x64、Linux x64 或苹果芯片 Mac 的 3.x 版。如果页面只有 0.x 版，请用下一段的源码编译方式。Windows 下改名为 `plug.exe`，Linux 和 macOS 下改名为 `plug` 并运行 `chmod +x plug`。把程序放到 PATH 中已有的目录，运行 `plug --version` 确认版本。
 
 从源码编译时，在引擎仓库运行 `cargo build --release --locked`，将 `target/release` 加到 PATH。依赖已缓存时可以加 `--offline`。接下来转到引擎仓库外、由你管理的目录，运行下面几条命令。
 
@@ -55,6 +59,11 @@ plug doctor
 素体目录可以含中文和空格。接入 Codex 时，`plug` 可执行文件的完整路径不能含空白字符。预览会提示阻断原因。只需换一个存放程序的位置，素体可以留在原处。详见[接入和升级说明](docs/V3.md#connect-one-project)。
 
 ### 权限边界
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
+  <img src="docs/architecture-zh-light.svg" width="100%" alt="Claude Code、Codex 和 Antigravity 通过检索、会话回看和共享记忆接续同一项目。受保护文件的改动由主人审核。">
+</picture>
 
 - 工具调用前检查可识别的编辑和命令行写入。提交前钩子检查暂存内容，优先采用已经提交的保护策略。Claude Code 另有拒绝规则。改动受保护区域需要[主人审阅提案](#主人的两行命令)。
 - 外发检查覆盖 `outbound` 配置命中的命令。浏览器点击、未知工具和任意程序可能绕过检查。即使钩子放行，代主人对外操作仍需批准。

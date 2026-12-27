@@ -2,18 +2,22 @@ English | [Simplified Chinese](README.zh-CN.md)
 
 # EntryPlug
 
-Entry Plug gives Claude Code, Codex and Antigravity a shared **local record of decisions**. Write down a recommendation, see what the owner chose, and return to the evidence when the outcome is due. The Rust command `plug` indexes your Markdown and exposes three read-only MCP tools. Use `search` to find evidence, `catchup` to review a conversation and `memory` to check the latest shared note. Project hooks can protect files and flag outbound commands.
+You changed a limit from 12 to 24 in Claude Code. How does Codex or Antigravity know that change applies only to the trial? **EntryPlug gives all three AI clients shared project memory on your computer.** Each client can check the synced conversation, the current decision and the file behind it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/handoff-en-dark.svg">
+  <img src="docs/handoff-en-light.svg" width="100%" alt="The trial limit changes from 12 to 24. A second client checks the synced conversation, the revised decision and the current shared note.">
+</picture>
+
+[Run the example locally](docs/CONTINUITY.md) · [See how file protection and outbound checks work](#permissions)
+
+The Rust CLI `plug` exposes three read-only MCP tools. Use `catchup` for archived turns, `search` for indexed sources and `memory` to check a shared note. Keep a previous decision by linking its replacement. Syncing a conversation and updating a shared note are separate steps.
 
 The public repository contains the engine and synthetic examples. Keep your own workspace, called a **Base**, in a separate directory. Each client is a **pilot**. A reusable manual and its supporting material form a piece of **equipment**. The defaults work offline without Python, model files or a hosted account.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg">
-  <img src="docs/architecture-en-light.svg" width="100%" alt="Claude Code, Codex and Antigravity share project evidence through search, catchup and memory. The owner reviews changes to protected files.">
-</picture>
-
 ## Five minutes
 
-Download the [3.0.0 release](https://github.com/Blacksun10282022/entryplug/releases/tag/v3.0.0) for Windows x64, Linux x64 or Apple silicon. Rename it to `plug.exe` on Windows or `plug` on Linux and macOS. On Linux and macOS run `chmod +x plug`. Put the executable in a directory on your PATH and check `plug --version`.
+Check [Releases](https://github.com/Blacksun10282022/entryplug/releases) for a matching 3.x build for Windows x64, Linux x64 or Apple silicon. If only 0.x is available, use the source build below. Rename the download to `plug.exe` on Windows or `plug` on Linux and macOS. On Linux and macOS run `chmod +x plug`. Put the executable in a directory on your PATH and check `plug --version`.
 
 To build from source, run `cargo build --release --locked` in the engine checkout and put `target/release` on your PATH. With cached dependencies you can add `--offline`. Start **outside the checkout** in a directory you control.
 
@@ -55,6 +59,11 @@ Use a fresh Git repository for the Base. After committing your reviewed starting
 Workspace paths can include spaces and Unicode. For Codex, run `plug` from an executable path without whitespace. The preview reports a blocked installation before any files change. See [client paths and upgrades](docs/V3.md#connect-one-project).
 
 ### Permissions
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg">
+  <img src="docs/architecture-en-light.svg" width="100%" alt="Claude Code, Codex and Antigravity share project evidence through search, catchup and memory. The owner reviews changes to protected files.">
+</picture>
 
 - A pre-tool hook checks recognized edits and shell writes. The Git pre-commit hook checks staged changes against committed policy when available. Claude Code also gets deny rules. Protected edits go through [an owner-reviewed proposal](#the-owners-two-lines).
 - Outbound checks cover commands matched by `outbound`. Browser clicks, unrecognized tools and arbitrary code can escape those checks. Obtain permission for external actions even when a hook allows one.
