@@ -87,6 +87,34 @@ fn original_hook(path:&Path) {
     {use std::os::unix::fs::PermissionsExt; fs::set_permissions(path,fs::Permissions::from_mode(0o755)).unwrap();}
 }
 #[test]
+fn bad_init_options_never_install_and_previews_never_link_skills() {
+    let f=Fixture::new();
+    let repo=f.project("options");
+    put(&repo.join("plug.yaml"),"shape_version: 2\ntools: [{name: demo}]\n");
+    put(&repo.join("tools/demo/SKILL.md"),"Sample");
+    original_hook(&repo.join(".git/hooks/pre-commit"));
+    let before=snapshot(&f.0);
+    for args in [
+        &["init","--pilot"][..], &["init","--pirnt"], &["init","--pilot","codex","--prnit"],
+        &["init","--pilot","codex","--pilot","all"], &["init","--pilot","codex","elsewhere"],
+        &["init","--link-skills","--pilot","--print"], &["init","--link-skills","--pilot="],
+    ] {
+        let out=f.plug(&repo,args);
+        assert!(!out.status.success() && !out.stderr.is_empty(),"{args:?}");
+        assert_eq!(snapshot(&f.0),before,"{args:?}");
+    }
+    for preview in ["--print","--dry-run"] {
+        let out=f.plug(&repo,&["init","--pilot=codex","--link-skills",preview]);
+        let text=String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("--- codex ---") && !text.contains("--- claude ---"),"{text}");
+        assert_eq!(snapshot(&f.0),before,"{preview}");
+    }
+    assert!(f.plug(&repo,&["init","--pilot=codex"]).status.success());
+    assert!(repo.join(".codex/hooks.json").is_file());
+    assert!(!repo.join(".mcp.json").exists() && !repo.join(".agents/plugins").exists());
+    assert!(fs::read_dir(f.0.join("home")).unwrap().next().is_none());
+}
+#[test]
 fn shared_hooks_and_global_overrides_keep_the_original_executable_hook() {
     let f=Fixture::new();
     let first=f.project("a");

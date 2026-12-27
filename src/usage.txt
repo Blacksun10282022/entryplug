@@ -4,7 +4,7 @@ plug mcp
 plug status [--emit [pilot]] [--json]
 plug check [--quiet] [--no-expire] [--no-numbers] | plug check --contact claude-code|codex|antigravity
 plug apply <proposal> [--dry-run] [--owner] [--reject <reason>]
-plug init <empty-directory> | plug init [--pilot claude-code|codex|antigravity|both|all] [--link-skills] [--print]
+plug init <empty-directory> | plug init [--pilot claude-code|codex|antigravity|both|all] [--link-skills] [--print|--dry-run]
 plug eval [--scope <scope>] [-k N] <goldset>
 plug hash <file>
 plug trace sync [--pilot <p>] [--dry-run] | plug trace backfill --from <absolute-project-root> [--dry-run]

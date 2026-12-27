@@ -232,17 +232,40 @@ fn clients(cfg:&Config,bin:&str,chosen:&[&str],plan:&mut Plan)->Result<(),String
 pub fn try_sync_installed_pilots(cfg: &Config) -> Result<Log,String> {
     let bin=std::env::var("PLUG_BIN").unwrap_or_else(|_|pilots::current_plug_bin());
     let mut plan=Plan::default();
-    install_precommit(cfg,&bin,&mut plan)?;
+    // A policy edit does not install a Git hook or connect clients. The Git
+    // hook reads the committed policy at runtime, so it needs no regeneration.
     let agy=format!("{}/hooks.json",pilots::AGY_PLUGIN);
-    let present=[("claude-code",".claude/settings.json"),("codex",".codex/hooks.json"),("antigravity",agy.as_str())];
-    let chosen:Vec<_>=present.iter().filter(|(_,path)|cfg.root.join(path).is_file()).map(|(name,_)|*name).collect();
+    let mut chosen=Vec::new();
+    for (name,path,key) in [("claude-code",".claude/settings.json","hooks"),("codex",".codex/hooks.json","hooks"),("antigravity",agy.as_str(),"sortie-lock")] {
+        let Some(raw)=read(&cfg.root.join(path))? else {continue};
+        let value:Value=serde_json::from_str(&raw).map_err(|_|format!("{path}: invalid JSON, file preserved"))?;
+        if value[key]["PreToolUse"].as_array().into_iter().flatten().flat_map(|g|g["hooks"].as_array().into_iter().flatten())
+            .filter_map(|h|h["command"].as_str()).any(|cmd|hook_tag(cmd)==Some("pretool") || cmd.strip_suffix(" gate pretool").is_some_and(|s|s.trim_matches('"')==bin)) {
+            chosen.push(name);
+        }
+    }
     clients(cfg,&bin,&chosen,&mut plan)?;
     plan.publish(cfg)
 }
 
-pub fn run(cfg: &Config, pilot: &str, link_skills: bool, print_only: bool) -> i32 {
+pub fn run(cfg: &Config, args: &[String]) -> i32 {
+    // Never let a missing selection or misspelled preview install every pilot.
+    let (mut pilot,mut link_skills,mut print_only)=(None,false,false);
+    let mut args=args.iter().map(String::as_str);
+    while let Some(arg)=args.next() {
+        match arg {
+            "--print"|"--dry-run"=>print_only=true,
+            "--link-skills"=>link_skills=true,
+            "--pilot" if pilot.is_none()=>match args.next() {
+                Some(p) if !p.starts_with('-')=>pilot=Some(p),
+                _=>{eprintln!("init: --pilot requires a name");return 2;}
+            },
+            p if pilot.is_none() && p.starts_with("--pilot=")=>pilot=p.strip_prefix("--pilot="),
+            _=>{eprintln!("init: unexpected argument {arg}. Use --print to preview.");return 2;}
+        }
+    }
     let bin = std::env::var("PLUG_BIN").unwrap_or_else(|_| pilots::current_plug_bin());
-    let chosen: Vec<&str> = match pilot {
+    let chosen: Vec<&str> = match pilot.unwrap_or("all") {
         "claude-code" | "claude" => vec!["claude-code"], "codex" => vec!["codex"], "antigravity" | "agy" => vec!["antigravity"],
         "both" => vec!["claude-code", "codex"], "all" => vec!["claude-code", "codex", "antigravity"],
         o => { eprintln!("init: unknown --pilot '{}'", o); return 1; }

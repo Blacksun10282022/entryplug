@@ -44,15 +44,18 @@ pub fn parse_proposal(text: &str) -> ParsedProposal {
 
 pub fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String> {
     static RE_HUNK: OnceLock<Regex> = OnceLock::new();
-    let re = RE_HUNK.get_or_init(|| Regex::new(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@").unwrap());
-    let mut hunks: Vec<(usize, Vec<(char, String)>)> = Vec::new();
+    let re = RE_HUNK.get_or_init(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@").unwrap());
+    struct Hunk { start: usize, before: usize, after: usize, body: Vec<(char, String)> }
+    let mut hunks = Vec::new();
     for raw in diff_text.lines() {
-        if let Some(c) = re.captures(raw) { hunks.push((c[1].parse().unwrap_or(1), Vec::new())); }
-        else if let Some((_, ls)) = hunks.last_mut() {
+        if let Some(c) = re.captures(raw) {
+            let number=|i|c.get(i).map_or("1",|m|m.as_str()).parse().map_err(|_|"invalid hunk range");
+            hunks.push(Hunk {start:number(1)?,before:number(2)?,after:number(3)?,body:Vec::new()});
+        } else if let Some(hunk) = hunks.last_mut() {
             if raw.starts_with(r"\ No newline") { continue; }
-            match raw.chars().next().unwrap_or(' ') {
-                t @ (' ' | '+' | '-') => ls.push((t, raw[1..].into())),
-                _ if raw.is_empty() => ls.push((' ', String::new())),
+            match raw.chars().next() {
+                Some(t @ (' ' | '+' | '-')) => hunk.body.push((t, raw[1..].into())),
+                None => hunk.body.push((' ', String::new())),
                 _ => return Err(format!("malformed diff line: {}", raw)),
             }
         }
@@ -60,20 +63,23 @@ pub fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, Str
     if hunks.is_empty() { return Err("unified diff contains no @@ hunks".into()); }
     let orig = original.replace("\r\n", "\n");
     let (mut lines, mut off): (Vec<String>, isize) = (orig.lines().map(String::from).collect(), 0);
-    for (hi, (old_start, hlines)) in hunks.iter().enumerate() {
+    for (hi, Hunk {start:old_start,before,after,body:hlines}) in hunks.iter().enumerate() {
         let exp: Vec<&str> = hlines.iter().filter(|(t, _)| *t != '+').map(|(_, s)| s.as_str()).collect();
         let rep: Vec<String> = hlines.iter().filter(|(t, _)| *t != '-').map(|(_, s)| s.clone()).collect();
-        let base = ((old_start.saturating_sub(1)) as isize + off).max(0) as usize;
-        let ok_at = |i: usize, cur: &[String]| i + exp.len() <= cur.len() && exp.iter().enumerate().all(|(j, e)| cur[i + j] == *e);
+        if (*before,*after)!=(exp.len(),rep.len()) {return Err(format!("hunk #{} line count mismatch",hi+1));}
+        // A zero-length old range points just after the given line.
+        let base=old_start.checked_sub(usize::from(*before!=0)).and_then(|n|n.checked_add_signed(off)).ok_or("invalid hunk position")?;
+        if exp.is_empty() && base>lines.len() {return Err("insertion outside file".into());}
+        let ok_at = |i: usize, cur: &[String]| i.checked_add(exp.len()).is_some_and(|end|end<=cur.len()) && exp.iter().enumerate().all(|(j, e)| cur[i + j] == *e);
         let pos = if ok_at(base, &lines) { base } else {
-            let cands: Vec<usize> = (base.saturating_sub(40)..=(base + 40).min(lines.len())).filter(|&i| ok_at(i, &lines)).collect();
+            let cands: Vec<usize> = (base.saturating_sub(40)..=base.saturating_add(40).min(lines.len())).filter(|&i| ok_at(i, &lines)).collect();
             if cands.len() == 1 { cands[0] } else { return Err(format!("hunk #{} context mismatch at line {}", hi + 1, old_start)); }
         };
         off += rep.len() as isize - exp.len() as isize;
         lines.splice(pos..pos + exp.len(), rep);
     }
     let mut out = lines.join("\n");
-    if !out.is_empty() { out.push('\n'); }
+    if !lines.is_empty() { out.push('\n'); }
     Ok(out)
 }
 
@@ -85,7 +91,8 @@ pub fn render_unified_diff(old: &str, new: &str, rel: &str) -> String {
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] { pre += 1; }
     while suf + pre < a.len() && suf + pre < b.len() && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] { suf += 1; }
     let (cs, ae, be) = (pre.saturating_sub(3), (a.len() - suf + 3).min(a.len()), (b.len() - suf + 3).min(b.len()));
-    let mut out = vec![format!("--- a/{}", rel), format!("+++ b/{}", rel), format!("@@ -{},{} +{},{} @@", cs + 1, ae - cs, cs + 1, be - cs)];
+    let range=|end|format!("{},{}",cs+usize::from(end!=cs),end-cs);
+    let mut out = vec![format!("--- a/{}", rel), format!("+++ b/{}", rel), format!("@@ -{} +{} @@", range(ae), range(be))];
     out.extend(a[cs..pre].iter().map(|l| format!(" {}", l)));
     out.extend(a[pre..a.len() - suf].iter().map(|l| format!("-{}", l)));
     out.extend(b[pre..b.len() - suf].iter().map(|l| format!("+{}", l)));

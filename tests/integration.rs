@@ -936,6 +936,87 @@ fn apply_dry_reject_and_duplicate_archives_are_non_destructive() {
 }
 
 #[test]
+fn apply_diff_keeps_blank_context_and_inserts_after_the_named_line() {
+    let base=mktemp("proposal-diff");
+    let root=base.join("workspace");
+    let home=base.join("home");
+    fs::create_dir(&home).unwrap();
+    let env=[("HOME",home.to_str().unwrap()),("USERPROFILE",home.to_str().unwrap())];
+    assert!(run_plug(&base,&["init","workspace"],None,&env,&[]).status.success());
+    let run=|args:&[&str]|run_plug(&root,args,None,&env,&[]);
+    let pending="proposals/pending/edit.md";
+    let draft=root.join("draft.md");
+    let original="Start\n\nEnd\n";
+    fs::write(&draft,original).unwrap();
+    let write=|diff:&str|{
+        let hash=run(&["hash","draft.md"]);
+        let hash=String::from_utf8_lossy(&hash.stdout);
+        fs::write(root.join(pending),format!(
+            "---\ntarget: draft.md\nbase: \"{}\"\nfrom: fixture\n---\n## Change\n```diff\n{diff}\n```\n## Why\nReorder.\n## Strongest counter\nNone.\n",hash.trim())).unwrap();
+    };
+    for invalid in ["@@ -1,2 +1 @@\n-Start\n+New", "@@ -9,0 +10 @@\n+Outside"] {
+        write(invalid);
+        assert_eq!(run(&["apply",pending,"--dry-run"]).status.code(),Some(1));
+        assert_eq!(fs::read_to_string(&draft).unwrap(),original);
+    }
+    write("@@ -0,0 +1 @@\n+Intro\n@@ -1,0 +3 @@\n+Between\n@@ -2,2 +4,2 @@\n\n-End\n+Last\n@@ -3,0 +6 @@\n+Tail");
+    let preview=run(&["apply",pending,"--dry-run"]);
+    assert!(preview.status.success(),"{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("+Intro\n+Start\n+Between\n+\n+Last\n+Tail"));
+    assert_eq!(fs::read_to_string(&draft).unwrap(),original);
+    let out=run(&["apply",pending]);
+    assert!(out.status.success(),"{out:?}");
+    assert!(out.stdout.starts_with(&preview.stdout));
+    assert_eq!(fs::read_to_string(&draft).unwrap(),"Intro\nStart\nBetween\n\nLast\nTail\n");
+    for (before,change,after) in [("","@@ -0,0 +1,1 @@\n+","\n"),("\n","@@ -1,1 +0,0 @@\n-","")] {
+        fs::write(&draft,before).unwrap();
+        write(change);
+        let out=run(&["apply",pending]);
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(change),"{out:?}");
+        assert_eq!(fs::read_to_string(&draft).unwrap(),after);
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn apply_config_does_not_connect_unrelated_clients_or_replace_a_local_git_hook() {
+    let base=mktemp("apply-unwired");
+    let root=base.join("project");
+    let home=base.join("home");
+    fs::create_dir(&home).unwrap();
+    let env=[("HOME",home.to_str().unwrap()),("USERPROFILE",home.to_str().unwrap())];
+    let run=|args:&[&str]|run_plug(&root,args,None,&env,&[]);
+    copy_dir(&repo_root().join("example-en"),&root);
+    for args in [
+        &["init","-q"][..], &["config","user.name","Fixture"], &["config","user.email","fixture@example.invalid"],
+        &["add","plug.yaml"], &["commit","-qm","Initial policy"],
+    ] {assert!(git(&root,args).status.success());}
+    let existing=[
+        (".git/hooks/pre-commit","#!/bin/sh\nexit 0\n"),
+        (".claude/settings.json",r#"{"permissions":{"allow":["Read"]}}"#),
+        (".codex/hooks.json",r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"local-check"}]}]}}"#),
+    ];
+    for (file,body) in existing {
+        let path=root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path,body).unwrap();
+    }
+    let pending="proposals/pending/timing.md";
+    let config=fs::read_to_string(root.join("plug.yaml")).unwrap();
+    let hash=run(&["hash","plug.yaml"]);
+    let hash=String::from_utf8_lossy(&hash.stdout);
+    fs::write(root.join(pending),format!("---\ntarget: plug.yaml\nbase: \"{}\"\nfrom: fixture\n---\n## Change\n```yaml\n{config}\n# Review timing\n```\n## Why\nClarify timing.\n## Strongest counter\nNone.\n",hash.trim())).unwrap();
+    let out=run(&["apply",pending]);
+    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stdout));
+    assert!(fs::read_to_string(root.join("plug.yaml")).unwrap().contains("# Review timing"));
+    for (file,body) in existing {assert_eq!(fs::read_to_string(root.join(file)).unwrap(),body,"{file}");}
+    for file in [".git/hooks/pre-commit.before-entryplug",".mcp.json",".codex/config.toml",".agents/plugins"] {
+        assert!(!root.join(file).exists(),"{file}");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn apply_failed_commit_restores_raw_bytes_and_keeps_the_index_and_wiring() {
     let (base, root, _, _) = setup_example("apply-failed");
     let p = "proposals/pending/config.md";
