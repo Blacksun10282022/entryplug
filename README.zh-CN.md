@@ -2,16 +2,14 @@
 
 # EntryPlug · 插入栓
 
-在 Claude Code 里把试点上限从 12 改到 24。换到 Codex 或 Antigravity，怎样知道这次改动仅限试点？**EntryPlug 让三个 AI 客户端共用一份本机项目记忆。** 你可以查到已同步的原话、当前有效的决定，以及支持它的文件。
+**EntryPlug 让 Claude Code、Codex 和 Antigravity 共享一份本机项目记忆。** 换个客户端，可以接着已同步的对话做，查清当前决定和原始依据。项目规则约束哪些文件能改，哪些命令需要你先批准。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/handoff-zh-dark.svg">
-  <img src="docs/handoff-zh-light.svg" width="100%" alt="试点上限从 12 改到 24。另一个客户端用 catchup 查看已同步原话，用 search 找到取代旧记录的决定，再用 memory 核对共享笔记。">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
+  <img src="docs/architecture-zh-light.svg" width="100%" alt="Claude Code、Codex 和 Antigravity 通过检索、会话回看和共享记忆接续同一项目。受保护文件的改动由主人审核。">
 </picture>
 
-[运行图中的本地示例](docs/CONTINUITY.md) · [查看文件保护与外发检查](#权限边界)
-
-Rust 命令 `plug` 提供三个只读 MCP 工具。用 `catchup` 查已归档的对话，用 `search` 在索引里找依据，用 `memory` 核对最新的共享笔记。更新决定时保留旧记录，明确写出替代关系。会话同步和共享笔记更新是两步操作。
+一个 Rust 程序 `plug` 负责对话归档、文件索引和复盘。它提供三个只读 MCP 工具。用 `catchup` 接续对话，用 `search` 找到依据，用 `memory` 核对共享笔记。对话同步与更新共享笔记是两步操作。
 
 公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。使用它的客户端叫**驾驶员**，可复用的说明书和配套资料叫**装备**。默认检索在本机运行，无需 Python、模型权重或在线账户。
 
@@ -59,11 +57,6 @@ plug doctor
 素体目录可以含中文和空格。接入 Codex 时，`plug` 可执行文件的完整路径不能含空白字符。预览会提示阻断原因。只需换一个存放程序的位置，素体可以留在原处。详见[接入和升级说明](docs/V3.md#connect-one-project)。
 
 ### 权限边界
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-zh-dark.svg">
-  <img src="docs/architecture-zh-light.svg" width="100%" alt="Claude Code、Codex 和 Antigravity 通过检索、会话回看和共享记忆接续同一项目。受保护文件的改动由主人审核。">
-</picture>
 
 - 工具调用前检查可识别的编辑和命令行写入。提交前钩子检查暂存内容，优先采用已经提交的保护策略。Claude Code 另有拒绝规则。改动受保护区域需要[主人审阅提案](#主人的两行命令)。
 - 外发检查覆盖 `outbound` 配置命中的命令。浏览器点击、未知工具和任意程序可能绕过检查。即使钩子放行，代主人对外操作仍需批准。

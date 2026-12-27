@@ -2,16 +2,14 @@ English | [Simplified Chinese](README.zh-CN.md)
 
 # EntryPlug
 
-You changed a limit from 12 to 24 in Claude Code. How does Codex or Antigravity know that change applies only to the trial? **EntryPlug gives all three AI clients shared project memory on your computer.** Each client can check the synced conversation, the current decision and the file behind it.
+**EntryPlug gives Claude Code, Codex and Antigravity shared project memory on your computer.** Switch clients, resume a synced conversation and trace a decision to its source. Project rules control which files agents can edit and which commands need your approval.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/handoff-en-dark.svg">
-  <img src="docs/handoff-en-light.svg" width="100%" alt="The trial limit changes from 12 to 24. A second client checks the synced conversation, the revised decision and the current shared note.">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg">
+  <img src="docs/architecture-en-light.svg" width="100%" alt="Claude Code, Codex and Antigravity share project evidence through search, catchup and memory. The owner reviews changes to protected files.">
 </picture>
 
-[Run the example locally](docs/CONTINUITY.md) · [See how file protection and outbound checks work](#permissions)
-
-The Rust CLI `plug` exposes three read-only MCP tools. Use `catchup` for archived turns, `search` for indexed sources and `memory` to check a shared note. Keep a previous decision by linking its replacement. Syncing a conversation and updating a shared note are separate steps.
+One Rust CLI, `plug`, manages local conversation archives, indexing and reviews. Its read-only MCP server exposes `catchup` for synced conversations, `search` for indexed evidence and `memory` for current shared notes. Syncing a conversation leaves the shared note unchanged.
 
 The public repository contains the engine and synthetic examples. Keep your own workspace, called a **Base**, in a separate directory. Each client is a **pilot**. A reusable manual and its supporting material form a piece of **equipment**. The defaults work offline without Python, model files or a hosted account.
 
@@ -59,11 +57,6 @@ Use a fresh Git repository for the Base. After committing your reviewed starting
 Workspace paths can include spaces and Unicode. For Codex, run `plug` from an executable path without whitespace. The preview reports a blocked installation before any files change. See [client paths and upgrades](docs/V3.md#connect-one-project).
 
 ### Permissions
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-en-dark.svg">
-  <img src="docs/architecture-en-light.svg" width="100%" alt="Claude Code, Codex and Antigravity share project evidence through search, catchup and memory. The owner reviews changes to protected files.">
-</picture>
 
 - A pre-tool hook checks recognized edits and shell writes. The Git pre-commit hook checks staged changes against committed policy when available. Claude Code also gets deny rules. Protected edits go through [an owner-reviewed proposal](#the-owners-two-lines).
 - Outbound checks cover commands matched by `outbound`. Browser clicks, unrecognized tools and arbitrary code can escape those checks. Obtain permission for external actions even when a hook allows one.
