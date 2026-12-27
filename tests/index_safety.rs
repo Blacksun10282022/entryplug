@@ -1,4 +1,6 @@
 //! Synthetic index and mirror regression fixtures. Everything lives under a fresh temporary root.
+mod support;
+
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
@@ -14,7 +16,7 @@ impl Lab {
         // A single Windows clock tick may be shared by concurrent test threads.
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = support::temp_dir().join(format!(
             "ep3-data-{}-{}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap(),

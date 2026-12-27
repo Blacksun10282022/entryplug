@@ -1,5 +1,7 @@
 //! Context can qualify a topic hit. It must not confer permission or
 //! splice conversations across hidden rows or different workspaces.
+mod support;
+
 use serde_json::{json,Value};
 use std::{fs,io::Write,path::PathBuf,process::{Command,Output,Stdio}};
 
@@ -9,7 +11,7 @@ impl Drop for Project {
 }
 impl Project {
     fn new()->Self {
-        let dir=std::env::temp_dir().join(format!("context-{}-{:?}-{}",std::process::id(),
+        let dir=support::temp_dir().join(format!("context-{}-{:?}-{}",std::process::id(),
             std::thread::current().id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
         fs::write(dir.join("plug.yaml"),"shape_version: 2\n").unwrap();

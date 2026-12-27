@@ -1,4 +1,6 @@
 //! Incremental archive and ticket regressions through a disposable native source.
+mod support;
+
 use serde_json::{json,Value};
 use std::{fs,io::Write,path::PathBuf,process::{Command,Stdio}};
 
@@ -9,7 +11,7 @@ impl Drop for Project {
 impl Project {
     fn new()->Self {
         // Concurrent tests can receive the same Windows clock tick.
-        let root=std::env::temp_dir().join(format!("resume-{}-{}-{:?}",std::process::id(),
+        let root=support::temp_dir().join(format!("resume-{}-{}-{:?}",std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap(),std::thread::current().id()));
         fs::create_dir_all(root.join(".codex/sessions")).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\n").unwrap();

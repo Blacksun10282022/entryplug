@@ -1,5 +1,7 @@
 //! Installation tests use private, locally generated Git repositories. Neither
 //! global settings nor client configuration from the host may enter a test.
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path,PathBuf};
@@ -35,7 +37,7 @@ fn snapshot(dir:&Path)->BTreeMap<PathBuf,(u32,Vec<u8>)> {
 impl Fixture {
     fn new()->Self {
         static NEXT:AtomicUsize=AtomicUsize::new(0);
-        let dir=std::env::temp_dir().join(format!("ep-init-{}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        let dir=support::temp_dir().join(format!("ep-init-{}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap(),NEXT.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&dir).unwrap();
         let f=Self(dir);
         fs::create_dir(f.0.join("home")).unwrap();

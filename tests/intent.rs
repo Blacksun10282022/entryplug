@@ -1,4 +1,6 @@
 //! Scope, continuity and independent reviews through a disposable native source.
+mod support;
+
 use serde_json::{json,Value};
 use std::{fs,io::Write,path::PathBuf,process::{Command,Stdio}};
 
@@ -6,7 +8,7 @@ struct Trial(PathBuf);
 impl Drop for Trial {fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap();}}
 impl Trial {
     fn new()->Self{
-        let path=std::env::temp_dir().join(format!("intent-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let path=support::temp_dir().join(format!("intent-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         fs::create_dir_all(path.join(".codex/sessions")).unwrap();
         fs::write(path.join("plug.yaml"),"shape_version: 2\n").unwrap();
         Self(path)

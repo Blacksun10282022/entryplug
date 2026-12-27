@@ -1,3 +1,5 @@
+mod support;
+
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
@@ -56,7 +58,7 @@ struct Sandbox {
 }
 impl Sandbox {
     fn new(case: &str) -> Self {
-        let home = std::env::temp_dir().join(format!(
+        let home = support::temp_dir().join(format!(
             "events-{case}-{}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()

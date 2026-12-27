@@ -1,5 +1,7 @@
 //! A stop in an unrelated client may be the first importer. All clients,
 //! app databases, archives and test projects below live in a synthetic home.
+mod support;
+
 use rusqlite::{params,Connection};
 use serde_json::{json,Value};
 use std::{fs,io::Write,path::{Path,PathBuf},process::{Command,Stdio}};
@@ -8,7 +10,7 @@ const AT:&str="2026-09-12T04:20:00Z";
 struct Lab {home:PathBuf,root:PathBuf}
 impl Lab {
     fn new()->Self {
-        let home=std::env::temp_dir().join(format!("capture-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home=support::temp_dir().join(format!("capture-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         let root=home.join("demo");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\nlanguage: English\nlogs: logs\n").unwrap();

@@ -1,5 +1,7 @@
 //! Scope changes must work across independent processes and an old archive.
 //! Only disposable client homes, synthetic transcripts and local SQLite copies.
+mod support;
+
 use rusqlite::{params,Connection};
 use serde_json::{json,Value};
 use std::{fs,io::Write,path::{Path,PathBuf},process::{Command,Output}};
@@ -8,7 +10,7 @@ const AT:&str="2026-08-16T06:12:57.654Z";
 struct Project { home:PathBuf,root:PathBuf,file:PathBuf }
 impl Project {
     fn new(mapped:bool)->Self {
-        let home=std::env::temp_dir().join(format!("scope-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home=support::temp_dir().join(format!("scope-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         let root=home.join("project");
         let file=home.join(".codex/sessions/native.jsonl");
         fs::create_dir_all(&root).unwrap();

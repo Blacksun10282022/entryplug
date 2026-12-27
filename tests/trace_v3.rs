@@ -1,5 +1,7 @@
 //! Native V3 adapters must work without an installed pilot or the legacy log folder.
 //! Each test uses new client homes and a disposable project, even on a developer's PC.
+mod support;
+
 use rusqlite::{params,Connection};
 use serde_json::{json,Value};
 use std::{fs,io::Write,path::{Path,PathBuf},process::{Command,Output}};
@@ -7,7 +9,7 @@ use std::{fs,io::Write,path::{Path,PathBuf},process::{Command,Output}};
 struct Lab { home:PathBuf, root:PathBuf }
 impl Lab {
     fn new(name:&str)->Self{
-        let home=std::env::temp_dir().join(format!("trace-v3-{name}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home=support::temp_dir().join(format!("trace-v3-{name}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         let root=home.join("project");fs::create_dir_all(&root).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\nlanguage: English\n").unwrap();
         Self{home,root}
