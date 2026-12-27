@@ -77,6 +77,24 @@ impl Project {
 }
 
 #[test]
+fn pointers_leave_unknown_files_and_user_additions_alone() {
+    let project = Project::new("");
+    let dest = ".kb/memory-pointers.json";
+    project.write("self/memory/team.md", "Example");
+    for original in [
+        "not json",
+        r#"{"version":2,"relative_to":"project","entries":[]}"#,
+        r#"{"version":1,"relative_to":"project","entries":[],"notes":"keep"}"#,
+        r#"{"version":1,"relative_to":"project","entries":[{"key":"t","file":"t","sha256_lf":"abc","notes":"keep"}]}"#,
+    ] {
+        project.write(dest, original);
+        let out = project.cmd(&["memory", "--pointers"]).output().unwrap();
+        assert!(!out.status.success(), "{original}");
+        assert_eq!(project.read(dest), original);
+    }
+}
+
+#[test]
 fn clients_can_reuse_generated_keys_and_see_hot_changes() {
     let p = Project::new("memory: ./shared/notes/\nindex_md: shelf/current.md");
     let path = "shared/notes/limits/choice.MD";

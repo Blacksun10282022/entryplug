@@ -89,6 +89,18 @@ fn inventory(dir:&Path,prefix:&str,cfg:&Config)->Result<BTreeMap<String,Entry>,S
     Ok(out)
 }
 
+// Only the exact project manifest opts into automatic updates. Leave foreign
+// formats or local annotations intact, including annotations on a single key.
+fn managed(bytes:&[u8])->bool {
+    let Ok(v)=serde_json::from_slice::<serde_json::Value>(bytes) else{return false};
+    v.as_object().is_some_and(|o|o.len()==3) && v["version"]==1 && v["relative_to"]=="project"
+        && v["entries"].as_array().is_some_and(|entries|entries.iter().all(|entry|{
+            entry.as_object().is_some_and(|o|o.len()==3)
+                && entry["key"].is_string() && entry["file"].is_string()
+                && entry["sha256_lf"].as_str().is_some_and(|h|h.len()==64 && h.bytes().all(|c|c.is_ascii_hexdigit()))
+        }))
+}
+
 fn audit(cfg:&Config,args:&[String])->Result<serde_json::Value,String>{
     if cfg.plug_off(){return Err("memory unavailable with plug out".into());}
     let a:Vec<_>=args.iter().map(String::as_str).filter(|s|*s!="--json").collect();
@@ -140,7 +152,21 @@ fn audit(cfg:&Config,args:&[String])->Result<serde_json::Value,String>{
         let dir=cfg.kb_dir();
         let _guard=runtime::state_lock(&dir,"memory-pointers.lock").map_err(|e|e.to_string())?;
         let target=dir.join("memory-pointers.json");
-        runtime::publish(&target,&json!({"version":1,"relative_to":"project","entries":refs})).map_err(|e|e.to_string())?;
+        if linked(&target){return Err("memory pointer link preserved".into());}
+        let old=match fs::read(&target){
+            Ok(bytes) if managed(&bytes)=>Some(bytes),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            _=>return Err("unrecognized memory-pointers.json preserved, inspect before replacing".into()),
+        };
+        let data=json!({"version":1,"relative_to":"project","entries":refs}).to_string();
+        if old.as_deref()!=Some(data.as_bytes()){
+            runtime::publish_if(&target,data.as_bytes(),old.is_some(),||{
+                if let Some(bytes)=old{
+                    if linked(&target)||fs::read(&target)?!=bytes{return Err(std::io::Error::other("manifest changed"));}
+                }
+                Ok(())
+            }).map_err(|e|e.to_string())?;
+        }
     }
     Ok(json!({"shared":primary.len(),"compared":other.is_some(),"client":client.len(),"counts":counts,
          "files":rows,"active":refs.len(),"pointers_written":pointers,"native_files_changed":0}))
@@ -155,7 +181,8 @@ pub fn run(cfg:&Config,args:&[String])->i32{
 
 /// Opt-in once. Only refresh the generated project-local manifest. Client files stay untouched.
 pub(crate) fn refresh(cfg:&Config)->Result<(),String>{
-    if cfg.kb_dir().join("memory-pointers.json").is_file() && !cfg.plug_off(){
+    let path=cfg.kb_dir().join("memory-pointers.json");
+    if !cfg.plug_off() && !linked(&path) && fs::read(path).is_ok_and(|v|managed(&v)){
         audit(cfg,&["--pointers".into()])?;
     }
     Ok(())
