@@ -51,6 +51,10 @@ fn continuation(raw:&str)->bool{
     let word=t.split(|ch:char| !ch.is_ascii_alphanumeric()).next().unwrap_or("");
     matches!(word,"a"|"b"|"c"|"d"|"ok"|"okay"|"yes"|"no"|"stop"|"cancel"|"withdraw"|"retract"|"approved"|"approve"|"revoke"|"wait"|"undo"|"proceed"|"hold")
         || ["go ahead","do it","don't","do not","never mind","scratch that"].iter().any(|s|t.starts_with(s))
+        || ["你也","你再","你看","你觉得","那就","然后","按刚才","先不","上一条","你刚才","刚刚说的",
+            "can you also ","what about ","i changed my mind","also ","and then "].iter().any(|s|t.starts_with(s))
+        || ["我想了","想了一下","重新考虑","刚刚","先等一下","请","刚才","还是","那条","这条","把它","我决定"].iter().any(|s|t.starts_with(s))
+            && ["撤回","撤销","取消发布","别发了","不许发","先别发"].iter().any(|s|t.contains(s))
         || ["刚才不算","追加","补充","更正","改口","刚才那条","先撤回","以这个为准","我改主意","同意","就按","批准","确认","选","允许","不行","别发","可以","就它","撤回","收回","取消","先停","先别","不要","不许","作废","改成","改为","算了","等一下"].iter().any(|s|t.starts_with(s))
         || matches!(t.as_str(),"好"|"好的"|"行"|"是"|"对"|"不"|"继续"|"发吧"|"没问题"|"就这样")
 }
@@ -136,13 +140,14 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     // when a sparse topic would otherwise force thousands of chain lookups.
     let mut topic_sessions=std::collections::HashSet::new();
     for (scanned,row) in rows.enumerate(){
-        if scanned==24 && !topic.is_empty() && id.is_empty(){
+        // A short recent history often contains dozens of nonmatching turns.
+        if scanned==128 && !topic.is_empty() && id.is_empty(){
             let mut sq=db.prepare(
                 "SELECT DISTINCT pilot,session FROM messages
                  WHERE (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2)
                    AND (?5=0 OR (at>'' AND trim(at)<>'' AND (?3='' OR at<?3)))
-                   AND instr(lower(body),?4)>0
-                   AND (role='user' OR (?6 AND (role='quote' OR (role='assistant' AND kind='final'))))"
+                   AND (role='user' OR (?6 AND (role='quote' OR (role='assistant' AND kind='final'))))
+                   AND instr(lower(body),?4)>0"
             ).map_err(err)?;
             let srows=sq.query_map(params![&pilot,session,&before,&topic,has_win,!owner_only_scope],|r|{
                 Ok(format!("{}\0{}",r.get::<_,String>(0)?,r.get::<_,String>(1)?))

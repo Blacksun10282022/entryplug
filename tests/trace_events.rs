@@ -2497,7 +2497,7 @@ fn directory_retirement_is_consistent_across_search_and_pointers(){
 fn approval_then_withdrawal_is_visible_without_an_unrelated_topic_or_peer_text(){
     let s=Sandbox::new("revoke");
     let path=s.rollout();
-    for (id,body) in [("a","Bluekestrel release plan"),("b","选 B，批准。"),("c","刚才不算，先撤回。"),("d","Amberotter retain local access")]{
+    for (id,body) in [("a","Bluekestrel release plan"),("follow","你也可以再核对一下时间。"),("b","选 B，批准。"),("c","刚才不算，先撤回。"),("d","Amberotter 撤回之前的安排")]{
         append(&path,&[start(id),response(id,"user",body),response(&format!("{id}r"),"assistant","private-peer-answer")]);
     }
     s.sync();
@@ -2507,7 +2507,8 @@ fn approval_then_withdrawal_is_visible_without_an_unrelated_topic_or_peer_text()
         let raw=s.run(&args);
         let v:Value=serde_json::from_str(&raw).unwrap();
         assert_eq!(v["turns"][0]["message"]["text"],"刚才不算，先撤回。");
-        assert_eq!(v["turns"].as_array().unwrap().len(),3);
+        assert_eq!(v["turns"].as_array().unwrap().len(),4);
+        assert!(raw.contains("你也可以再核对一下时间"));
         assert!(!raw.contains("Amberotter"));
         if !extra.is_empty(){assert!(!raw.contains("private-peer-answer"));}
     }

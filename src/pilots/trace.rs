@@ -112,12 +112,10 @@ impl Archive<'_> {
                             c.parent=id.into();
                         }
                     }
-                    "quote"=>{
-                        if c.automated_parent {
-                            if c.turn==c.parent { c.turn.clear(); }
-                            c.parent.clear();
-                            c.automated_parent=false;
-                        }
+                    "quote" if c.automated_parent=>{
+                        if c.turn==c.parent { c.turn.clear(); }
+                        c.parent.clear();
+                        c.automated_parent=false;
                     }
                     _=>{}
                 }
