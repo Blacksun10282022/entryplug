@@ -2,7 +2,7 @@ English | [Simplified Chinese](README.zh-CN.md)
 
 # Entry Plug 3.0
 
-Entry Plug gives Claude Code, Codex and Antigravity a shared **local record of decisions**. Write down a recommendation, see what the owner chose, and return to the evidence when the outcome is due. The Rust command `plug` indexes your Markdown and exposes two read tools over MCP. The same project can install hooks to protect files and flag outbound commands.
+Entry Plug gives Claude Code, Codex and Antigravity a shared **local record of decisions**. Write down a recommendation, see what the owner chose, and return to the evidence when the outcome is due. The Rust command `plug` indexes your Markdown and exposes three read-only MCP tools. Use `search` to find evidence, `catchup` to review a conversation and `memory` to check the latest shared note. Project hooks can protect files and flag outbound commands.
 
 The public repository contains the engine and synthetic examples. Keep your own workspace, called a **Base**, in a separate directory. Each client is a **pilot**. A reusable manual and its supporting material form a piece of **equipment**. The defaults work offline without Python, model files or a hosted account.
 

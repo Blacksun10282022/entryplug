@@ -2,7 +2,7 @@
 
 # Entry Plug 3.0 · 插入栓
 
-上次为什么选这条路，最后怎么做的，后来有没有验证？Entry Plug 让 Claude Code、Codex 和 Antigravity 在本机查阅同一套判断记录。Rust 命令 `plug` 负责索引 Markdown，通过 MCP 提供检索和会话回看，还能在项目里安装受保护文件与外发命令的检查钩子。
+上次为什么选这条路，最后怎么做的，后来有没有验证？Entry Plug 让 Claude Code、Codex 和 Antigravity 在本机查阅同一套判断记录。Rust 命令 `plug` 负责索引 Markdown，通过 MCP 提供三个只读工具。用 `search` 查依据，用 `catchup` 回看对话，用 `memory` 核对共享笔记的最新版本。项目还可以安装钩子，保护文件并检查外发命令。
 
 公共仓库放引擎和虚构示例。你自己的内容单独放在一个工作目录里，叫**素体**。使用它的客户端叫**驾驶员**，可复用的说明书和配套资料叫**装备**。默认检索在本机运行，无需 Python、模型权重或在线账户。
 

@@ -1,6 +1,6 @@
 # STATUS
 
-## Entry Plug 3.0 · 2026-12-26
+## Entry Plug 3.0 · 2026-12-27
 
 See the [local guide](docs/V3.md) for a new installation or a rehearsal in a disposable copy. The entries below this section describe older releases. Their size, line counts and benchmark results belong to those specific builds.
 
@@ -9,6 +9,16 @@ See the [local guide](docs/V3.md) for a new installation or a rehearsal in a dis
 - Lexical search remains the default. A separate, optional local encoder enables vector and hybrid modes. Results identify fallback. Search covers choices and outcomes and exposes direct predecessor links.
 - An extension is an independent judgment. Explicit amendments can update review state. Check reminders after upgrading from the earlier extension behavior.
 - `plug doctor` distinguishes verified, failed and unknown evidence. The review digest reports missing denominators and separates archive and daily-export counts.
+
+### Local validation on Windows
+
+| Check | Result | Scope |
+| --- | --- | --- |
+| Rust tests | 256 passed, 2 ignored | The two tests require Windows file symlink creation privileges. Both equivalent scenarios passed separately against the installed executable with a temporary file symlink. |
+| [Public retrieval benchmark](bench/README.md) | 0.98 Recall@10 | 50 lexical queries on `example-tool`. Chinese scored 0.96 on 28 queries and English scored 1.00 on 22. This measures retrieval on the published cases. |
+| [Live handoff](docs/V3.md#verify-a-handoff-between-live-clients) | 6 of 6 directed pairs returned the expected value and source ID | One local setup with Claude Code, Codex and Antigravity. The headless Claude reader needed permission for `catchup`. A later sync can be necessary before another client sees a turn. |
+
+The handoff check covers individual turns. It cannot certify complete history. If a client rotates its source files or exposes a shorter history through a local database, coverage can remain unknown even when previously archived messages are intact.
 
 Run `cargo test --locked --offline` and `cargo build --release --locked --offline` with cached dependencies. Check each installed client's trust, hooks, MCP tools and actual source coverage independently. Keep consistent backups before switching versions.
 
