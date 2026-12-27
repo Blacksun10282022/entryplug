@@ -106,7 +106,17 @@ fn codex_boot_preserves_unicode_and_repeated_spaces_and_upgrades_in_place() {
     assert_eq!(starts.len(),2);
     let words:Vec<_>=starts[0]["hooks"][0]["command"].as_str().unwrap().split_whitespace().collect();
     assert_eq!(words[0],bin);
-    let result=f.command(&f.0,env!("CARGO_BIN_EXE_plug")).env("CODEX_HOME",f.0.join("home")).args(&words[1..]).output().unwrap();
+    let mut launch=f.command(&f.0,env!("CARGO_BIN_EXE_plug"));
+    launch.env("CODEX_HOME",f.0.join("home")).args(&words[1..]);
+    // The hook process starts outside the workspace. An empty event must
+    // reveal nothing. The host must identify the project in its actual input.
+    let missing=launch.output().unwrap();
+    assert!(missing.status.success() && missing.stdout.is_empty());
+    let mut child=launch.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let event=serde_json::json!({"hook_event_name":"SessionStart","session_id":"sample",
+        "transcript_path":"rollout-sample.jsonl","cwd":repo});
+    serde_json::to_writer(child.stdin.take().unwrap(),&event).unwrap();
+    let result=child.wait_with_output().unwrap();
     assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stdout).contains("SessionStart"));
     let mcp=fs::read_to_string(repo.join(".codex/config.toml")).unwrap().parse::<toml::Value>().unwrap();
