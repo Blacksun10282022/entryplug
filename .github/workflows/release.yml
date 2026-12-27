@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -23,22 +23,76 @@ jobs:
           - os: windows-latest
             bin: target/release/plug.exe
             asset: plug-windows-x86_64.exe
+            arch: X64
           - os: ubuntu-latest
             bin: target/release/plug
             asset: plug-linux-x86_64
+            arch: X64
           - os: macos-latest
             bin: target/release/plug
             asset: plug-macos-arm64
+            arch: ARM64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Run the release binary against a fresh project
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "${{ matrix.arch }}"
+          bin="$PWD/${{ matrix.bin }}"
+          version="$("$bin" --version)"
+          echo "$version"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$version" = "entryplug ${GITHUB_REF_NAME#v}"
+          fi
+          cd "$(mktemp -d)"
+          "$bin" init my-base
+          cd my-base
+          "$bin" index
+          result="$("$bin" search deployment --view spine)"
+          printf '%s\n' "$result"
+          grep -Fq -- '-deployment.md' <<< "$result"
       - if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: cp "${{ matrix.bin }}" "${{ matrix.asset }}"
       - if: startsWith(github.ref, 'refs/tags/v')
-        name: Upload Release Binary
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v7
         with:
-          files: ${{ matrix.asset }}
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: plug-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the complete set and generate checksums
+        working-directory: dist
+        run: sha256sum plug-windows-x86_64.exe plug-linux-x86_64 plug-macos-arm64 > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: Entry Plug ${{ github.ref_name }}
+          body: |
+            Share local project decisions across Claude Code, Codex and Antigravity. Search your own Markdown, resume a conversation with `catchup` and verify shared notes with `memory`.
+
+            Choose Windows x64, Linux x64 or macOS on Apple silicon. Check your download against `SHA256SUMS.txt`. Rename the binary to `plug.exe` on Windows or `plug` on Linux and macOS. On Linux and macOS, run `chmod +x plug`. Verify the version with `plug --version`.
+
+            [Quick start](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md) · [中文说明](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.zh-CN.md) · [Upgrade guide](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/V3.md)
+          fail_on_unmatched_files: true
+          files: |
+            dist/plug-windows-x86_64.exe
+            dist/plug-linux-x86_64
+            dist/plug-macos-arm64
+            dist/SHA256SUMS.txt
