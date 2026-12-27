@@ -45,7 +45,7 @@ fn packet(brief:&Value,full:&Value,ticket:&str)->Value{
     let mut owners=Vec::new();
     for item in full["turns"].as_array().into_iter().flatten(){
         let mut msg=item["message"].clone();
-        for key in ["owner_context","context_note","context_outside_window","unverified_followup"] {
+        for key in ["earlier_owner_context","owner_context","topic_match","context_note","context_outside_window","unverified_followup"] {
             if let Some(value)=item.get(key){msg[key]=value.clone();}
         }
         owners.push(msg);

@@ -100,13 +100,19 @@ fn continuation(raw:&str)->bool{
         || matches!(t.as_str(),"好"|"好的"|"行"|"是"|"对"|"不"|"继续"|"发吧"|"没问题"|"就这样")
 }
 
+fn new_question(answer:&str)->bool{
+    let has=|target|answer.split(|c:char|!c.is_ascii_alphanumeric()).any(|w|w==target);
+    (has("a") && has("b")) || (has("1") && has("2")) ||
+        answer.contains(['？','?']) && ["另外","换到","再说","呢？","呢?","what about","next project"].iter().any(|s|answer.contains(s))
+}
+
 pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,String>{
     if !a.is_null() && !a.is_object(){return Err("expected an object".into());}
     for (name,value) in a.as_object().into_iter().flatten() {
         let ok=match name.as_str(){
             "k"=>value.as_u64().is_some_and(|k|(1..=40).contains(&k)),
             "isolated" if !owner_only=>value.is_boolean(),
-                "full"|"blind"=>value.is_boolean(),
+            "full"|"blind"=>value.is_boolean(),
             "pilot"|"topic"|"session"|"id"|"since"|"before"=>value.as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=1024 && !s.contains('\0')),
             _=>false,
         };
@@ -133,18 +139,19 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             WHERE c.isolated=1 AND c.paused=0 AND c.session=m.session AND c.pilot=m.pilot
             AND m.kind='scope_break' AND m.body='' AND i.role IN ('user','assistant')
             AND (?1=',,' OR instr(?1,','||m.pilot||',')) AND (?2='' OR m.session=?2)
-            AND (?3='' OR m.at<?3) AND (?4='' OR m.id=?4) AND m.at>=?5
+            AND (?3='' OR (trim(m.at)<>'' AND m.at<?3)) AND (?4='' OR m.id=?4) AND m.at>=?5
             AND (?6='' OR instr(lower(i.body),?6)) AND (NOT ?7 OR i.role='user')
             ORDER BY m.at DESC,m.rowid DESC").map_err(err)?;
         let rows=q.query_map(params![&pilot,session,&before,id,&since,&topic,blind],|r|read_row(r,full)).map_err(err)?;
         let mut out=vec![];
+        let note="History is not authorization.";
         for row in rows {
             let row=row.map_err(err)?;
             if cfg.is_excluded(&format!("archive-v3/{}.md",row["id"].as_str().unwrap_or(""))){continue;}
-            out.push(json!({"message":row}));
+            out.push(json!({"message":row,"context_note":note}));
             if out.len()>=k as usize {break;}
         }
-        return Ok(json!({"source":"isolated","blind":blind,"turns":out,
+        return Ok(json!({"source":"isolated","blind":blind,"turns":out,"context_note":note,
             "scope_note":"Separated transcript excerpts only. No implied reply pairing or permission to act."}));
     }
     let columns="SELECT id,pilot,session,at,role,kind,status,body,ordinal,parent_id FROM messages ";
@@ -185,8 +192,6 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     // On upgrade, a boundary may be inserted after both original messages.
     // Its native ordinal, not its insertion order, severs the link.
     let earlier="WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND (kind='scope_break' OR rowid<(SELECT rowid FROM messages WHERE id=?4))";
-    let mut prior=db.prepare(&format!("SELECT id,at,role,kind,body,ordinal FROM messages {earlier}
-        AND role IN ('user','quote','automation') ORDER BY ordinal DESC,rowid DESC LIMIT 4")).map_err(err)?;
     // A rotated source restarts at ordinal one. Do not interleave obsolete
     // rows with the current sequence. Replayed scope breaks still take priority.
     let mut history=db.prepare(&format!("{columns} {earlier} AND (kind='scope_break' OR rowid>=coalesce((
@@ -197,10 +202,6 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         AND at>=?6 AND ((?5='' AND ?6='') OR at<>'') AND (?5='' OR at<?5) AND role='assistant' AND
         (kind='final' OR (kind IN ('progress','unknown') AND status IN ('partial','interrupted')))
         ORDER BY (kind='final') DESC,ordinal DESC LIMIT 1")).map_err(err)?;
-    // Peer text can only veto a link, never supply an owner-only match.
-    let mut prompts=db.prepare("SELECT id,body FROM messages WHERE pilot=?1 AND session=?2
-        AND ordinal>?3 AND ordinal<?4 AND role='assistant' AND kind='final' AND (?5='' OR at<?5)
-        ORDER BY ordinal").map_err(err)?;
     let mut seen=std::collections::HashSet::new();
     // Most requests finish in a few rows. Only scan for candidate sessions
     // when a sparse topic would otherwise force thousands of chain lookups.
@@ -236,63 +237,8 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         let anchor=params![p.as_str(),t.as_str(),n.as_i64(),key.as_str()];
         let short=turn["role"]=="user" && (turn["kind"]=="annotation" || body.trim().chars().count()<=48);
         let followup=short && (turn["kind"]=="annotation" || continuation(&body));
-        let mut pivot=false;
-        if followup && !direct && id.is_empty(){
-            let mut candidates=prior.query(anchor).map_err(err)?;
-            while let Some(r)=candidates.next().map_err(err)?{
-                let get=|i:usize|r.get::<_,String>(i).map_err(err);
-                let (prev,stamp,text)=(get(0)?,get(1)?,get(4)?);
-                if get(2)?!="user" || !allowed_id(&prev) ||
-                    (has_win && stamp.is_empty()) || (!before.is_empty() && stamp>=before) ||
-                    (turn["kind"]=="annotation" && turn["parent_id"]!=prev){break;}
-                if text.to_ascii_lowercase().contains(&topic){
-                    let anchor=r.get::<_,i64>(5).map_err(err)?;
-                    let mut replies=prompts.query(params![p.as_str(),t.as_str(),anchor,n.as_i64(),before]).map_err(err)?;
-                    let mut first=true;
-                    while let Some(reply)=replies.next().map_err(err)?{
-                        if !allowed_id(&reply.get::<_,String>(0).map_err(err)?){pivot=true;break;}
-                        let answer=reply.get::<_,String>(1).map_err(err)?.to_ascii_lowercase();
-                        let has=|target|answer.split(|c:char|!c.is_ascii_alphanumeric()).any(|w|w==target);
-                        let menu=(has("a") && has("b")) || (has("1") && has("2"));
-                        let new_question=answer.contains(['？','?']) && ["另外","换到","再说","呢？","呢?","what about","next project"].iter().any(|s|answer.contains(s));
-                        if different_subject(&answer) || (!first && (menu || new_question)) {pivot=true;break;}
-                        first=false;
-                    }
-                    if pivot{break;}
-                    direct=true;
-                    item["topic_match"]=json!("preceding owner message");
-                    if stamp<since {item["context_outside_window"]=json!(true);}
-                    break;
-                }
-                if get(3)?=="annotation" || !continuation(&text){break;}
-            }
-        }
-        if owner_only_scope && !direct {continue;}
-        // The preceding question can explain a short choice. Independently,
-        // a literal topic hit can be an example qualified by earlier owner text.
-        // Stop on the first gap, hidden row, quotation or workspace boundary.
-        // Only the question can supply an ordinary non-blind topic match.
-        let question=!blind && short && (topic.is_empty() || (followup && !pivot));
-        let context=direct && !topic.is_empty() && id.is_empty() && turn["role"]=="user";
-        if question || context {
-            let rows=history.query_map(anchor,|r|read_row(r,full)).map_err(err)?;
-            for (ordinal,row) in (0..n.as_i64().unwrap()).rev().zip(rows) {
-                let v=row.map_err(err)?;
-                let at=v["at"].as_str().unwrap();
-                if v["ordinal"]!=ordinal || !allowed(&v) || at<since.as_str() || (has_win && at.trim().is_empty())
-                    || (!before.is_empty() && at>=before.as_str()) || v["kind"]=="automation" {break;}
-                if question && item["preceding_context"].is_null() && (v["role"]!="assistant" || v["kind"]=="final"){
-                    item["preceding_context"]=v.clone();
-                    if !context {break;}
-                }
-                if v["role"]=="assistant"{continue;}
-                if v["role"]!="user"{break;}
-                if item["owner_context"].is_null(){item["owner_context"]=v;continue;}
-                item["owner_context"]["earlier_owner_id"]=v["id"].clone();
-                if owner_only{item["earlier_owner_sha256"]=crate::util::sha256_hex(v.to_string().as_bytes()).into();}
-                break;
-            }
-        }
+        let mut infer=followup && !direct && id.is_empty();
+        if owner_only_scope && !direct && !infer {continue;}
         if !blind && turn["role"]=="user" {
             let reply=replies.query_row(params![p.as_str(),t.as_str(),n.as_i64(),key.as_str(),before,since],|r|read_row(r,full))
                 .optional().map_err(err)?.filter(allowed);
@@ -303,13 +249,74 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
                 item["reply_status"]=json!("interrupted");
             }
             item["reply"]=json!(reply.filter(|r|r["kind"]=="final"));
-            if !direct {
-                let Some(source)=db.query_row("SELECT CASE WHEN id=?2 THEN 'reply' ELSE 'preceding_context' END FROM messages
-                    WHERE id IN (?2,?3) AND instr(lower(body),?1)>0 ORDER BY (id=?2) DESC LIMIT 1",
-                    params![topic,item["reply"]["id"].as_str(),item["preceding_context"]["id"].as_str()],
-                    |r|r.get::<_,String>(0)).optional().map_err(err)? else {continue;};
-                item["topic_match"]=json!(source);
+            if !direct && !infer && item["reply"].is_null() {continue;}
+        }
+        // Use one contiguous history for topic inference and display. A hidden
+        // progress event or missing ordinal cannot be skipped to infer approval.
+        // At most four owner turns can identify the topic. Show the closest two
+        // as context so an acknowledgement cannot displace an example's premise.
+        let question=!blind && short && (topic.is_empty() || followup);
+        let context=!topic.is_empty() && id.is_empty() && turn["role"]=="user";
+        if question || context {
+            let mut rows=history.query(anchor).map_err(err)?;
+            let (mut pivot,mut later_question)=(false,false);
+            let mut owners=0;
+            let mut display=true;
+            for ordinal in (0..n.as_i64().unwrap()).rev() {
+                let Some(row)=rows.next().map_err(err)? else {break;};
+                let get=|i:usize|row.get::<_,String>(i).map_err(err);
+                let (prev,stamp,role,kind)=(get(0)?,get(3)?,get(4)?,get(5)?);
+                if row.get::<_,i64>(8).map_err(err)?!=ordinal || !allowed_id(&prev)
+                    || matches!(kind.as_str(),"scope_break"|"automation") || (has_win && stamp.trim().is_empty())
+                    || (!before.is_empty() && stamp>=before) {break;}
+                display &= stamp>=since;
+                if !display && !infer {break;}
+                if role=="assistant" && kind!="final" {continue;}
+                if display && question && item["preceding_context"].is_null() {
+                    item["preceding_context"]=read_row(row,full).map_err(err)?;
+                    if !context {break;}
+                }
+                if role=="assistant" {
+                    // Walk newest first. Only the initial reply may offer
+                    // a choice. Peer text can veto a link, never establish it.
+                    if infer {
+                        let answer=get(7)?.to_ascii_lowercase();
+                        pivot |= later_question || different_subject(&answer);
+                        later_question=new_question(&answer);
+                    }
+                    continue;
+                }
+                if role!="user" {break;}
+                owners+=1;
+                if display && owners==1 {item["owner_context"]=read_row(row,full).map_err(err)?;}
+                if display && owners==2 {
+                    item["owner_context"]["earlier_owner_id"]=json!(prev);
+                    item["earlier_owner_context"]=read_row(row,full).map_err(err)?;
+                }
+                if infer {
+                    if turn["kind"]=="annotation" && turn["parent_id"]!=prev {break;}
+                    let text=get(7)?;
+                    if text.to_ascii_lowercase().contains(&topic){
+                        if pivot {
+                            item.as_object_mut().unwrap().remove("preceding_context");
+                            break;
+                        }
+                        direct=true;
+                        item["topic_match"]=json!("preceding owner message");
+                        if !display {item["context_outside_window"]=json!(true);}
+                    }
+                    infer=!direct && kind!="annotation" && continuation(&text);
+                }
+                if owners==4 || (!infer && owners>=2) {break;}
             }
+        }
+        if owner_only_scope && !direct {continue;}
+        if !direct && turn["role"]=="user" {
+            let Some(source)=db.query_row("SELECT CASE WHEN id=?2 THEN 'reply' ELSE 'preceding_context' END FROM messages
+                WHERE id IN (?2,?3) AND instr(lower(body),?1)>0 ORDER BY (id=?2) DESC LIMIT 1",
+                params![topic,item["reply"]["id"].as_str(),item["preceding_context"]["id"].as_str()],
+                |r|r.get::<_,String>(0)).optional().map_err(err)? else {continue;};
+            item["topic_match"]=json!(source);
         }
         item["message"]=turn;
         out.push(item);
@@ -323,10 +330,12 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         // A rotated native file restarts its cursor, reusing ordinal values.
         // Check later imports within this snapshot even on a timestamp tie.
         // Do not surface old high ordinals again after a fresh topic anchor.
-        let mut later=db.prepare("SELECT id,at,kind,body FROM messages
+        // A scope break blocks inference, not the check for new *public*
+        // owner input when the same project and session resume.
+        let mut later=db.prepare("SELECT id,at,body FROM messages
             WHERE pilot=?1 AND session=?2 AND rowid>(SELECT rowid FROM messages WHERE id=?3)
-            AND ((kind='scope_break' AND ordinal>?7) OR (role='user' AND (ordinal>?7 OR at>=?8 OR at='')
-                AND at>=?4 AND (?5='' OR at<?5) AND (?6=0 OR trim(at)<>'')))
+            AND role='user' AND kind<>'scope_break' AND (ordinal>?7 OR at>=?8 OR at='')
+            AND at>=?4 AND (?5='' OR at<?5) AND (?6=0 OR trim(at)<>'')
             ORDER BY rowid").map_err(err)?;
         let mut checked=std::collections::HashSet::new();
         for item in &mut out {
@@ -337,10 +346,9 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             let mut pending=None;
             let mut hash=Sha256::new();
             while let Some(row)=rows.next().map_err(err)?{
-                if row.get::<_,String>(2).map_err(err)?=="scope_break"{break;}
                 let key=row.get::<_,String>(0).map_err(err)?;
                 if !allowed_id(&key){continue;}
-                let body=row.get_ref(3).map_err(err)?.as_str().map_err(|e|e.to_string())?;
+                let body=row.get_ref(2).map_err(err)?.as_str().map_err(|e|e.to_string())?;
                 if separate_project(body,&topic){continue;}
                 let at=row.get::<_,String>(1).map_err(err)?;
                 if pending.is_none(){pending=Some(json!({"at":at,"id":key}));}
@@ -377,15 +385,15 @@ pub fn run(cfg:&Config,args:&[String])->i32{
             if json_out{println!("{v}");return 0;}
             if let Some(note)=v["scope_note"].as_str(){println!("[{note}]");}
             let turns=v["turns"].as_array().unwrap();
-            if !turns.is_empty() && v["context_note"]==HISTORY {println!("[{HISTORY}]");}
+            if turns.first().is_some_and(|item|item["context_note"]==HISTORY) {println!("[{HISTORY}]");}
             for item in turns{
                 if let Some(at)=item["unverified_followup"]["at"].as_str(){
                     println!("[{UNVERIFIED} {} · {} · {at}]",item["message"]["pilot"].as_str().unwrap(),item["message"]["session"].as_str().unwrap());
                 }
-                for key in ["owner_context","preceding_context","message","reply"] {
+                for key in ["earlier_owner_context","owner_context","preceding_context","message","reply"] {
                     let row=&item[key];if row.is_null(){continue;}
                     if key=="preceding_context" && row["id"]==item["owner_context"]["id"] {continue;}
-                    if key=="owner_context"{println!("[Previous owner message, context only]");}
+                    if key.ends_with("owner_context"){println!("[Previous owner message, context only]");}
                     let s=|k:&str|row[k].as_str().unwrap_or("");
                     println!("{} · {} · {} · {} [{}]  {}\n{}",s("at"),s("pilot"),s("role"),s("kind"),s("status"),s("id"),s("text"));
                 }
