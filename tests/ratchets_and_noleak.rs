@@ -67,9 +67,10 @@ fn ratchet_production_src_loc_with_recovery_budget() {
     // D116. Pay for per-turn reconciliation, late corrections, host binding
     // and source verification. Keep doctor fixtures with the other unit tests.
     // The shared limit is tighter than the sum of individual limits.
-    let budgets=[("core",2920),("cmd/catchup",340),("cmd/memory",180),("cmd/handoff",145),("pilots/trace",1270),("store/index",720),("store/search",1090),
+    // D117. Explicit conversation controls, separated capture, host and handoff boundaries.
+    let budgets=[("core",3010),("cmd/catchup",395),("cmd/memory",180),("cmd/handoff",145),("pilots/trace",1550),("store/index",720),("store/search",1090),
         ("cmd/doctor",340),("cmd/review",1570),("cmd/starter",80),
-        ("store/journal",565),("gates",440)];
+        ("store/journal",565),("gates",500)];
     let mut counts=std::collections::BTreeMap::new();
     for p in files {
         let txt=fs::read_to_string(&p).unwrap();
@@ -82,7 +83,7 @@ fn ratchet_production_src_loc_with_recovery_budget() {
         let n=counts.get(area).copied().unwrap_or(0);
         assert!(n<=cap,"{area} exceeded {cap} non-comment lines ({n})");
     }
-    assert!(counts.values().sum::<usize>()<=9_600,"combined code budget exceeded: {counts:?}");
+    assert!(counts.values().sum::<usize>()<=10_100,"combined code budget exceeded: {counts:?}");
 }
 
 #[test]
