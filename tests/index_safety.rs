@@ -14,15 +14,7 @@ struct Lab(PathBuf);
 impl Lab {
     fn new() -> Self {
         // A single Windows clock tick may be shared by concurrent test threads.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let tmp = support::temp_dir().join(format!(
-            "ep3-data-{}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&tmp).unwrap();
+        let tmp = support::workspace("ep3-data");
         let lab = Self(tmp.join("base"));
         for d in [
             ".kb",

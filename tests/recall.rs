@@ -1,4 +1,6 @@
 //! End-to-end decision recall on disposable inputs only.
+mod support;
+
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 
@@ -8,8 +10,7 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new(name:&str) -> Self {
-        let dir=std::env::temp_dir().join(format!("plug-recall-{name}-{}-{}",std::process::id(),chrono::Local::now().timestamp_micros()));
-        fs::create_dir(&dir).unwrap();
+        let dir = support::workspace(&format!("plug-recall-{name}"));
         fs::create_dir_all(dir.join("base/self/records")).unwrap();
         fs::write(dir.join("base/plug.yaml"),include_str!("../example-en/plug.yaml")).unwrap();
         Self(dir)

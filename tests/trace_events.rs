@@ -58,11 +58,7 @@ struct Sandbox {
 }
 impl Sandbox {
     fn new(case: &str) -> Self {
-        let home = support::temp_dir().join(format!(
-            "events-{case}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let home = support::workspace(&format!("events-{case}"));
         let root = home.join("demo-app");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("plug.yaml"), "shape_version: 2\n").unwrap();

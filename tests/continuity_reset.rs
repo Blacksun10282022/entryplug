@@ -11,8 +11,7 @@ impl Drop for Project {
 impl Project {
     fn new()->Self {
         // Concurrent tests can receive the same Windows clock tick.
-        let root=support::temp_dir().join(format!("resume-{}-{}-{:?}",std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap(),std::thread::current().id()));
+        let root = support::workspace("resume");
         fs::create_dir_all(root.join(".codex/sessions")).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\n").unwrap();
         Self(root)

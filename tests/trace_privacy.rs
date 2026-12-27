@@ -10,7 +10,7 @@ const AT:&str="2026-09-12T04:20:00Z";
 struct Lab {home:PathBuf,root:PathBuf}
 impl Lab {
     fn new()->Self {
-        let home=support::temp_dir().join(format!("capture-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home = support::workspace("capture");
         let root=home.join("demo");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\nlanguage: English\nlogs: logs\n").unwrap();

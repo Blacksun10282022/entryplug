@@ -1,4 +1,6 @@
 //! Search points to the record's own declared predecessors. No graph walk or topic expansion.
+mod support;
+
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 
@@ -61,8 +63,7 @@ impl Fixture {
 
 #[test]
 fn direct_predecessors_survive_every_projection() {
-    let dir=std::env::temp_dir().join(format!("plug-pointers-{}-{}",std::process::id(),chrono::Local::now().timestamp_micros()));
-    fs::create_dir(&dir).unwrap();
+    let dir = support::workspace("plug-pointers");
     let f=Fixture(dir);
     let base=f.0.join("base");
     let records=base.join("self/records");

@@ -9,7 +9,7 @@ use std::{fs,io::Write,path::{Path,PathBuf},process::{Command,Output}};
 struct Lab { home:PathBuf, root:PathBuf }
 impl Lab {
     fn new(name:&str)->Self{
-        let home=support::temp_dir().join(format!("trace-v3-{name}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home = support::workspace(&format!("trace-v3-{name}"));
         let root=home.join("project");fs::create_dir_all(&root).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\nlanguage: English\n").unwrap();
         Self{home,root}

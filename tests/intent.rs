@@ -8,7 +8,7 @@ struct Trial(PathBuf);
 impl Drop for Trial {fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap();}}
 impl Trial {
     fn new()->Self{
-        let path=support::temp_dir().join(format!("intent-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let path = support::workspace("intent");
         fs::create_dir_all(path.join(".codex/sessions")).unwrap();
         fs::write(path.join("plug.yaml"),"shape_version: 2\n").unwrap();
         Self(path)

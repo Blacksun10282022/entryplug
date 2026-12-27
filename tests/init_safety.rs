@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path,PathBuf};
 use std::process::{Command,Output};
-use std::sync::atomic::{AtomicUsize,Ordering};
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -36,9 +35,7 @@ fn snapshot(dir:&Path)->BTreeMap<PathBuf,(u32,Vec<u8>)> {
 }
 impl Fixture {
     fn new()->Self {
-        static NEXT:AtomicUsize=AtomicUsize::new(0);
-        let dir=support::temp_dir().join(format!("ep-init-{}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap(),NEXT.fetch_add(1,Ordering::Relaxed)));
-        fs::create_dir(&dir).unwrap();
+        let dir = support::workspace("ep-init");
         let f=Self(dir);
         fs::create_dir(f.0.join("home")).unwrap();
         f

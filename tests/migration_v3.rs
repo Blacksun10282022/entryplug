@@ -1,4 +1,6 @@
 //! Public, synthetic migration and evidence contracts. No live pilot configuration.
+mod support;
+
 use rusqlite::{params,Connection};
 use serde_json::Value;
 use std::{fs,path::PathBuf,process::{Command,Output}};
@@ -6,7 +8,7 @@ use std::{fs,path::PathBuf,process::{Command,Output}};
 struct Base(PathBuf);
 impl Base{
     fn new(name:&str)->Self{
-        let p=std::env::temp_dir().join(format!("ep3-{name}-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let p = support::workspace(&format!("ep3-{name}"));
         for d in [".kb","self/records","self/memory","logs"]{fs::create_dir_all(p.join(d)).unwrap();}
         fs::write(p.join("plug.yaml"),"machine: entryplug 0.2.0\nshape_version: 2\nlogs: logs\nexclude: ['self/facts/**']\n").unwrap();
         Self(p)

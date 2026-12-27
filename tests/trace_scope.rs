@@ -10,7 +10,7 @@ const AT:&str="2026-08-16T06:12:57.654Z";
 struct Project { home:PathBuf,root:PathBuf,file:PathBuf }
 impl Project {
     fn new(mapped:bool)->Self {
-        let home=support::temp_dir().join(format!("scope-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let home = support::workspace("scope");
         let root=home.join("project");
         let file=home.join(".codex/sessions/native.jsonl");
         fs::create_dir_all(&root).unwrap();

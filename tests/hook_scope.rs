@@ -1,14 +1,14 @@
 //! The working project can differ from the hook's current directory or startup arguments.
+mod support;
+
 use serde_json::{json,Value};
-use std::{fs,io::Write,path::PathBuf,process::{Command,Stdio},time::SystemTime};
+use std::{fs,io::Write,path::PathBuf,process::{Command,Stdio}};
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {fn drop(&mut self) {let _=fs::remove_dir_all(&self.0);}}
 impl Fixture {
     fn new() -> Self {
-        let nonce=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let dir=std::env::temp_dir().join(format!("plug-event-{}-{nonce}",std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = support::workspace("plug-event");
         for project in ["sample 库","sample 库/nested","other"] {
             let root=dir.join(project);
             fs::create_dir_all(root.join("work")).unwrap();

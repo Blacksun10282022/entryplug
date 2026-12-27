@@ -11,8 +11,7 @@ impl Drop for Project {
 }
 impl Project {
     fn new()->Self {
-        let dir=support::temp_dir().join(format!("context-{}-{:?}-{}",std::process::id(),
-            std::thread::current().id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        let dir = support::workspace("context");
         fs::create_dir_all(dir.join(".codex/sessions")).unwrap();
         fs::write(dir.join("plug.yaml"),"shape_version: 2\n").unwrap();
         let meta=json!({"type":"session_meta","payload":{"id":"demo","cwd":dir}});
