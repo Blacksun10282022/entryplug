@@ -3,6 +3,7 @@ mod config;
 mod domain;
 mod gates;
 mod pilots;
+mod privacy;
 mod store;
 mod util;
 
