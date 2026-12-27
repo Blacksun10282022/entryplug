@@ -1,12 +1,7 @@
-use crate::config::{self, Config};
-use crate::domain::shapes;
-use crate::pilots::{self, PilotKind};
+use crate::{config::{self, Config}, domain::shapes, pilots::{self, PilotKind}, util};
 use crate::store::{self, index, search::{self, SearchOpts}, telemetry};
-use crate::util;
 use serde::Serialize;
-use std::fs;
-use std::path::Path;
-use std::time::Instant;
+use std::{fs,path::Path,time::Instant};
 
 const PILOT_ONLY: &str = "(boot line for you, the pilot: never paste it, a hook or trust status, or index numbers into an answer for the owner)";
 
@@ -40,6 +35,7 @@ fn check_index(cfg: &Config) -> (bool, String, bool) {
 }
 
 fn check_base(cfg: &Config) -> (bool, String) {
+    if cfg.plug_off() { return (cfg.self_dir().join("RULES.md").is_file(), "Base paused (.plug-off)".into()); }
     let Ok(txt) = fs::read_to_string(cfg.self_dir().join("RULES.md")) else { return (false, format!("{}/RULES.md missing", cfg.self_rel)) };
     let cnt = |d: &Path| fs::read_dir(d).ok().into_iter().flatten().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md")).count();
     let mut p = vec![format!("RULES {}", shapes::parse_rules(&txt).ids.len())];
@@ -87,7 +83,7 @@ fn check_sortie(cfg: &Config) -> (bool, String) {
     let probs: Vec<String> = inst.iter().flat_map(|a| a.issues.iter().cloned()).collect();
     if !probs.is_empty() { return (false, probs.join("; ")); }
     let pilots=inst.iter().map(|a| a.pilot.name()).collect::<Vec<_>>().join("+");
-    (true, if cfg.plug_off() { format!("installed ({pilots}), outbound checks disabled (.plug-off)") } else { format!("armed ({pilots})") })
+    (true, format!("armed ({pilots})"))
 }
 
 pub fn build_report(cfg: &Config) -> StatusReport {
@@ -114,7 +110,7 @@ pub fn build_report(cfg: &Config) -> StatusReport {
     let sync_rate = 100.0 * (layers.len() - bad.len()) as f64 / layers.len() as f64;
     let repo = cfg.root.file_name().and_then(|s| s.to_str()).unwrap_or("UNIT").to_uppercase();
     let plug_off = cfg.plug_off();
-    let verdict = if plug_off && bad.is_empty() { "PLUG OFF — Search and outbound checks disabled. Protected edits remain locked.".into() }
+    let verdict = if plug_off && bad.is_empty() { "PLUG OFF — Base paused. Outbound, protected edits and pre-commit checks remain armed.".into() }
         else if bad.is_empty() { format!("SYNC RATE {:.1}% — ALL SYSTEMS NOMINAL. {}, LIFT OFF.", sync_rate, repo) }
         else { format!("SYNC RATE {:.1}% — PATTERN ORANGE: {} degraded", sync_rate, bad.iter().map(|l| l.label.as_str()).collect::<Vec<_>>().join(" · ")) };
     let stats = (!plug_off).then(|| super::review::reminder_stats(cfg));
@@ -135,16 +131,10 @@ pub fn build_report(cfg: &Config) -> StatusReport {
             Ok(None) => if stats.as_ref().is_some_and(|s| s.active_records > 0) { notes.push("never reviewed".into()); } }
         (!notes.is_empty()).then(|| format!("[--] {}{} — run `plug review`", dots("Review due", 20), notes.join(" · ")))
     }).flatten();
-    let mut ls = vec![
-        format!("ENTRY PLUG — INSERTION SEQUENCE · v{}", util::VERSION),
-        format!("{} {}{}", mark(layers[0].ok), dots(&layers[0].label, 20), layers[0].detail),
-        format!("{} {}{}", mark(layers[1].ok), dots(&layers[1].label, 20), layers[1].detail),
-        format!("{} {}{}", mark(layers[2].ok), dots(&layers[2].label, 20), layers[2].detail),
-        format!("{} {}{:<14} {} {}{}", mark(layers[3].ok), dots(&layers[3].label, 20), layers[3].detail, mark(layers[4].ok), dots(&layers[4].label, 15), layers[4].detail),
-        format!("{} {}{}", mark(layers[5].ok), dots(&layers[5].label, 20), layers[5].detail),
-        format!("{} {}{}", mark(layers[6].ok), dots(&layers[6].label, 20), layers[6].detail),
-        format!("[--] {}{}", dots("plug-off", 20), if plug_off { "present — sortie lock, compaction pin and record reminder pass through" } else { "not present" }),
-    ];
+    let line=|i:usize|format!("{} {}{}",mark(layers[i].ok),dots(&layers[i].label,if i==4 {15} else {20}),layers[i].detail);
+    let mut ls=vec![format!("ENTRY PLUG — INSERTION SEQUENCE · v{}",util::VERSION),line(0),line(1),line(2),
+        format!("{:<40} {}",line(3),line(4)),line(5),line(6),
+        format!("[--] {}{}",dots("plug-off",20),if plug_off {"present — Base paused across this repository. Lock policy unchanged."} else {"not present"})];
     if let Some(d) = &due { ls.push(d.clone()); }
     if let Some(r) = &rev { ls.push(r.clone()); }
     ls.push(verdict.clone());
@@ -152,6 +142,14 @@ pub fn build_report(cfg: &Config) -> StatusReport {
 }
 
 pub fn run(cfg: &Config, emit: Option<&str>, as_json: bool) -> i32 {
+    // Resuming a private conversation must not probe the Base or inject due records and topics.
+    if let Some(call)=emit.and_then(|_|pilots::detect_and_parse_stdin(&util::read_stdin_if_piped())) {
+        if let Some(note)=crate::gates::privacy(cfg,&call,"") {
+            let armed=check_sortie(cfg).0 && pilots::precommit_hook_ok(&pilots::precommit_path(&cfg.root)) && check_worktree(cfg).0;
+            let brief=if armed {note.into()} else {format!("PATTERN ORANGE — check local protections. {note}")};
+            println!("{}",pilots::format_boot(call.pilot,&brief,&brief)); return 0;
+        }
+    }
     let rep = build_report(cfg);
     if as_json { println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())); return rep.exit_code; }
     if let Some(target) = emit {

@@ -27,4 +27,5 @@ You are the Antigravity pilot (automation), not the owner. Follow `AGENTS.md` as
 
 - Neutral English developer defaults, with optional personal setup in `self/RULES.md` and `self/style.md`.
 - Local shared memory in a **single canonical document** (under `self/memory/`) with **optional client pointers**, **no auto overwrites**, and clear **owner vs automation** boundaries.
-- Optional trace sync (`plug trace sync`) under `.kb/archive-v3.sqlite` with legacy logs and pre-v3 archives kept **immutable**; `.plug-off` behavior and proposal handoff lines follow `AGENTS.md`.
+- Optional trace sync (`plug trace sync`) under `.kb/archive-v3.sqlite` leaves legacy logs and pre-v3 archives **immutable**. Proposal handoff lines follow `AGENTS.md`.
+- **Conversation privacy**. A repository-root `.plug-off` pauses the Base across all windows. For this conversation only, honor `/base off` or the owner's request to leave the Base out. Skip personal lookups, equipment and records until `/base on`. Leave the repository marker alone. `/record off` pauses transcript capture separately until `/record on`. In every mode, outbound checks, protected-file locks and pre-commit checks stay in force. Ask before acting externally.

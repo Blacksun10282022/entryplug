@@ -225,16 +225,22 @@ fn traces(cfg:&Config) -> Vec<Pilot> {
 
 fn setup(cfg:&Config, pilots:&[Pilot], checks:&mut Vec<Check>) {
     let n=|pred:fn(&Pilot)->bool|pilots.iter().filter(|p|pred(p)).count();
-    let installed=n(|p|p.config_wired);
-    let wired=n(|p|p.config_wired && p.config_ok);
-    let mapped=n(|p|p.config_wired && p.map_ok);
+    let (installed,wired,mapped)=(n(|p|p.config_wired),n(|p|p.config_wired && p.config_ok),n(|p|p.config_wired && p.map_ok));
     let git=cfg.root.join(".git").exists();
     let pre=git && pilots::precommit_hook_ok(&pilots::precommit_path(&cfg.root));
     let bypass=std::env::var("KB_APPROVE").ok().as_deref()==Some("1");
-    checks.push(check("map_wiring","Pilot instructions",state(mapped<installed,installed==0),
-        &[("installed",installed),("valid maps",mapped)],"Review missing maps or commands for installed pilots."));
-    checks.push(check("hooks_wiring","Hook configuration",state(wired<installed || (git && !pre) || bypass || cfg.outbound.is_empty(),!git || installed==0 || cfg.plug_off()),
-        &[("configured",wired),("installed",installed),("pre-commit",pre as usize),("bypass",bypass as usize)],"Verify local hook commands, policy and pre-commit settings."));
+    // Init preserves existing project instructions. An obsolete explanation is
+    // actionable without changing what we can verify about installed commands.
+    let obsolete=regex::Regex::new(r"(?i)(sortie lock (does relax|relaxes)|relaxes outbound checks|outbound gate pass everything through)").unwrap();
+    let legacy=["AGENTS.md","CLAUDE.md","GEMINI.md"].iter().filter(|map|fs::read_to_string(cfg.root.join(map))
+        .is_ok_and(|text|text.contains(".plug-off") && obsolete.is_match(&text))).count();
+    let mut maps=check("map_wiring","Pilot instructions",state(mapped<installed,installed==0),
+        &[("installed",installed),("valid maps",mapped),("outdated privacy instructions",legacy)],
+        "Check missing maps and commands. Compare AGENTS.md, CLAUDE.md and GEMINI.md with current templates. Update old .plug-off instructions to keep outbound checks in force.");
+    maps.warning|=legacy>0;
+    checks.push(maps);
+    checks.push(check("hooks_wiring","Hook configuration",state(wired<installed || (git && !pre) || bypass || cfg.outbound.is_empty(),!git || installed==0),
+        &[("configured",wired),("installed",installed),("pre-commit",pre as usize),("bypass",bypass as usize),("outbound rules",cfg.outbound.len())],"Verify local hook commands, policy and pre-commit settings. Pausing the Base leaves the locks in force."));
     let evidence=["precommit","outbound","precompact","stop"].iter().filter(|hook|
         fs::read_to_string(cfg.hooks_dir().join(hook)).is_ok_and(|s|recent_hook(&s))).count();
     checks.push(check("hook_evidence","Recent hook activity",state(false,evidence<4),
@@ -243,8 +249,7 @@ fn setup(cfg:&Config, pilots:&[Pilot], checks:&mut Vec<Check>) {
     checks.push(check("pilot_trace_health","Archive coverage",state(failed>0,verified<3),
         &[("verified pilots",verified),("failed pilots",failed),("unknown pilots",3-verified-failed)],"Run plug trace sync and verify gaps against the original sessions."));
     let untracked=git.then(||util::git_ro(&cfg.root,&["-c","core.fsmonitor=false","ls-files","-z","--others","--exclude-standard"])).flatten();
-    let mut files=0;
-    let mut data=0;
+    let (mut files,mut data)=(0,0);
     for path in untracked.as_deref().unwrap_or_default().split_terminator('\0') {
         files+=1;
         if path=="plug.yaml" || config::classify_rel(cfg,path).is_some() || path.starts_with(&format!("{}/",cfg.self_rel)) { data+=1; }
@@ -321,8 +326,9 @@ pub fn run(cfg:&Config,args:&[String]) -> i32 {
         .all(|id|checks.iter().any(|c|c.id==*id && c.status==OK));
     if let Some(prompts)=db.as_ref().filter(|_|ready).and_then(|db|reminders(cfg,db).ok()) { checks.extend(prompts); }
     else {
-        checks.push(check("unchecked_outcomes","Decision outcomes",NA,&[],"Restore the local index to inspect outcomes."));
-        checks.push(check("review_state","Review schedule",NA,&[],"Restore the local index to inspect reviews."));
+        let fix=if cfg.plug_off() {"Base paused for this repository. Outbound and protected-file checks are independent."} else {"Restore the local index to inspect outcomes and reviews."};
+        checks.push(check("unchecked_outcomes","Decision outcomes",NA,&[],fix));
+        checks.push(check("review_state","Review schedule",NA,&[],fix));
     }
     let n=|status:Label|checks.iter().filter(|c|c.status==status).count();
     let (failed,unknown)=(n(BAD),n(NA));

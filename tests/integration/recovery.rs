@@ -299,6 +299,125 @@ fn receipt(text:&str) -> &str {
 }
 
 #[test]
+fn privacy_controls_are_independent_and_do_not_rebind_another_window() {
+    // A suspended window must neither inject a pending task nor use another
+    // window's mode. A native client may repeat its input after every tool.
+    let r=Sandbox::new();
+    let sid="../private-id";
+    r.write(sid,A,"private task");
+    r.write("other",B,"other task");
+    assert!(r.save(sid).contains("private task"));
+    let redacted=|text:String| {
+        for forbidden in ["private task","other task","private-id","private input",A,B,"Explicit handoff","topic_pulse"] {
+            assert!(!text.contains(forbidden),"{text}");
+        }
+        text
+    };
+    assert!(redacted(r.ask(sid,"不用素体，private input")).contains("Base off"));
+    assert!(r.save(sid).is_empty());
+    assert!(redacted(r.resume(sid)).contains("Base off"));
+    assert!(redacted(r.ask(sid,&format!("@pin {B}"))).contains("Base off"));
+    let boot=r.call(&["status","--emit"],json!({"session_id":sid,"source":"resume","hook_event_name":"SessionStart"}));
+    assert!(redacted(boot).contains("Base off"));
+    assert!(r.save("other").contains("other task"));
+    assert!(r.agy(sid,&format!("@pin {B}")).contains("Explicit handoff"));
+    for _ in 0..2 {assert!(redacted(r.agy(sid,"/record off")).contains("Capture paused"));}
+    assert!(redacted(r.agy(sid,"continue")).contains("Capture paused"));
+    assert!(redacted(r.ask(sid,"不要记录")).contains("capture paused"));
+    assert!(redacted(r.ask(sid,"恢复素体")).contains("Capture paused"));
+    assert!(r.save(sid).is_empty());
+    r.ask(sid,"恢复记录");
+    assert!(r.save(sid).contains("private task"));
+    assert!(redacted(r.agy(sid,"continue")).contains("Capture paused"));
+    assert!(r.agy(sid,"/record on").contains(B));
+    assert!(!r.0.join(".plug-off").exists());
+    for entry in fs::read_dir(r.0.join(".kb/hooks/privacy")).unwrap().flatten() {
+        assert!(!entry.file_name().to_string_lossy().contains("private-id"));
+        if entry.file_name()!=".lock" {
+            let flags:(bool,bool)=serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            assert_eq!(flags,(false,false));
+        }
+    }
+}
+
+#[test]
+fn privacy_suppresses_prompts_cooldowns_handoff_and_record_side_effects() {
+    // A stale ticket and a matching hint must not open side channels while
+    // suspended. Resume requires the original conversation and correct client.
+    let r=Sandbox::new();
+    let yml=r.0.join("plug.yaml");
+    let config=fs::read_to_string(&yml).unwrap();
+    fs::write(yml,config+"\nprompt_hints:\n  - {id: 'orchid', pattern: 'private input', hint: 'synthetic private hint'}\n").unwrap();
+    r.call(&["index"],json!({}));
+    r.branch(EAST,"codex","");
+    let takeover=r.ask("a","接手 Codex 的未确定路线");
+    let ticket=receipt(&takeover);
+    let no_id=r.call(&["gate","prompt"],json!({"turn_id":"a","prompt":"不用素体，private input"}));
+    assert!(no_id.contains("Missing conversation ID") && !no_id.contains("synthetic private hint"));
+    assert!(!r.0.join(".kb/hooks/privacy").exists());
+    assert!(r.ask("a","/base off").contains("Base off"));
+    assert!(!r.accept(ticket,EAST));
+    let text="---\ntool: sunzi\nsituation: private input\nverdict: synthetic\ntopic: private input\n---\n";
+    let data=json!({"tool_name":"Write","tool_input":{"file_path":A,"content":text}});
+    r.event("PreToolUse","a",data.clone());
+    fs::write(r.0.join(A),text).unwrap();
+    assert!(r.event("PostToolUse","a",data).is_empty());
+    assert!(!r.0.join(".kb/blind.jsonl").exists());
+    let db=rusqlite::Connection::open(r.0.join(".kb/index.sqlite")).unwrap();
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM records WHERE file=?",[A],|row|row.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM topic_pulse WHERE topic='private input'",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+    drop(db);
+    assert!(r.call(&["gate","stop"],json!({"session_id":"a","hook_event_name":"Stop"})).is_empty());
+    assert!(!r.0.join(".kb/hooks/stop").exists());
+    assert!(!r.ask("a","private input").contains("synthetic private hint"));
+    let mut other=json!({"turn_id":"two","prompt":"private input"});
+    assert!(r.event("UserPromptSubmit","a",other.clone()).contains("synthetic private hint"));
+    other["prompt"]=json!("/base off");
+    assert!(r.event("UserPromptSubmit","a",other).contains("Base off"));
+    let boot=r.call(&["status","--emit"],json!({"session_id":"a","transcript_path":"example/rollout-sample.jsonl"}));
+    assert!(boot.contains("Base off"));
+    r.ask("a","/base on");
+    assert!(r.accept(ticket,EAST));
+    assert!(r.event("PreCompact","a",json!({"turn_id":"next"})).is_empty());
+}
+
+#[test]
+fn privacy_corruption_fails_closed_for_context_without_affecting_others() {
+    let r=Sandbox::new();
+    r.write("a",A,"private task");
+    r.write("b",B,"other task");
+    r.ask("a","/base off");
+    let file=r.0.join(".kb/hooks/privacy").join(format!("claude-code.{}",hex::encode(Sha256::digest(b"a"))));
+    fs::write(file,"{}").unwrap();
+    assert!(r.save("a").is_empty());
+    assert!(r.ask("a","continue").contains("Privacy state unavailable"));
+    assert!(r.save("b").contains(B));
+    let denied=r.event("PreToolUse","a",json!({"tool_name":"Bash","tool_input":{"command":"git push origin main"}}));
+    assert!(denied.contains("deny"));
+}
+
+#[test]
+fn privacy_stop_advances_the_importer_without_rebuilding_personal_material() {
+    let r=Sandbox::new();
+    let yml=r.0.join("plug.yaml");
+    let config=fs::read_to_string(&yml).unwrap();
+    fs::write(yml,config+"\nlogs: daily\n").unwrap();
+    r.call(&["index"],json!({}));
+    r.branch(EAST,"codex","");
+    r.ask("a","不用素体");
+    let stop=|sid:&str|run_plug(&r.0,&["gate","stop"],Some(&json!({"session_id":sid,"hook_event_name":"Stop"}).to_string()),
+        &[("PLUG_TRACE_SOURCES","")],&[]);
+    let off=stop("a");
+    assert!(off.status.success() && off.stdout.is_empty());
+    assert!(r.0.join(".kb/archive-v3.sqlite").is_file());
+    let indexed=||rusqlite::Connection::open(r.0.join(".kb/index.sqlite")).unwrap()
+        .query_row("SELECT COUNT(*) FROM records WHERE file=?",[EAST],|row|row.get::<_,i64>(0)).unwrap();
+    assert_eq!(indexed(),0);
+    assert!(stop("b").status.success());
+    assert_eq!(indexed(),1);
+}
+
+#[test]
 fn takeover_separates_the_named_author_from_the_receiving_client() {
     let r=Sandbox::new();
     r.branch(EAST,"codex","");

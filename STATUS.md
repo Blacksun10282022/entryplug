@@ -85,8 +85,8 @@ the sortie lock refuses Bash curl and a subagent's Bash curl; Codex refuses curl
 - `plug apply` is owner-only: an agent environment (CLAUDECODE, CLAUDE_CODE_ENTRYPOINT, CODEX_SANDBOX, … —
   presence only) is refused, with the owner's two copy-paste lines printed. `--dry-run` stays open to everyone;
   `--owner` / `PLUG_OWNER=1` is the escape hatch (D36).
-- `.plug-off` at a content repo root: the sortie lock, the compaction pin and the record reminder pass straight
-  through. Deny rules and pre-commit are untouched (D37).
+- `.plug-off` at a content repo root pauses Base retrieval, trace sync, the compaction pin and reminders.
+  The outbound, worktree and pre-commit checks remain in force. This supersedes D37's original outbound behavior.
 - Two free zones, `work/<equipment>/` and `workshop/<equipment>/`: never protected, never indexed. Deny
   generation and pre-commit now only cover `self/` and the equipment registered in plug.yaml — anything else
   under `tools/` is unprotected until it is registered (D38).

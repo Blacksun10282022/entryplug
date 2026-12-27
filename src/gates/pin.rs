@@ -158,7 +158,9 @@ pub(crate) fn resolve(cfg: &Config, args: &[String]) -> i32 {
         let [ticket,path]=args else { return None };
         let (pilot,key)=ticket.split_once('.')?; let (key,_)=key.split_once('.')?;
         if cfg.plug_off() || key.len()!=64 || !key.bytes().all(|b|b.is_ascii_hexdigit()) { return None; }
-        slot(cfg,PilotKind::from_str(pilot)?,key,false,|p| if p.ticket==*ticket { select(cfg,p,path,true) } else { None }).ok()?
+        let pilot=PilotKind::from_str(pilot)?;
+        if control(cfg,pilot,key,"").is_some() {return None;}
+        slot(cfg,pilot,key,false,|p| if p.ticket==*ticket { select(cfg,p,path,true) } else { None }).ok()?
     })();
     match result { Some(msg)=>{println!("{msg}");0}, None=>{eprintln!("No verified handoff. Check request and record.");1} }
 }

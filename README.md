@@ -46,7 +46,8 @@ Workspace paths can include spaces and Unicode. For Codex, run `plug` from an ex
 - A pre-tool hook checks recognized edits and shell writes. The Git pre-commit hook checks staged changes against committed policy when available. Claude Code also gets deny rules. Protected edits go through [an owner-reviewed proposal](#the-owners-two-lines).
 - Outbound checks cover commands matched by `outbound`. Browser clicks, unrecognized tools and arbitrary code can escape those checks. Obtain permission for external actions even when a hook allows one.
 - `exclude` limits visibility. File protections, Git ignores, archive capture and client permissions are separate controls.
-- `.plug-off` disables Base retrieval and relaxes outbound checks, reminders and conversation pins. Protected-file and pre-commit checks stay in force.
+- `.plug-off` at the repository root pauses Base retrieval, trace sync, reminders and conversation pins across the project. Outbound checks, protected writes and pre-commit checks stay in force.
+- For one conversation, use `/base off` to suspend personal context and `/record off` to pause capture. Resume them independently with `/base on` and `/record on`. Review existing client instructions when [upgrading](docs/V3.md#conversation-privacy).
 - Skill copies are project-local by default. Explicit `--link-skills` can also create copies under the user's home directory. Review conflicting copies manually.
 
 ## Finding evidence

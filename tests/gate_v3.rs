@@ -558,7 +558,7 @@ fn local_only_protected_config_and_committed_policy_boundaries() {
 }
 
 #[test]
-fn plug_off_relaxes_outbound_only_and_keeps_worktree_and_config_locks_armed() {
+fn plug_off_keeps_outbound_worktree_and_precommit_locks_armed() {
     let sb = Sandbox::git_committed("plug-off");
     let cfg_path = sb.root.join("plug.yaml");
     let mut yml = fs::read_to_string(&cfg_path).unwrap();
@@ -584,11 +584,13 @@ fn plug_off_relaxes_outbound_only_and_keeps_worktree_and_config_locks_armed() {
         assert_denied(*pilot, &sb.pretool(payload), &format!("baseline {label}"));
     }
 
-    // Enable .plug-off: outbound passes through, worktree & precommit locks stay armed.
+    // The owner separated Base retrieval from the outbound lock. The same
+    // payloads must receive the same denials before, during and after suspension.
     fs::write(sb.root.join(".plug-off"), "").unwrap();
-    for (_, label, payload) in &outbound_cases {
-        assert_allowed(&sb.pretool(payload), &format!("with .plug-off {label}"));
+    for (pilot, label, payload) in &outbound_cases {
+        assert_denied(*pilot, &sb.pretool(payload), &format!("with .plug-off {label}"));
     }
+    assert_allowed(&sb.pretool(&shell_payload(Pilot::Codex, "shell", "git status", &rs, "local")), "local read with .plug-off");
 
     let still_denied: Vec<(Pilot, &str, Value)> = vec![
         (Pilot::ClaudeCode, ".plug-off Edit RULES.md", json!({"hook_event_name":"PreToolUse","session_id":"po-d1","tool_name":"Edit","tool_input":{"file_path":"self/RULES.md"},"cwd":&rs})),
@@ -606,11 +608,39 @@ fn plug_off_relaxes_outbound_only_and_keeps_worktree_and_config_locks_armed() {
     let pre = sb.run(&["gate", "precommit"], None, &[("PLUG_STAGED", "self/RULES.md")], &["GIT_INDEX_FILE"]);
     assert!(!pre.status.success(), "precommit must remain armed with .plug-off");
 
-    // Removing .plug-off re-arms outbound denials.
+    // Removing .plug-off only resumes the Base.
     fs::remove_file(sb.root.join(".plug-off")).unwrap();
     for (pilot, label, payload) in &outbound_cases {
         assert_denied(*pilot, &sb.pretool(payload), &format!("restored {label}"));
     }
+}
+
+#[test]
+fn conversation_privacy_does_not_change_any_client_lock_or_log_gated_calls() {
+    // Only synthetic hook payloads are submitted. No shell command in the
+    // payload runs. A blanket allow or deny would both be regressions here.
+    let sb=Sandbox::git_committed("private-gates");
+    let rs=sb.root_posix();
+    let sid="private";
+    for (pilot,tool,mut prompt) in [
+        (Pilot::ClaudeCode,"Bash",json!({"session_id":sid,"cwd":&rs})),
+        (Pilot::Codex,"shell",json!({"turn_id":"one","session_id":sid,"cwd":&rs})),
+        (Pilot::Antigravity,"run_command",json!({"hookEventName":"PreInvocation","conversationId":sid,"workspacePaths":[&rs]})),
+    ] {
+        for directive in ["/base off","/record off","/base on"] {
+            prompt["prompt"]=json!(directive);
+            let out=sb.run(&["gate","prompt"],Some(&prompt.to_string()),&[],&[]);
+            assert!(out.status.success() && !out.stdout.is_empty());
+            let hook=|cmd|sb.pretool(&shell_payload(pilot,tool,cmd,&rs,sid));
+            assert_denied(pilot,&hook("git push origin main"),"outbound during conversation privacy");
+            assert_denied(pilot,&hook("echo changed > self/RULES.md"),"protected file during conversation privacy");
+            assert_allowed(&hook("git status"),"local read during conversation privacy");
+        }
+    }
+    let pre=sb.run(&["gate","precommit"],None,&[("PLUG_STAGED","self/RULES.md")],&["GIT_INDEX_FILE"]);
+    assert!(!pre.status.success());
+    assert!(!sb.root.join(".plug-off").exists());
+    assert!(!sb.root.join(".kb/telemetry.jsonl").exists());
 }
 
 #[test]

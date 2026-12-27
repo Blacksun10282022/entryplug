@@ -9,6 +9,42 @@ const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "edi
 
 fn agy_empty(p: PilotKind) -> i32 { if p == PilotKind::Antigravity { println!("{{}}"); } 0 }
 
+// Session controls never share the pin, its expiry or the repository switch.
+// Only prompt events may change them. A turn ID is not a conversation.
+pub(crate) fn privacy(cfg:&Config, call:&HookCall, prompt:&str) -> Option<&'static str> {
+    let Some(id)=&call.conversation else {
+        return crate::privacy::Mode::default().observe(prompt).then_some("Honor privacy instructions on this prompt. Missing conversation ID, settings cannot persist.");
+    };
+    control(cfg,call.pilot,&util::sha256_hex(id.as_bytes()),prompt)
+}
+fn control(cfg:&Config, pilot:PilotKind, key:&str, prompt:&str) -> Option<&'static str> {
+    use crate::{privacy::Mode,store::runtime};
+    let update=|| -> std::io::Result<Mode> {
+        let dir=cfg.hooks_dir().join("privacy");
+        let file=dir.join(format!("{}.{key}",pilot.name()));
+        let command=Mode::default().observe(prompt);
+        if !index::plain_path(&cfg.root,&cfg.rel(&file)) || command && !index::plain_path(&cfg.root,&cfg.rel(&dir.join(".lock"))) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        // Lock only the read-modify-write. Other hooks read an atomic generation.
+        let _guard=command.then(||runtime::state_lock(&dir,".lock")).transpose()?;
+        let mut mode=Mode::default();
+        if file.try_exists()? {
+            if file.metadata()?.len()>128 {return Err(std::io::ErrorKind::InvalidData.into());}
+            (mode.isolated,mode.paused)=serde_json::from_slice(&fs::read(&file)?)?;
+        }
+        if command && mode.observe(prompt) { runtime::publish(&file,&(mode.isolated,mode.paused))?; }
+        Ok(mode)
+    };
+    Some(match update() {
+        Err(_)=>"Privacy state unavailable. Skip Base lookups, equipment and records. Check local settings before continuing.",
+        Ok(Mode{isolated:true,paused:true})=>"Base off and capture paused for this conversation. Skip personal lookups, equipment and records.",
+        Ok(Mode{isolated:true,..})=>"Base off for this conversation. Skip personal lookups, equipment and records. Capture is separate.",
+        Ok(Mode{paused:true,..})=>"Capture paused for this conversation. Skip records. Use existing knowledge only on explicit request.",
+        _=>return None,
+    })
+}
+
 fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
     if std::env::var("KB_APPROVE").ok().as_deref() == Some("1") { return None; }
     let policy = std::cell::LazyCell::new(|| cfg.head_policy().0);
@@ -28,13 +64,15 @@ pub fn run_pretool() -> i32 {
     let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return 0 };
-    let sid = call.session_id.as_deref();
+    let quiet=cfg.plug_off() || privacy(&cfg,&call,"").is_some();
+    let log=|event:&str,detail:&str,rule:&str| if !quiet {
+        telemetry::log_span(&cfg,event,detail,call.pilot.name(),"",call.session_id.as_deref(),Some(rule),Some(t0.elapsed().as_secs_f64()*1000.0),None);
+    };
     if let Some(category) = check_worktree_lock(&cfg, &call) {
         let reason=format!("berserk lock: protected path [{category}] — use a proposal for owner review");
-        telemetry::log_span(&cfg, "gate_deny", &category, call.pilot.name(), "", sid, Some("berserk_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+        log("gate_deny",&category,"berserk_lock");
         println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
     }
-    if cfg.plug_off() { return 0; }
     util::stamp_hook(&cfg.hooks_dir(), "outbound");
     let target_text = call.command.clone().unwrap_or_else(|| serde_json::to_string(&call.raw_args).unwrap_or_default());
     let mut excepted = false;
@@ -47,13 +85,12 @@ pub fn run_pretool() -> i32 {
             if !rule.except.trim().is_empty() && Regex::new(&rule.except).is_ok() && Regex::new(&format!(r"\A(?:{})\z", rule.except)).map(|r| r.is_match(target_text.trim())).unwrap_or(false) { excepted = true; continue; }
             let hint = if rule.except.trim().is_empty() { "" } else { " · this rule's `except` in plug.yaml names the one whole-command shape it lets through" };
             let reason=format!("sortie lock: matched outbound rule #{} — outward actions need the owner's own hands{hint}",i+1);
-            telemetry::log_span(&cfg, "gate_deny", &format!("outbound/{}",i+1), call.pilot.name(), "", sid, Some("sortie_lock"), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+            log("gate_deny",&format!("outbound/{}",i+1),"sortie_lock");
             println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
         }
     }
-    if EDIT_TOOLS.contains(&call.tool_name.as_str()) { pin::edit(&cfg, &call, false); }
-    let (rule, detail) = if excepted { ("sortie_except", String::from("shell")) } else { ("allow", call.tool_name.clone()) };
-    telemetry::log_span(&cfg, "gate_allow", &detail, call.pilot.name(), "", sid, Some(rule), Some(t0.elapsed().as_secs_f64() * 1000.0), None);
+    if !quiet && EDIT_TOOLS.contains(&call.tool_name.as_str()) { pin::edit(&cfg, &call, false); }
+    if excepted {log("gate_allow","shell","sortie_except")} else {log("gate_allow",&call.tool_name,"allow")}
     0
 }
 
@@ -78,7 +115,7 @@ pub fn run_posttool() -> i32 {
     let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
-    if cfg.plug_off() { return agy_empty(call.pilot); }
+    if cfg.plug_off() || privacy(&cfg,&call,"").is_some() { return agy_empty(call.pilot); }
     pin::edit(&cfg, &call, true);
     let mut advs = Vec::new();
     for rel in call.file_paths.iter().filter_map(|p| config::canonical_rel_from(&cfg.root, call.cwd.as_deref(), p)) {
@@ -125,6 +162,9 @@ pub fn run_prompt() -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return agy_empty(call.pilot) };
     if cfg.plug_off() { return agy_empty(call.pilot); }
     let prompt = call.prompt.as_deref().unwrap_or("");
+    if let Some(note)=privacy(&cfg,&call,prompt) {
+        println!("{}",pilots::format_context(call.pilot,"UserPromptSubmit",Some(note))); return 0;
+    }
     // Writable topic names and configured hint IDs are data, never path components.
     let cooldown = |kind: &str, key: &str, hours: f64| {
         let name = format!("{kind}_{}", &util::sha256_hex(key.as_bytes())[..16]);
@@ -185,6 +225,10 @@ pub fn run_precompact(emit: bool) -> i32 {
     let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return 0 };
     if cfg.plug_off() { return 0; }
     let restore = emit || call.event_name == "SessionStart";
+    if let Some(note)=privacy(&cfg,&call,"") {
+        if restore {println!("{}",pilots::format_context(call.pilot,"SessionStart",Some(note)));}
+        return 0;
+    }
     let text = pin::context(&cfg, &call, restore);
     if restore { println!("{}", pilots::format_context(call.pilot, "SessionStart", Some(&text))); }
     else { util::stamp_hook(&cfg.hooks_dir(), "precompact"); println!("{}", text); }
@@ -198,7 +242,11 @@ pub fn run_stop() -> i32 {
     // A linked worktree (`.git` is a file) is a copy: its `../archive` may be the real one, so it never syncs.
     // A zero insertion count can still mean a reply's completion status changed,
     // or an earlier sync committed before its index refresh failed. Recheck the index.
-    if cfg.logs_rel.is_some() && !cfg.root.join(".git").is_file() { let _ = pilots::trace::sync(&cfg, "all", false); if cfg.index_path().is_file() { let _ = index::build(&cfg, false, false); } }
+    let sync=cfg.logs_rel.is_some() && !cfg.root.join(".git").is_file();
+    if sync { let _=pilots::trace::sync(&cfg,"all",false); }
+    // The importer owns capture boundaries. Rebuilding would read personal rules and mirror equipment.
+    if call.as_ref().is_some_and(|c|privacy(&cfg,c,"").is_some()) {return 0;}
+    if sync && cfg.index_path().is_file() {let _=index::build(&cfg,false,false);}
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let win_h: f64 = std::env::var("PLUG_RECORD_WINDOW").ok().and_then(|s| s.parse().ok()).unwrap_or(8.0);
     let since = call.as_ref().and_then(|c| c.transcript_path.as_deref()).and_then(|tp| fs::metadata(tp).ok()?.created().ok()?.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(now_s - win_h * 3600.0);

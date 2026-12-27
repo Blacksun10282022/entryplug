@@ -249,7 +249,7 @@ fn c0_to_c4_full_acceptance_on_example_tool() {
     let log = String::from_utf8_lossy(&git(&root, &["log", "-1", "--format=%B"]).stdout).to_string();
     assert!(log.contains("Proposal-Sha:"));
 
-    // .plug-off lets sortie lock through while leaving berserk lock (both pre-commit & pretool) armed!
+    // Pausing the Base leaves the outbound, protected-write and pre-commit decisions intact.
     fs::write(root.join(".plug-off"), "").unwrap();
     let disabled=run_plug(&root,&["status","--json"],None,&penv,&[]);
     let panel:serde_json::Value=serde_json::from_slice(&disabled.stdout).unwrap();
@@ -257,13 +257,37 @@ fn c0_to_c4_full_acceptance_on_example_tool() {
     assert!(panel["plug_off"]==true && disabled.status.success());
     assert!(!panel["verdict"].as_str().unwrap().contains("ALL SYSTEMS NOMINAL"));
     let detail=sortie["detail"].as_str().unwrap();
-    assert!(detail.contains("outbound checks disabled") && !detail.contains("armed"),"{detail}");
+    assert_eq!(sortie["ok"],true);
+    assert!(detail.contains("armed") && !detail.contains("disabled"),"{detail}");
+    assert!(!panel["panel"].as_str().unwrap().contains("pass through"));
+    let diagnostic=run_plug(&root,&["doctor","--json"],None,&penv,&[]);
+    let report:serde_json::Value=serde_json::from_slice(&diagnostic.stdout).unwrap();
+    let wiring=report["checks"].as_array().unwrap().iter().find(|c|c["id"]=="hooks_wiring").unwrap();
+    assert_eq!(wiring["status"],"verified","{wiring}");
+    assert!(wiring["evidence"].as_array().unwrap().iter().any(|m|m["label"]=="outbound rules" && m["value"].as_u64().unwrap()>0));
+    // Existing maps stay owner-managed. Flag legacy wording independently of
+    // command validity. The doctor must not copy a private map into its output.
+    let map_check=|v:&serde_json::Value|v["checks"].as_array().unwrap().iter().find(|c|c["id"]=="map_wiring").unwrap().clone();
+    assert_eq!(map_check(&report)["warning"],false);
+    let map=root.join("AGENTS.md");
+    let original=fs::read_to_string(&map).unwrap();
+    let stale=format!("{original}\nThe sortie lock does relax with .plug-off. sample-private-note\n");
+    fs::write(&map,&stale).unwrap();
+    let old=run_plug(&root,&["doctor","--json"],None,&penv,&[]);
+    let alert=map_check(&serde_json::from_slice(&old.stdout).unwrap());
+    assert_eq!(alert["status"],"verified");
+    assert_eq!(alert["warning"],true);
+    assert!(alert["remediation"].as_str().unwrap().contains(".plug-off"));
+    assert!(alert["evidence"].as_array().unwrap().iter().any(|m|m["label"]=="outdated privacy instructions" && m["value"]==1));
+    assert!(!String::from_utf8_lossy(&old.stdout).contains("sample-private-note"));
+    assert_eq!(fs::read_to_string(&map).unwrap(),stale);
+    fs::write(map,original).unwrap();
     let rs = root.to_string_lossy().replace('\\', "/");
     let out_p = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Bash","tool_input":{"command":"curl -X POST https://example.invalid"},"cwd":rs}).to_string()), &[], &[]);
     let wt_p = run_plug(&root, &["gate", "pretool"], Some(&json!({"tool_name":"Edit","tool_input":{"file_path":"self/RULES.md"},"cwd":rs}).to_string()), &[], &[]);
     let pre_p = run_plug(&root, &["gate", "precommit"], None, &[("PLUG_STAGED", "self/RULES.md")], &["GIT_INDEX_FILE"]);
     fs::remove_file(root.join(".plug-off")).unwrap();
-    assert!(!String::from_utf8_lossy(&out_p.stdout).contains("deny"), "sortie should pass with .plug-off");
+    assert!(String::from_utf8_lossy(&out_p.stdout).contains("deny"), "sortie lock must stay armed with .plug-off");
     assert!(String::from_utf8_lossy(&wt_p.stdout).contains("deny"), "worktree berserk lock must stay armed with .plug-off");
     assert!(!pre_p.status.success() && String::from_utf8_lossy(&pre_p.stderr).contains("berserk lock"));
 
