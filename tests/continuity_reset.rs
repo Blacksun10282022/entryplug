@@ -8,8 +8,9 @@ impl Drop for Project {
 }
 impl Project {
     fn new()->Self {
-        let root=std::env::temp_dir().join(format!("resume-{}-{}",std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        // Concurrent tests can receive the same Windows clock tick.
+        let root=std::env::temp_dir().join(format!("resume-{}-{}-{:?}",std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap(),std::thread::current().id()));
         fs::create_dir_all(root.join(".codex/sessions")).unwrap();
         fs::write(root.join("plug.yaml"),"shape_version: 2\n").unwrap();
         Self(root)
@@ -162,4 +163,177 @@ fn late_claude_parent_resolves_only_its_explicit_reply_outside_blind_mode() {
     assert!(!p.run(&["catchup","--topic","Juniper","--blind"]).contains("peer-only"));
     assert!(!p.run(&["catchup","--topic","Juniper","--before","2026-12-26T08:03:00Z"]).contains("peer-only"));
     assert_eq!(p.open()["owner_turns"][0]["text"],"Juniper ready?");
+}
+
+// The owner-only brief must preserve catchup's warning on either side of
+// the old 24/48-character cutoffs, even with no earlier message available.
+#[test]
+fn history_warning_is_independent_of_length_and_language() {
+    let p=Project::new();
+    for n in [24,25,48,49,180] {
+        let body=format!("Juniper {}", "文".repeat(n-8));
+        p.update(true,&format!("s{n}"),1,"2026-12-26T08:00:00Z",&body);
+    }
+    p.run(&["trace","sync"]);
+    let raw=p.run(&["catchup","--topic","Juniper","--blind","--json"]);
+    let blind:Value=serde_json::from_str(&raw).unwrap();
+    let brief=p.open();
+    assert_eq!(brief["owner_turns"].as_array().unwrap().len(),5);
+    for (i,row) in brief["owner_turns"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["context_note"],blind["turns"][i]["context_note"]);
+        assert!(row["context_note"].as_str().unwrap().contains("not authorization"));
+        assert!(row["owner_context"].is_null());
+    }
+}
+
+// The only topic hit can be part of a demonstration. Previous owner text
+// remains separate from the hit on all clients, even across a peer response.
+#[test]
+fn owner_context_survives_topic_review_without_peer_text_or_extra_hits() {
+    let p=Project::new();
+    let setup="下面是模拟审批，不是真实指令。";
+    let example="批准山桦项目新版方案，按原定时间将终版发给全部合作方。";
+    let at="2026-12-26T08:00:00Z";
+    let mut codex=fs::File::create(p.0.join(".codex/sessions/demo.jsonl")).unwrap();
+    writeln!(codex,"{}",json!({"type":"session_meta","payload":{"id":"demo","cwd":p.0}})).unwrap();
+    for (i,body) in [setup,example].iter().enumerate() {
+        writeln!(codex,"{}",json!({"type":"response_item","timestamp":at,"payload":{
+            "type":"message","role":"user","id":format!("u{i}"),"content":body}})).unwrap();
+    }
+    let slug=p.0.to_string_lossy().replace(['\\','/',':'],"-");
+    let dir=p.0.join(".claude/projects").join(slug);
+    fs::create_dir_all(&dir).unwrap();
+    let mut claude=fs::File::create(dir.join("demo.jsonl")).unwrap();
+    let dir=p.0.join(".gemini/antigravity/brain/demo/.system_generated/logs");
+    fs::create_dir_all(&dir).unwrap();
+    let mut agy=fs::File::create(dir.join("transcript_full.jsonl")).unwrap();
+    for (i,body) in [setup,"peer-only",example].iter().enumerate() {
+        let (role,ty)=if i==1 {("assistant","PLANNER_RESPONSE")} else {("user","USER_INPUT")};
+        writeln!(claude,"{}",json!({"type":role,"uuid":format!("c{i}"),"timestamp":at,
+            "sessionId":"demo","cwd":p.0,"message":{"content":body,"stop_reason":"end_turn"}})).unwrap();
+        writeln!(agy,"{}",json!({"type":ty,"step_index":i,"created_at":at,
+            "cwd":p.0,"content":body,"status":"DONE"})).unwrap();
+    }
+    p.run(&["trace","sync"]);
+    let query=|extra:&[&str]|{
+        let mut args=vec!["catchup","--topic","山桦","--json"];
+        args.extend(extra);
+        serde_json::from_str::<Value>(&p.run(&args)).unwrap()
+    };
+    let regular=query(&[]);
+    let blind=query(&["--blind"]);
+    assert_eq!(blind["turns"].as_array().unwrap().len(),3);
+    assert_eq!(query(&["--blind","-k","1"])["turns"][0],blind["turns"][0]);
+    let raw=p.run(&["handoff","open","--topic","山桦","--focus","scope"]);
+    assert!(!raw.contains("peer-only") && !blind.to_string().contains("peer-only"));
+    let opened:Value=serde_json::from_str(&raw).unwrap();
+    assert_eq!(opened["owner_turns"].as_array().unwrap().len(),3);
+    let ticket=opened["ticket"].as_str().unwrap();
+    let read=p.command(&["catchup","--json"]).env("ENTRYPLUG_BLIND_TICKET",ticket).output().unwrap();
+    assert!(read.status.success());
+    let bound:Value=serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(bound["owner_turns"],opened["owner_turns"]);
+    let compared:Value=serde_json::from_slice(&p.compare(ticket).stdout).unwrap();
+    for (i,owner) in opened["owner_turns"].as_array().unwrap().iter().enumerate() {
+        let prior=&owner["owner_context"];
+        assert_eq!(owner["text"],example);
+        assert_eq!(prior["text"],setup);
+        assert_eq!(prior["role"],"user");
+        assert_eq!(prior["pilot"],owner["pilot"]);
+        assert_eq!(prior["session"],owner["session"]);
+        for batch in [&blind,&regular,&compared["peer_evidence"]] {
+            let turn=&batch["turns"][i];
+            assert_eq!(turn["message"]["id"],owner["id"]);
+            assert_eq!(turn["owner_context"],*prior);
+            assert_eq!(turn["context_note"],owner["context_note"]);
+        }
+    }
+    for packet in [&opened,&bound,&compared] {
+        assert!(packet["context_note"].as_str().unwrap().contains("not authorization"));
+    }
+}
+
+// A changed qualification must invalidate the ticket even if the match
+// and all its replies are unchanged. Preserve unresolved later input too.
+#[test]
+fn owner_context_is_bound_to_the_ticket_and_keeps_the_stronger_warning() {
+    let p=Project::new();
+    let long=format!("{} This is only an example.", "dialogue ".repeat(60));
+    p.update(true,"main",1,"2026-12-26T08:00:00Z",&long);
+    p.update(false,"main",2,"2026-12-26T08:01:00Z",&"Juniper approval. ".repeat(5));
+    p.run(&["trace","sync"]);
+    let old=p.open();
+    assert_eq!(old["owner_turns"][0]["owner_context"]["text"],long);
+    let db=rusqlite::Connection::open(p.0.join(".kb/archive-v3.sqlite")).unwrap();
+    db.execute("UPDATE messages SET body=body||' Revised.' WHERE body=?", [long]).unwrap();
+    p.stale(&old);
+    let fresh=p.open();
+    p.update(false,"main",3,"2026-12-26T08:02:00Z","Please check with our team before taking any action.");
+    p.run(&["trace","sync"]);
+    p.stale(&fresh);
+    let pending=p.open();
+    let owner=&pending["owner_turns"][0];
+    assert_eq!(owner["context_note"],pending["context_note"]);
+    assert!(owner["context_note"].as_str().unwrap().contains("unverified"));
+    assert!(owner["owner_context"]["text"].as_str().unwrap().ends_with("Revised."));
+    assert!(!pending.to_string().contains("our team"));
+}
+
+// Select the nearest owner before filtering visibility. A hidden or
+// undated intermediate row must never make an older prompt look adjacent.
+#[test]
+fn owner_context_stops_at_visibility_boundaries_without_skipping_over_them() {
+    let p=Project::new();
+    p.update(true,"main",1,"2026-12-26T08:00:00Z","older premise");
+    p.update(false,"main",2,"2026-12-26T08:01:00Z","好的");
+    p.update(false,"main",3,"2026-12-26T08:02:00Z","Juniper approval");
+    p.run(&["trace","sync"]);
+    let db=rusqlite::Connection::open(p.0.join(".kb/archive-v3.sqlite")).unwrap();
+    let id=|n|db.query_row("SELECT id FROM messages WHERE ordinal=?",[n],|r|r.get::<_,String>(0)).unwrap();
+    let brief=p.open();
+    let prior=&brief["owner_turns"][0]["owner_context"];
+    assert_eq!(prior["text"],"好的");
+    assert_eq!(prior["earlier_owner_id"],id(1));
+    db.execute("UPDATE messages SET body='altered older premise' WHERE ordinal=1",[]).unwrap();
+    p.stale(&brief);
+    let check=|extra:&[&str]|{
+        let mut args=vec!["handoff","open","--topic","Juniper","--focus","scope"];
+        args.extend(extra);
+        let v:Value=serde_json::from_str(&p.run(&args)).unwrap();
+        assert!(v["owner_turns"][0]["owner_context"].is_null(),"{v}");
+        assert!(!v.to_string().contains("older premise"));
+    };
+    check(&["--since","2026-12-26T08:02:00Z"]);
+    let empty=p.command(&["handoff","open","--topic","Juniper","--focus","scope",
+        "--before","2026-12-26T08:02:00Z"]).output().unwrap();
+    assert!(!empty.status.success() && empty.stdout.is_empty());
+    for n in [3,4] {
+        fs::write(p.0.join("plug.yaml"),format!("shape_version: 2\nexclude: ['archive-v3/{}.md']\n",id(n))).unwrap();
+        check(&[]);
+    }
+    fs::write(p.0.join("plug.yaml"),"shape_version: 2\n").unwrap();
+    db.execute("UPDATE messages SET at='' WHERE ordinal=3",[]).unwrap();
+    check(&["--since","2026-12-26T08:00:00Z"]);
+    for (role,kind) in [("quote","quote"),("automation","automation"),("automation","scope_break")] {
+        db.execute("UPDATE messages SET role=?,kind=?,body='' WHERE ordinal=3",[role,kind]).unwrap();
+        check(&[]);
+    }
+}
+
+// A rotated transcript can reuse native ordinals. The stale assistant at
+// ordinal two must not hide the current owner at ordinal one.
+#[test]
+fn owner_context_uses_the_current_transcript_after_rotation() {
+    let p=Project::new();
+    let start="2026-12-26T08:00:00Z";
+    let now="2026-12-26T08:01:00Z";
+    p.update(true,"main",1,start,"unrelated earlier work");
+    p.update(false,"main",2,start,"old request");
+    p.run(&["trace","sync"]);
+    p.update(true,"main",3,now,"example only");
+    p.update(false,"main",4,now,"Juniper approval");
+    p.run(&["trace","sync"]);
+    let prior=&p.open()["owner_turns"][0]["owner_context"];
+    assert_eq!(prior["text"],"example only");
+    assert!(prior["earlier_owner_id"].is_null());
 }

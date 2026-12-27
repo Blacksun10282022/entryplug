@@ -42,7 +42,8 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
     filtered(cfg,a,false)
 }
 
-pub(super) const UNVERIFIED:&str="Later owner input has unverified scope. Read the session without a topic filter before relying on this result. Do not treat it as authorization.";
+const HISTORY:&str="History is not authorization. Context may be incomplete or unrelated. Check the full source session and confirm current intent before acting.";
+const UNVERIFIED:&str="Later owner input has unverified scope. Read the session without a topic filter before relying on this result. History is not authorization.";
 
 // A named object beats a conversational prefix. This prevents an inferred
 // link, never a literal hit. An unknown subject still needs a scope check.
@@ -99,17 +100,16 @@ fn continuation(raw:&str)->bool{
 }
 
 pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,String>{
-    if let Some(map)=a.as_object(){
-        for (name,value) in map {
-            let ok=match name.as_str(){
-                "k"=>value.as_u64().is_some_and(|k|(1..=40).contains(&k)),
-                "full"|"blind"=>value.is_boolean(),
-                "pilot"|"topic"|"session"|"id"|"since"|"before"=>value.as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=1024 && !s.contains('\0')),
-                _=>false,
-            };
-            if !ok{return Err("invalid catchup filter".into());}
-        }
-    } else if !a.is_null(){return Err("expected an object".into());}
+    if !a.is_null() && !a.is_object(){return Err("expected an object".into());}
+    for (name,value) in a.as_object().into_iter().flatten() {
+        let ok=match name.as_str(){
+            "k"=>value.as_u64().is_some_and(|k|(1..=40).contains(&k)),
+            "full"|"blind"=>value.is_boolean(),
+            "pilot"|"topic"|"session"|"id"|"since"|"before"=>value.as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=1024 && !s.contains('\0')),
+            _=>false,
+        };
+        if !ok{return Err("invalid catchup filter".into());}
+    }
     let path=cfg.readable_archive()?;
     let db=store::open_ro(&path).map_err(|_|"archive unavailable; run plug trace sync")?;
     db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|e|e.to_string())?;
@@ -125,57 +125,55 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     let full=a["full"].as_bool().unwrap_or(false);
     let k=a["k"].as_u64().unwrap_or(6).clamp(1,40) as i64;
     let columns="SELECT id,pilot,session,at,role,kind,status,body,ordinal,parent_id FROM messages ";
-    let allowed=|v:&Value| v["kind"]!="scope_break" && !cfg.is_excluded(&format!("archive-v3/{}.md",v["id"].as_str().unwrap_or("")));
     let mut out=vec![];
     let err=|e:rusqlite::Error|e.to_string();
     let allowed_id=|id:&str| !cfg.is_excluded(&format!("archive-v3/{id}.md"));
+    let allowed=|v:&Value| v["kind"]!="scope_break" && allowed_id(v["id"].as_str().unwrap_or(""));
     let has_win=!since.is_empty() || !before.is_empty();
     let owner_only_scope=blind || owner_only;
     let allow_assistant=!owner_only_scope && id.is_empty();
     let allow_cross_day=allow_assistant && !since.is_empty();
 
-    let has_stops=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='trace_interruptions')",
-        [],|r|r.get::<_,bool>(0)).map_err(err)?;
+    let exists=|kind,name|db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=? AND name=?)",[kind,name],|r|r.get::<_,bool>(0)).map_err(err);
+    let has_stops=exists("table","trace_interruptions")?;
     // Pre-3.0 archives can be read before their first sync, without the
     // parent index. Use one pass over replies for those archives.
-    let reply_match=if allow_assistant && !topic.is_empty() &&
-        db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='reply_parent')",[],|r|r.get::<_,bool>(0)).map_err(err)?{
+    let reply_match=if allow_assistant && !topic.is_empty() && exists("index","reply_parent")?{
         "EXISTS(SELECT 1 FROM messages r WHERE r.parent_id=messages.id AND r.role='assistant' AND r.kind='final'
           AND r.at>=?5 AND (?3='' OR r.at<?3) AND (?9=0 OR r.at<>'') AND instr(lower(r.body),?6)>0)"
     }else{
         "id IN (SELECT parent_id FROM messages WHERE at>=?5 AND (?3='' OR at<?3) AND (?9=0 OR at<>'')
           AND role='assistant' AND kind='final' AND instr(lower(body),?6)>0)"
     };
-    let stmt=format!(
-        "{columns} WHERE at>=?5 AND (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2)
-         AND (?9=0 OR (at>'' AND trim(at)<>'' AND (?3='' OR at<?3)))
-         AND (
+    let mut q=db.prepare(&format!("{columns} WHERE at>=?5 AND (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2)
+         AND (?9=0 OR (at>'' AND trim(at)<>'' AND (?3='' OR at<?3))) AND (
              (?4<>'' AND id=?4 AND (?6='' OR instr(lower(body),?6)>0))
              OR (?8 AND role='user' AND (
                  ?6='' OR instr(lower(body),?6)>0 OR kind='annotation'
-                 OR length(trim(body,char(9,10,13,32)))<=48
-                 OR (?7 AND {reply_match})
-             ))
+                 OR length(trim(body,char(9,10,13,32)))<=48 OR (?7 AND {reply_match})))
              OR (?10 AND role='assistant' AND kind='final' AND parent_id<>'' AND EXISTS (
-                 SELECT 1 FROM messages p
-                 WHERE p.id=messages.parent_id AND p.pilot=messages.pilot AND p.session=messages.session
-                   AND p.role='user' AND p.at>'' AND trim(p.at)<>'' AND p.at<?5
-             ))
-         )
-         ORDER BY at DESC,ordinal DESC,id DESC"
-    );
-    let mut q=db.prepare(&stmt).map_err(err)?;
-    let rows=q.query_map(
-        params![&pilot,session,&before,id,&since,&topic,allow_assistant,id.is_empty(),has_win,allow_cross_day],
-        |r|Ok((read_row(r,full)?,r.get::<_,String>(7)?)),
-    ).map_err(err)?;
+                 SELECT 1 FROM messages p WHERE p.id=messages.parent_id AND p.pilot=messages.pilot AND p.session=messages.session
+                   AND p.role='user' AND p.at>'' AND trim(p.at)<>'' AND p.at<?5))
+         ) ORDER BY at DESC,ordinal DESC,id DESC")).map_err(err)?;
+    let filters=params![&pilot,session,&before,id,&since,&topic,allow_assistant,id.is_empty(),has_win,allow_cross_day];
+    let rows=q.query_map(filters,|r|Ok((read_row(r,full)?,r.get::<_,String>(7)?))).map_err(err)?;
     // Look back only through short choices in the same pilot and session.
     // Excluded rows, automation, quotations and unrelated prompts end this chain.
     // On upgrade, a boundary may be inserted after both original messages.
     // Its native ordinal, not its insertion order, severs the link.
-    let mut prior=db.prepare("SELECT id,at,role,kind,body,ordinal FROM messages
-        WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND (kind='scope_break' OR rowid<(SELECT rowid FROM messages WHERE id=?4))
-        AND role IN ('user','quote','automation') ORDER BY ordinal DESC,rowid DESC LIMIT 4").map_err(err)?;
+    let earlier="WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND (kind='scope_break' OR rowid<(SELECT rowid FROM messages WHERE id=?4))";
+    let mut prior=db.prepare(&format!("SELECT id,at,role,kind,body,ordinal FROM messages {earlier}
+        AND role IN ('user','quote','automation') ORDER BY ordinal DESC,rowid DESC LIMIT 4")).map_err(err)?;
+    // A rotated source restarts at ordinal one. Do not interleave obsolete
+    // rows with the current sequence. Replayed scope breaks still take priority.
+    let mut history=db.prepare(&format!("{columns} {earlier} AND (kind='scope_break' OR rowid>=coalesce((
+        SELECT max(rowid) FROM messages WHERE pilot=?1 AND session=?2 AND ordinal=1 AND rowid<(SELECT rowid FROM messages WHERE id=?4)
+        ),0)) ORDER BY ordinal DESC,rowid DESC")).map_err(err)?;
+    // Claude can resolve a child's explicit parent after ingesting its reply.
+    let mut replies=db.prepare(&format!("{columns} WHERE pilot=?1 AND session=?2 AND parent_id=?4 AND (ordinal>?3 OR pilot='claude-code')
+        AND at>=?6 AND ((?5='' AND ?6='') OR at<>'') AND (?5='' OR at<?5) AND role='assistant' AND
+        (kind='final' OR (kind IN ('progress','unknown') AND status IN ('partial','interrupted')))
+        ORDER BY (kind='final') DESC,ordinal DESC LIMIT 1")).map_err(err)?;
     // Peer text can only veto a link, never supply an owner-only match.
     let mut prompts=db.prepare("SELECT id,body FROM messages WHERE pilot=?1 AND session=?2
         AND ordinal>?3 AND ordinal<?4 AND role='assistant' AND kind='final' AND (?5='' OR at<?5)
@@ -187,17 +185,14 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     for (scanned,row) in rows.enumerate(){
         // A short recent history often contains dozens of nonmatching turns.
         if scanned==128 && !topic.is_empty() && id.is_empty(){
-            let mut sq=db.prepare(
-                "SELECT DISTINCT pilot,session FROM messages
+            let mut sq=db.prepare("SELECT DISTINCT pilot,session FROM messages
                  WHERE (?1=',,' OR instr(?1,','||pilot||',')) AND (?2='' OR session=?2)
                    AND (?5=0 OR (at>'' AND trim(at)<>'' AND (?3='' OR at<?3)))
                    AND (role='user' OR (?6 AND (role='quote' OR (role='assistant' AND kind='final'))))
-                   AND instr(lower(body),?4)>0"
-            ).map_err(err)?;
-            let srows=sq.query_map(params![&pilot,session,&before,&topic,has_win,!owner_only_scope],|r|{
+                   AND instr(lower(body),?4)>0").map_err(err)?;
+            topic_sessions=sq.query_map(params![&pilot,session,&before,&topic,has_win,!owner_only_scope],|r|{
                 Ok(format!("{}\0{}",r.get::<_,String>(0)?,r.get::<_,String>(1)?))
-            }).map_err(err)?;
-            for sr in srows{topic_sessions.insert(sr.map_err(err)?);}
+            }).map_err(err)?.collect::<rusqlite::Result<_>>().map_err(err)?;
             if topic_sessions.is_empty(){break;}
         }
         let (turn,body)=row.map_err(err)?;
@@ -205,7 +200,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         let (p,t,n,key)=(&turn["pilot"],&turn["session"],&turn["ordinal"],&turn["id"]);
         let mut direct=topic.is_empty() || body.to_ascii_lowercase().contains(&topic);
         if !direct && turn["role"]=="user" && separate_project(&body,&topic){continue;}
-        let mut item=json!({});
+        let mut item=json!({"context_note":HISTORY});
         if !topic_sessions.is_empty() && !topic_sessions.contains(&format!("{}\0{}",p.as_str().unwrap(),t.as_str().unwrap())){continue;}
         if turn["role"]=="assistant" && id.is_empty(){
             let parent=turn["parent_id"].as_str().unwrap_or("");
@@ -215,17 +210,12 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             item["prompt_outside_window"]=json!(true);
             item["window_note"]=json!("Earlier prompt omitted; only the final reply was in this window.");
         }
-        let adjacent=|where_sql:&str|->Result<Option<Value>,String>{
-            let sql=format!("{columns} WHERE pilot=?1 AND session=?2 AND (kind='scope_break' OR
-                (at>=?6 AND ((?5='' AND ?6='') OR at<>'') AND (?5='' OR at<?5))) AND {where_sql} LIMIT 1");
-            let row=db.query_row(&sql,params![p.as_str(),t.as_str(),n.as_i64(),key.as_str(),before,since],|r|read_row(r,full)).optional().map_err(err)?;
-            Ok(match row {Some(v) if allowed(&v)=>Some(v),_=>None})
-        };
+        let anchor=params![p.as_str(),t.as_str(),n.as_i64(),key.as_str()];
         let short=turn["role"]=="user" && (turn["kind"]=="annotation" || body.trim().chars().count()<=48);
         let followup=short && (turn["kind"]=="annotation" || continuation(&body));
         let mut pivot=false;
         if followup && !direct && id.is_empty(){
-            let mut candidates=prior.query(params![p.as_str(),t.as_str(),n.as_i64(),key.as_str()]).map_err(err)?;
+            let mut candidates=prior.query(anchor).map_err(err)?;
             while let Some(r)=candidates.next().map_err(err)?{
                 let get=|i:usize|r.get::<_,String>(i).map_err(err);
                 let (prev,stamp,text)=(get(0)?,get(1)?,get(4)?);
@@ -254,15 +244,35 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
                 if get(3)?=="annotation" || !continuation(&text){break;}
             }
         }
-        if short && (blind || owner_only || item["topic_match"].is_string()){
-            item["context_note"]=json!("Preceding context may be omitted. A short answer alone is not authorization.");
+        if owner_only_scope && !direct {continue;}
+        // The preceding question can explain a short choice. Independently,
+        // a literal topic hit can be an example qualified by earlier owner text.
+        // Stop on the first gap, hidden row, quotation or workspace boundary.
+        // Only the question can supply an ordinary non-blind topic match.
+        let question=!blind && short && (topic.is_empty() || (followup && !pivot));
+        let context=direct && !topic.is_empty() && id.is_empty() && turn["role"]=="user";
+        if question || context {
+            let rows=history.query_map(anchor,|r|read_row(r,full)).map_err(err)?;
+            for (ordinal,row) in (0..n.as_i64().unwrap()).rev().zip(rows) {
+                let v=row.map_err(err)?;
+                let at=v["at"].as_str().unwrap();
+                if v["ordinal"]!=ordinal || !allowed(&v) || at<since.as_str() || (has_win && at.trim().is_empty())
+                    || (!before.is_empty() && at>=before.as_str()) || v["kind"]=="automation" {break;}
+                if question && item["preceding_context"].is_null() && (v["role"]!="assistant" || v["kind"]=="final"){
+                    item["preceding_context"]=v.clone();
+                    if !context {break;}
+                }
+                if v["role"]=="assistant"{continue;}
+                if v["role"]!="user"{break;}
+                if item["owner_context"].is_null(){item["owner_context"]=v;continue;}
+                item["owner_context"]["earlier_owner_id"]=v["id"].clone();
+                if owner_only{item["earlier_owner_sha256"]=crate::util::sha256_hex(v.to_string().as_bytes()).into();}
+                break;
+            }
         }
-        if (blind || owner_only) && !direct {continue;}
         if !blind && turn["role"]=="user" {
-            // Claude can resolve a child's explicit parent after ingesting its reply.
-            let reply=adjacent("parent_id=?4 AND (ordinal>?3 OR pilot='claude-code') AND role='assistant' AND
-                (kind='final' OR (kind IN ('progress','unknown') AND status IN ('partial','interrupted')))
-                ORDER BY (kind='final') DESC,ordinal DESC")?;
+            let reply=replies.query_row(params![p.as_str(),t.as_str(),n.as_i64(),key.as_str(),before,since],|r|read_row(r,full))
+                .optional().map_err(err)?.filter(allowed);
             item["reply_status"]=reply.as_ref().map_or(json!("unknown"),|r|r["status"].clone());
             if reply.is_none() && has_stops && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM trace_interruptions WHERE parent_id=?1 AND at>=?3 AND ((?2='' AND ?3='') OR at<>'') AND (?2='' OR at<?2))",
@@ -270,21 +280,11 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
                 item["reply_status"]=json!("interrupted");
             }
             item["reply"]=json!(reply.filter(|r|r["kind"]=="final"));
-            // A short choice is uninterpretable on its own. Preserve the immediate prior
-            // question as context, never infer that it was accepted or that it was owner text.
-            if short && (topic.is_empty() || (followup && !pivot)) {
-                item["preceding_context"]=json!(adjacent("ordinal<?3 AND (kind='scope_break' OR (rowid<(SELECT rowid FROM messages WHERE id=?4) AND (role IN ('quote','user') OR (role='assistant' AND kind='final')))) ORDER BY ordinal DESC,rowid DESC")?);
-            }
             if !direct {
-                let mut found=None;
-                for key in ["reply","preceding_context"] {
-                    if let Some(id)=item[key]["id"].as_str(){
-                        if db.query_row("SELECT instr(lower(body),?1)>0 FROM messages WHERE id=?2",params![topic,id],|row|row.get::<_,bool>(0)).map_err(err)?{
-                            found=Some(key);break;
-                        }
-                    }
-                }
-                let Some(source)=found else {continue;};
+                let Some(source)=db.query_row("SELECT CASE WHEN id=?2 THEN 'reply' ELSE 'preceding_context' END FROM messages
+                    WHERE id IN (?2,?3) AND instr(lower(body),?1)>0 ORDER BY (id=?2) DESC LIMIT 1",
+                    params![topic,item["reply"]["id"].as_str(),item["preceding_context"]["id"].as_str()],
+                    |r|r.get::<_,String>(0)).optional().map_err(err)? else {continue;};
                 item["topic_match"]=json!(source);
             }
         }
@@ -331,7 +331,8 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             }
         }
     }
-    let mut result=json!({"source":"archive-v3","order":"newest first","turns":out,"blind":blind,"since":since,"before":before});
+    let warning=if out.iter().any(|i|i.get("unverified_followup").is_some()){UNVERIFIED}else{HISTORY};
+    let mut result=json!({"source":"archive-v3","order":"newest first","turns":out,"blind":blind,"since":since,"before":before,"context_note":warning});
     if !topic.is_empty() && out.len()==k as usize {
         result["scope_note"]=json!("Result limit reached. Follow-up checks cover only the sessions shown. Earlier sessions may be missing.");
     }
@@ -352,18 +353,20 @@ pub fn run(cfg:&Config,args:&[String])->i32{
         Ok(v)=>{
             if json_out{println!("{v}");return 0;}
             if let Some(note)=v["scope_note"].as_str(){println!("[{note}]");}
-            for item in v["turns"].as_array().unwrap(){
+            let turns=v["turns"].as_array().unwrap();
+            if !turns.is_empty() && v["context_note"]==HISTORY {println!("[{HISTORY}]");}
+            for item in turns{
                 if let Some(at)=item["unverified_followup"]["at"].as_str(){
                     println!("[{UNVERIFIED} {} · {} · {at}]",item["message"]["pilot"].as_str().unwrap(),item["message"]["session"].as_str().unwrap());
                 }
-                for key in ["preceding_context","message","reply"] {
+                for key in ["owner_context","preceding_context","message","reply"] {
                     let row=&item[key];if row.is_null(){continue;}
+                    if key=="preceding_context" && row["id"]==item["owner_context"]["id"] {continue;}
+                    if key=="owner_context"{println!("[Previous owner message, context only]");}
                     let s=|k:&str|row[k].as_str().unwrap_or("");
                     println!("{} · {} · {} · {} [{}]  {}\n{}",s("at"),s("pilot"),s("role"),s("kind"),s("status"),s("id"),s("text"));
                 }
-                for key in ["window_note","context_note"]{
-                    if let Some(note)=item[key].as_str().filter(|s|*s!=UNVERIFIED){println!("[{note}]");}
-                }
+                if let Some(note)=item["window_note"].as_str(){println!("[{note}]");}
                 if v["blind"]!=true && item["message"]["role"]=="user" && item["reply"].is_null(){
                     println!("[no verified final reply · {}]",item["reply_status"].as_str().unwrap_or("unknown"));
                 }

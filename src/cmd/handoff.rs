@@ -39,28 +39,21 @@ fn context(cfg:&Config,artifact:&str)->Result<Value,String>{
 
 fn digest(v:&Value)->String {sha256_hex(v.to_string().as_bytes())}
 
-const SHORT_CONTEXT_NOTE:&str="Preceding context may be omitted; verify context before treating a short answer or missing context as authorization.";
-
-// Strip peer fields for blind review. Mark short answers strictly from owner text.
-fn blind_turns(turns:&Value)->(Value,Option<&'static str>){
-    let mut out=Vec::new();
-    let mut note=None;
-    for item in turns.as_array().into_iter().flatten(){
+// Only forward owner evidence and catchup's warnings. In particular,
+// preceding_context may be a peer answer or quotation, never blind evidence.
+fn packet(brief:&Value,full:&Value,ticket:&str)->Value{
+    let mut owners=Vec::new();
+    for item in full["turns"].as_array().into_iter().flatten(){
         let mut msg=item["message"].clone();
-        let short=msg["kind"]=="annotation"
-            || msg["text"].as_str().unwrap_or("").trim().chars().count()<=24
-            || item["topic_match"]=="preceding owner message";
-        if !item["unverified_followup"].is_null(){
-            msg["unverified_followup"]=item["unverified_followup"].clone();
-            msg["context_note"]=json!(super::catchup::UNVERIFIED);
-            note=Some(super::catchup::UNVERIFIED);
-        } else if short{
-            msg["context_note"]=json!(SHORT_CONTEXT_NOTE);
-            note.get_or_insert(SHORT_CONTEXT_NOTE);
+        for key in ["owner_context","context_note","context_outside_window","unverified_followup"] {
+            if let Some(value)=item.get(key){msg[key]=value.clone();}
         }
-        out.push(msg);
+        owners.push(msg);
     }
-    (Value::Array(out),note)
+    let mut out=json!({"owner_turns":owners,"focus":brief["focus"],"context":brief["context"],
+        "ticket":ticket,"context_note":full["context_note"]});
+    if let Some(scope)=full.get("scope_note"){out["scope_note"]=scope.clone();}
+    out
 }
 
 fn open(cfg:&Config,args:&[String])->Result<Value,String>{
@@ -80,17 +73,14 @@ fn open(cfg:&Config,args:&[String])->Result<Value,String>{
     if let Some(s)=query["since"].as_str(){query["since"]=super::catchup::bound(s,true)?.into();}
     // Bind both reads to the same IDs and content. Do not write any transcript copy.
     let full=super::catchup::filtered(cfg,&query,true)?;
-    let (blind,note)=blind_turns(&full["turns"]);
-    if blind.as_array().unwrap().is_empty(){return Err("no matching evidence".into());}
+    if full["turns"].as_array().unwrap().is_empty(){return Err("no matching evidence".into());}
     let ctx=context(cfg,artifact)?;
     let brief=json!({"context":ctx,"query":query,"focus":focus,"evidence":digest(&full),"opened":chrono::Utc::now().to_rfc3339()});
     let ticket=digest(&brief);
     let target=path(cfg,&ticket,"brief")?;
     runtime::publish_if(&target,brief.to_string().as_bytes(),false,||Ok(())).map_err(|_|"cannot publish brief")?;
-    let mut out=json!({"ticket":ticket,"focus":focus,"context":ctx,"owner_turns":blind,
-        "next":"Give the receiver only this brief in a fresh context. Set ENTRYPLUG_BLIND_TICKET to this ticket in that process. Pipe its independent judgment to plug handoff compare TICKET."});
-    if let Some(text)=note{out["context_note"]=json!(text);}
-    if let Some(scope)=full.get("scope_note"){out["scope_note"]=scope.clone();}
+    let mut out=packet(&brief,&full,&ticket);
+    out["next"]=json!("Give the receiver only this brief in a fresh context. Set ENTRYPLUG_BLIND_TICKET to this ticket in that process. Pipe its independent judgment to plug handoff compare TICKET.");
     Ok(out)
 }
 
@@ -115,11 +105,7 @@ pub fn bound()->Option<String>{
 pub fn brief(cfg:&Config,ticket:&str)->Result<Value,String>{
     let (brief,full)=verified(cfg,ticket)?;
     if path(cfg,ticket,"seal")?.exists(){return Err("review already sealed".into());}
-    let (blind,note)=blind_turns(&full["turns"]);
-    let mut out=json!({"owner_turns":blind,"focus":brief["focus"],"context":brief["context"],"ticket":ticket});
-    if let Some(text)=note{out["context_note"]=json!(text);}
-    if let Some(scope)=full.get("scope_note"){out["scope_note"]=scope.clone();}
-    Ok(out)
+    Ok(packet(&brief,&full,ticket))
 }
 
 fn compare(cfg:&Config,ticket:&str)->Result<Value,String>{
@@ -150,7 +136,7 @@ fn compare(cfg:&Config,ticket:&str)->Result<Value,String>{
     {
         return Err("evidence or project changed, start again".into());
     }
-    Ok(json!({"focus":brief["focus"],"receipt":seal,"peer_evidence":full,
+    Ok(json!({"focus":brief["focus"],"receipt":seal,"peer_evidence":full,"context_note":full["context_note"],
         "next":"Compare by source. Record agreements, disagreements and the observation that would change your view."}))
 }
 
