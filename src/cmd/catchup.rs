@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json,Value};
 
 pub fn schema()->Value{
-    json!({"name":"catchup","description":"Read the local native transcript, grouped by owner turn. Includes source IDs, time and reply status. Use id for a quoted passage, full for verbatim text. No implicit sync. Filter by comma-separated pilots, literal topic in request or final reply, and local time [since,before). Blind returns owner messages only.",
+    json!({"name":"catchup","description":"Read the local native transcript, grouped by owner turn. Includes source IDs, time and reply status. Use id for a quoted passage, full for verbatim text. No implicit sync. Filter by comma-separated pilots, literal topic in request or final reply, and local time [since,before). Blind returns owner messages only. Check unverified_followup in the source session. A contextual match cannot authorize an action.",
         "inputSchema":{"type":"object","properties":{
         "id":{"type":"string"},"session":{"type":"string"},"pilot":{"type":"string","description":"codex, claude-code, antigravity or comma-separated subset"},
         "topic":{"type":"string"},"blind":{"type":"boolean"},"since":{"type":"string","description":"15m, 2h, 3d or ISO time"},
@@ -42,14 +42,50 @@ pub fn get(cfg:&Config,a:&Value)->Result<Value,String>{
     filtered(cfg,a,false)
 }
 
-// A contextual match is a lead, never an inferred decision. Unrelated
-// short prompts must not transfer the subject of an earlier conversation.
+pub(super) const UNVERIFIED:&str="Later owner input has unverified scope. Read the session without a topic filter before relying on this result. Do not treat it as authorization.";
+
+// A named object beats a conversational prefix. This prevents an inferred
+// link, never a literal hit. An unknown subject still needs a scope check.
+fn different_subject(t:&str)->bool{
+    if ["其他项目","别的项目","其它项目","另一个项目","另一项目","新话题","换个话题",
+        "other project","another project","new topic","switch topics"].iter().any(|x|t.contains(x)){return true;}
+    ["撤回","收回","撤销","取消","批准","确认"].iter().any(|verb|{
+        let Some((_,rest))=t.split_once(verb) else{return false};
+        let Some((name,object))=rest.split_once('的') else{return false};
+        let name=name.trim();
+        ["批准","许可","授权","决定","安排","申请","发布","切换","方案"].iter().any(|x|object.starts_with(x))
+            && !name.is_empty() && !name.contains(|c:char|c.is_whitespace() || "。，！？,!?".contains(c))
+            && !["我","前","昨","今","刚","上","这","那","原","先","之","所","本"].iter().any(|s|name.starts_with(s))
+    })
+}
+
+// Only an explicit scope exclusion can exempt a later turn from review.
+// A different-looking name could still be an alias for the original topic.
+fn separate_project(body:&str,topic:&str)->bool{
+    if body.len()>192{return false;}
+    let t=body.trim();
+    let Some(object)=["撤回","取消","撤销","收回"].iter().find_map(|v|t.strip_prefix(v)) else{return false;};
+    let Some(rest)=["其他项目","其它项目","别的项目","另一个项目","另一项目"].iter().find_map(|s|object.strip_prefix(s)) else{return false;};
+    if t.to_ascii_lowercase().contains(topic){return false;}
+    let mut parts=rest.trim_end_matches(['。','！','!','.']).split(['，',',']);
+    matches!(parts.next(),Some(""|"的批准"|"的授权"|"的安排"|"的申请"))
+        && parts.all(|p|matches!(p.trim(),"别发了"|"先别发了"|"先别发"|"先不发"|"先不要发"))
+}
+
+// A contextual match is a lead, never an inferred decision.
 fn continuation(raw:&str)->bool{
     let text=raw.trim().trim_matches(|ch:char|ch.is_ascii_punctuation() || "。！？，、；".contains(ch)).trim();
     if text.is_empty() || text.chars().count()>48{return false;}
     let t=text.to_ascii_lowercase();
+    if different_subject(&t){return false;}
     let word=t.split(|ch:char| !ch.is_ascii_alphanumeric()).next().unwrap_or("");
     matches!(word,"a"|"b"|"c"|"d"|"ok"|"okay"|"yes"|"no"|"stop"|"cancel"|"withdraw"|"retract"|"approved"|"approve"|"revoke"|"wait"|"undo"|"proceed"|"hold")
+        || (t.len()<=2 && t.bytes().all(|c|c.is_ascii_digit()))
+        || t.split(['。','！','？','，',',','!','?','；',';']).any(|part|{
+            let clause=part.trim().trim_start_matches(['我','请','先','您','你']);
+            ["反悔","不算","暂停","暂时","停一","别","等我","等会","等下","缓一","再等等","不发","不做","不切","不动","不急"].iter().any(|s|clause.starts_with(s))
+                || (["刚","这","那","上"].iter().any(|s|clause.starts_with(s)) && clause.contains("不算"))
+        })
         || ["go ahead","do it","don't","do not","never mind","scratch that"].iter().any(|s|t.starts_with(s))
         || ["你也","你再","你看","你觉得","那就","然后","按刚才","先不","上一条","你刚才","刚刚说的",
             "can you also ","what about ","i changed my mind","also ","and then "].iter().any(|s|t.starts_with(s))
@@ -86,7 +122,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     let full=a["full"].as_bool().unwrap_or(false);
     let k=a["k"].as_u64().unwrap_or(6).clamp(1,40) as i64;
     let columns="SELECT id,pilot,session,at,role,kind,status,body,ordinal,parent_id FROM messages ";
-    let allowed=|v:&Value| !cfg.is_excluded(&format!("archive-v3/{}.md",v["id"].as_str().unwrap_or("")));
+    let allowed=|v:&Value| v["kind"]!="scope_break" && !cfg.is_excluded(&format!("archive-v3/{}.md",v["id"].as_str().unwrap_or("")));
     let mut out=vec![];
     let err=|e:rusqlite::Error|e.to_string();
     let allowed_id=|id:&str| !cfg.is_excluded(&format!("archive-v3/{id}.md"));
@@ -132,9 +168,13 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     ).map_err(err)?;
     // Look back only through short choices in the same pilot and session.
     // Excluded rows, automation, quotations and unrelated prompts end this chain.
-    let mut prior=db.prepare("SELECT id,at,role,kind,body FROM messages
+    let mut prior=db.prepare("SELECT id,at,role,kind,body,ordinal FROM messages
         WHERE pilot=?1 AND session=?2 AND ordinal<?3 AND role IN ('user','quote','automation')
         ORDER BY ordinal DESC LIMIT 4").map_err(err)?;
+    // Peer text can only veto a link, never supply an owner-only match.
+    let mut prompts=db.prepare("SELECT id,body FROM messages WHERE pilot=?1 AND session=?2
+        AND ordinal>?3 AND ordinal<?4 AND role='assistant' AND kind='final' AND (?5='' OR at<?5)
+        ORDER BY ordinal").map_err(err)?;
     let mut seen=std::collections::HashSet::new();
     // Most requests finish in a few rows. Only scan for candidate sessions
     // when a sparse topic would otherwise force thousands of chain lookups.
@@ -159,6 +199,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         if !allowed(&turn){continue;}
         let (p,t,n,key)=(&turn["pilot"],&turn["session"],&turn["ordinal"],&turn["id"]);
         let mut direct=topic.is_empty() || body.to_ascii_lowercase().contains(&topic);
+        if !direct && turn["role"]=="user" && separate_project(&body,&topic){continue;}
         let mut item=json!({});
         if !topic_sessions.is_empty() && !topic_sessions.contains(&format!("{}\0{}",p.as_str().unwrap(),t.as_str().unwrap())){continue;}
         if turn["role"]=="assistant" && id.is_empty(){
@@ -170,12 +211,14 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             item["window_note"]=json!("Earlier prompt omitted; only the final reply was in this window.");
         }
         let adjacent=|where_sql:&str|->Result<Option<Value>,String>{
-            let sql=format!("{columns} WHERE pilot=?1 AND session=?2 AND at>=?6 AND ((?5='' AND ?6='') OR at<>'') AND (?5='' OR at<?5) AND {where_sql} LIMIT 1");
+            let sql=format!("{columns} WHERE pilot=?1 AND session=?2 AND (kind='scope_break' OR
+                (at>=?6 AND ((?5='' AND ?6='') OR at<>'') AND (?5='' OR at<?5))) AND {where_sql} LIMIT 1");
             let row=db.query_row(&sql,params![p.as_str(),t.as_str(),n.as_i64(),key.as_str(),before,since],|r|read_row(r,full)).optional().map_err(err)?;
             Ok(match row {Some(v) if allowed(&v)=>Some(v),_=>None})
         };
         let short=turn["role"]=="user" && (turn["kind"]=="annotation" || body.trim().chars().count()<=48);
         let followup=short && (turn["kind"]=="annotation" || continuation(&body));
+        let mut pivot=false;
         if followup && !direct && id.is_empty(){
             let mut candidates=prior.query(params![p.as_str(),t.as_str(),n.as_i64()]).map_err(err)?;
             while let Some(r)=candidates.next().map_err(err)?{
@@ -185,6 +228,19 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
                     (has_win && stamp.is_empty()) || (!before.is_empty() && stamp>=before) ||
                     (turn["kind"]=="annotation" && turn["parent_id"]!=prev){break;}
                 if text.to_ascii_lowercase().contains(&topic){
+                    let anchor=r.get::<_,i64>(5).map_err(err)?;
+                    let mut replies=prompts.query(params![p.as_str(),t.as_str(),anchor,n.as_i64(),before]).map_err(err)?;
+                    let mut first=true;
+                    while let Some(reply)=replies.next().map_err(err)?{
+                        if !allowed_id(&reply.get::<_,String>(0).map_err(err)?){pivot=true;break;}
+                        let answer=reply.get::<_,String>(1).map_err(err)?.to_ascii_lowercase();
+                        let has=|target|answer.split(|c:char|!c.is_ascii_alphanumeric()).any(|w|w==target);
+                        let menu=(has("a") && has("b")) || (has("1") && has("2"));
+                        let new_question=answer.contains(['？','?']) && ["另外","换到","再说","呢？","呢?","what about","next project"].iter().any(|s|answer.contains(s));
+                        if different_subject(&answer) || (!first && (menu || new_question)) {pivot=true;break;}
+                        first=false;
+                    }
+                    if pivot{break;}
                     direct=true;
                     item["topic_match"]=json!("preceding owner message");
                     if stamp<since {item["context_outside_window"]=json!(true);}
@@ -193,7 +249,7 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
                 if get(3)?=="annotation" || !continuation(&text){break;}
             }
         }
-        if short && (blind || owner_only || item["context_outside_window"]==true){
+        if short && (blind || owner_only || item["topic_match"].is_string()){
             item["context_note"]=json!("Preceding context may be omitted. A short answer alone is not authorization.");
         }
         if (blind || owner_only) && !direct {continue;}
@@ -210,8 +266,8 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
             item["reply"]=json!(reply.filter(|r|r["kind"]=="final"));
             // A short choice is uninterpretable on its own. Preserve the immediate prior
             // question as context, never infer that it was accepted or that it was owner text.
-            if short && (topic.is_empty() || followup) {
-                item["preceding_context"]=json!(adjacent("ordinal<?3 AND id<>?4 AND (role='quote' OR (role='assistant' AND kind='final') OR role='user') ORDER BY ordinal DESC")?);
+            if short && (topic.is_empty() || (followup && !pivot)) {
+                item["preceding_context"]=json!(adjacent("ordinal<?3 AND id<>?4 AND (role='quote' OR (role='assistant' AND kind='final') OR role='user' OR kind='scope_break') ORDER BY ordinal DESC")?);
             }
             if !direct {
                 let mut found=None;
@@ -230,6 +286,41 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
         out.push(item);
         if out.len()>=k as usize {break;}
     }
+    // Check the session tail independently of the topic matcher and its
+    // length/chain limits. The indexed seek uses the same archive snapshot.
+    // Only the source pointer is public. A review also binds the raw tail.
+    if !topic.is_empty() && id.is_empty() && !out.is_empty(){
+        use sha2::{Digest,Sha256};
+        let mut later=db.prepare("SELECT id,at,kind,body FROM messages
+            WHERE pilot=?1 AND session=?2 AND ordinal>?3 AND (kind='scope_break' OR
+                (role='user' AND at>=?4 AND (?5='' OR at<?5) AND (?6=0 OR trim(at)<>'')))
+            ORDER BY ordinal").map_err(err)?;
+        let mut checked=std::collections::HashSet::new();
+        for item in &mut out {
+            let msg=&item["message"];
+            let (p,s)=(msg["pilot"].as_str().unwrap(),msg["session"].as_str().unwrap());
+            if !checked.insert((p.to_owned(),s.to_owned())){continue;}
+            let mut rows=later.query(params![p,s,msg["ordinal"].as_i64(),since,before,has_win]).map_err(err)?;
+            let mut pending=None;
+            let mut hash=Sha256::new();
+            while let Some(row)=rows.next().map_err(err)?{
+                if row.get::<_,String>(2).map_err(err)?=="scope_break"{break;}
+                let key=row.get::<_,String>(0).map_err(err)?;
+                if !allowed_id(&key){continue;}
+                let body=row.get_ref(3).map_err(err)?.as_str().map_err(|e|e.to_string())?;
+                if separate_project(body,&topic){continue;}
+                let at=row.get::<_,String>(1).map_err(err)?;
+                if pending.is_none(){pending=Some(json!({"at":at,"id":key}));}
+                if !owner_only{break;}
+                for field in [key.as_str(),at.as_str(),body]{hash.update((field.len() as u64).to_le_bytes());hash.update(field);}
+            }
+            if let Some(input)=pending {
+                item["unverified_followup"]=input;
+                item["context_note"]=json!(UNVERIFIED);
+                if owner_only{item["tail_sha256"]=hex::encode(hash.finalize()).into();}
+            }
+        }
+    }
     Ok(json!({"source":"archive-v3","order":"newest first","turns":out,"blind":blind,"since":since,"before":before}))
 }
 
@@ -247,13 +338,16 @@ pub fn run(cfg:&Config,args:&[String])->i32{
         Ok(v)=>{
             if json_out{println!("{v}");return 0;}
             for item in v["turns"].as_array().unwrap(){
+                if let Some(at)=item["unverified_followup"]["at"].as_str(){
+                    println!("[{UNVERIFIED} {} · {} · {at}]",item["message"]["pilot"].as_str().unwrap(),item["message"]["session"].as_str().unwrap());
+                }
                 for key in ["preceding_context","message","reply"] {
                     let row=&item[key];if row.is_null(){continue;}
                     let s=|k:&str|row[k].as_str().unwrap_or("");
                     println!("{} · {} · {} · {} [{}]  {}\n{}",s("at"),s("pilot"),s("role"),s("kind"),s("status"),s("id"),s("text"));
                 }
                 for key in ["window_note","context_note"]{
-                    if let Some(note)=item[key].as_str(){println!("[{note}]");}
+                    if let Some(note)=item[key].as_str().filter(|s|*s!=UNVERIFIED){println!("[{note}]");}
                 }
                 if v["blind"]!=true && item["message"]["role"]=="user" && item["reply"].is_null(){
                     println!("[no verified final reply · {}]",item["reply_status"].as_str().unwrap_or("unknown"));
