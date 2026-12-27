@@ -16,6 +16,14 @@ pub struct SearchOpts { pub queries: Vec<String>, pub scope: String, pub tool: O
 impl Default for SearchOpts { fn default() -> Self { Self { queries: Vec::new(), scope: "tools".into(), tool: None, kind: None, date_from: None, date_to: None, series: None, history: false, view: "compact".into(), k: 8, per_doc: 2, check_stale: true, record_telemetry: false, mode: "lexical".into() } } }
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchRow { pub id: String, pub doc: String, pub title: String, pub file: String, pub lstart: i64, pub lend: i64, pub pos: String, pub scope: String, pub tool: String, pub kind: String, pub date: String, pub series: String, pub excerpt: String, pub verdict: String, pub chosen: String, pub outcome: String, pub supersedes: String, pub extends: String, pub superseded_by: String, #[serde(skip_serializing_if="Option::is_none")] pub record_status: Option<&'static str>, #[serde(skip_serializing_if="Option::is_none")] pub preview: Option<evidence::Preview>, #[serde(skip_serializing_if="Option::is_none")] pub document_end: Option<evidence::Preview>, #[serde(skip_serializing_if="Vec::is_empty")] pub amendments: Vec<evidence::Preview> }
+impl SearchRow {
+    // A short name identifies a section for display, not an ordinary file.
+    // Keep author-defined IDs across volumes and separate messages within a log.
+    fn group(&self) -> (&str, Option<&str>) {
+        let ordinary = matches!(self.scope.as_str(), "tools" | "proposals");
+        (&self.doc, ordinary.then_some(self.file.as_str()))
+    }
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub rows: Vec<SearchRow>, pub total: usize, pub stale: Option<String>, pub view: String, pub mode: String,
@@ -179,7 +187,8 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     if opts.queries.is_empty() {return Err("query must not be empty".into());}
     if !matches!(opts.mode.as_str(), "lexical" | "vector" | "hybrid") { return Err("mode must be lexical, vector or hybrid".into()); }
     if opts.queries.len() > 32 || opts.queries.iter().any(|q| q.len() > 8192) { return Err("search supports up to 32 queries, each up to 8192 bytes".into()); }
-    let (k, per_doc) = (opts.k.clamp(1, 60), opts.per_doc.clamp(1, 5));
+    let k = opts.k.clamp(1, 60);
+    let per_doc = if opts.view == "spine" { 1 } else { opts.per_doc.clamp(1, 5) };
     let lim = (k * 25).max(200);
     let state_con = (opts.scope != "books").then(|| store::open_ro(&cfg.index_path())).transpose()?;
     let books_con = if !cfg.books.is_empty() && (opts.scope=="books" || (opts.scope=="all" && cfg.books_index_path().is_file())) {
@@ -258,11 +267,11 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
                     else {
                         let mut records=records.into_iter();
                         if let Some(best)=records.next(){
-                            if hits.iter().take(k).map(|r|&r.doc).collect::<HashSet<_>>().len()==k {
-                                displaced=Some(hits[k-1].doc.clone());hits.insert(k-1,best);
-                                if let Some(next)=records.find(|r| !hits[..k].iter().any(|h|h.doc==r.doc) && Some(r.doc.as_str())!=displaced.as_deref()){
-                                    more_record=Some(next.doc.clone());
-                                    if !hits.iter().any(|h|h.doc==next.doc) { hits.push(next); }
+                            if hits.iter().take(k).map(SearchRow::group).collect::<HashSet<_>>().len()==k {
+                                displaced=Some(hits[k-1].file.clone());hits.insert(k-1,best);
+                                if let Some(next)=records.find(|r| !hits[..=k].iter().any(|h|h.group()==r.group())){
+                                    more_record=Some(next.file.clone());
+                                    if !hits.iter().any(|h|h.group()==next.group()) { hits.push(next); }
                                 }
                             }
                         }
@@ -281,7 +290,7 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     let mut records=HashMap::new();
     let mut current=|row:&SearchRow| row.record_status.is_none() || records.entry(row.file.clone()).or_insert_with(||
         state_con.as_ref().and_then(|db|evidence::verified(cfg,db,&row.file,"record"))).is_some();
-    let (mut seen, mut doc_cnt, mut merged, mut curs) = (HashSet::new(), HashMap::<String, usize>::new(), Vec::new(), vec![0; lists.len()]);
+    let (mut seen, mut doc_cnt, mut merged, mut curs) = (HashSet::new(), HashMap::new(), Vec::new(), vec![0; lists.len()]);
     loop {
         let mut moved = false;
         for (qi, list) in lists.iter().enumerate() {
@@ -290,13 +299,13 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
                 if !seen.insert((row.file.as_str(),row.id.as_str())) { continue; }
                 if merged.len() < k {
                     if !current(row) {continue;}
-                    let c = doc_cnt.entry(row.doc.clone()).or_insert(0);
+                    let c = doc_cnt.entry(row.group()).or_insert(0);
                     if *c < per_doc {
                         *c += 1;
                         merged.push((qi,row));
                         break;
                     }
-                } else if (more || next_view.is_none()) && !doc_cnt.contains_key(&row.doc) {
+                } else if (more || next_view.is_none()) && !doc_cnt.contains_key(&row.group()) {
                     if more { additional.push((qi,row)); break; }
                     if opts.view=="compact" && current(row) { next_view=Some("more"); }
                 }
@@ -306,18 +315,21 @@ pub fn search(cfg: &Config, opts: &SearchOpts) -> Result<SearchResult, String> {
     }
     if more {
         let anchor=opts.date_to.as_deref().and_then(crate::domain::shapes::parse_day).unwrap_or_else(||chrono::Local::now().date_naive());
-        let held=displaced.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
-        let extra=more_record.and_then(|id|additional.iter().find(|r|r.1.doc==id).copied());
+        let held=displaced.and_then(|file|additional.iter().find(|r|r.1.file==file).copied());
+        let extra=more_record.and_then(|file|additional.iter().find(|r|r.1.file==file).copied());
         merged=evidence::additional(additional,anchor,k,&mut current);
         if let Some(row)=held.filter(|r|current(r.1)){
-            merged.retain(|t|t.1.doc!=row.1.doc);merged.insert(0,row);merged.truncate(k);
+            merged.retain(|t|t.1.group()!=row.1.group());merged.insert(0,row);merged.truncate(k);
         }
         if let Some(row)=extra.filter(|r|current(r.1)){
-            if !merged.iter().any(|t|t.1.doc==row.1.doc){
+            if !merged.iter().any(|t|t.1.group()==row.1.group()){
                 if merged.len()==k { merged.pop(); }
                 merged.push(row);
             }
         }
+    }
+    if opts.view == "spine" {
+        merged.sort_by_key(|(_, row)| (&row.date, &row.file));
     }
     if records.values().any(Option::is_none) {
         stale=Some(format!("{}record changed or unavailable, run plug index --full",stale.map(|s|format!("{s}, ")).unwrap_or_default()));
@@ -376,16 +388,12 @@ pub fn format_rows(res: &SearchResult) -> String {
     }
     if res.view=="more" {lines.push("Additional documents. Keep the first results. This is the last pass for these parameters.".into());}
     if res.view == "spine" {
-        let mut sorted = res.rows.clone();
-        sorted.sort_by(|a, b| a.date.cmp(&b.date).then(a.file.cmp(&b.file)));
-        let mut seen = HashSet::new();
-        for r in sorted {
-            if !seen.insert(r.doc.clone()) { continue; }
+        for r in &res.rows {
             let core: String = (if !r.verdict.is_empty() { &r.verdict } else { &r.excerpt }).chars().take(68).collect();
             let mut tail = String::new();
             if !r.chosen.is_empty() { tail.push_str(&format!(" | chosen: {}", r.chosen.chars().take(64).collect::<String>())); }
             if !r.outcome.is_empty() { tail.push_str(&format!(" | outcome: {}", r.outcome.chars().take(32).collect::<String>())); }
-            append_pointers(&mut tail, &r);
+            append_pointers(&mut tail, r);
             lines.push(format!("{} | {} [{}] | {}{}", if r.date.is_empty() { "----------" } else { &r.date }, r.file, r.tool, core, tail));
         }
         lines.push(format!("spine showing {}/{}", res.rows.len(), res.total));

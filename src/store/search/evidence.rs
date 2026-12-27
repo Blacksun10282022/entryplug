@@ -14,7 +14,7 @@ pub(super) fn additional(rows: Vec<(usize,&SearchRow)>, anchor: NaiveDate, k:usi
     }).collect();
     ranked.sort_by_key(|r| r.0);
     let mut docs=std::collections::HashSet::new();
-    ranked.into_iter().map(|(_,r)|r).filter(|(_,row)|docs.insert(&row.doc) && current(row)).take(k).collect()
+    ranked.into_iter().map(|(_,r)|r).filter(|(_,row)|docs.insert(row.group()) && current(row)).take(k).collect()
 }
 
 #[derive(Debug,Clone,Serialize)]

@@ -95,6 +95,72 @@ fn pointers_leave_unknown_files_and_user_additions_alone() {
 }
 
 #[test]
+fn same_stem_files_keep_their_ids_but_get_separate_search_slots() {
+    use std::collections::BTreeSet;
+    let p = Project::new("corpus: library");
+    let files = ["east", "north", "south", "west"].map(|part| format!("self/memory/{part}/README.md"));
+    for file in &files {
+        p.write(file, "atlasproject");
+    }
+    // A shared source ID still unites different corpus volumes, even when
+    // that ID also happens to be a local file's display name.
+    for volume in ["one", "two"] {
+        p.write(&format!("library/{volume}.md"), "---\nid: README\n---\natlasproject\n");
+    }
+    let stats = p.run(&["index"]);
+    assert!(stats.contains("total 5 docs / 6 chunks"), "{stats}");
+    let expected: BTreeSet<_> = files.into_iter().collect();
+    let page = |view, k| {
+        p.json(&["search", "atlasproject", "--scope", "memory", "--view", view, "-k", k, "--json"])
+    };
+    let paths = |v: &Value| {
+        v["rows"].as_array().unwrap().iter().map(|row| {
+            assert_eq!(row["doc"], "README");
+            assert_eq!(row["id"], "README#1");
+            row["file"].as_str().unwrap().to_owned()
+        }).collect::<BTreeSet<_>>()
+    };
+    let first = page("compact", "2");
+    assert_eq!(first["next_view"], "more");
+    let a = paths(&first);
+    let b = paths(&page("more", "2"));
+    assert!(a.is_disjoint(&b));
+    assert_eq!(a.union(&b).cloned().collect::<BTreeSet<_>>(), expected);
+    for view in ["compact", "spine"] {
+        let result = page(view, "8");
+        assert_eq!(paths(&result), expected);
+        assert!(result.get("next_view").is_none());
+    }
+    let all = p.json(&["search", "atlasproject", "--scope", "all", "--per-doc", "1", "--json"]);
+    assert_eq!(all["rows"].as_array().unwrap().len(), 5);
+    assert!(all.get("next_view").is_none());
+}
+
+#[test]
+fn spine_spends_one_slot_per_file_and_matches_the_text_timeline() {
+    let p = Project::new("");
+    for day in [2, 1] {
+        p.write(&format!("self/records/2026-01-0{day}-dock.md"),
+                "---\nkind: decision\nsituation: daymarker\nchosen: daymarker\n---\n## Basis\ndaymarker\n");
+    }
+    p.run(&["index"]);
+    let args = ["search", "daymarker", "--view", "spine", "-k", "2"];
+    let one = p.run(&[&args[..], &["--date-to", "2026-01-01"]].concat());
+    assert!(one.trim_end().ends_with("spine showing 1/2"), "{one}");
+    let text = p.run(&args);
+    let result = p.json(&[&args[..], &["--json"]].concat());
+    let rows = result["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["date"], "2026-01-01");
+    assert_eq!(rows[1]["date"], "2026-01-02");
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(text.trim_end().ends_with("spine showing 2/4"), "{text}");
+    for (line, row) in text.lines().zip(rows) {
+        assert!(line.contains(row["file"].as_str().unwrap()));
+    }
+}
+
+#[test]
 fn clients_can_reuse_generated_keys_and_see_hot_changes() {
     let p = Project::new("memory: ./shared/notes/\nindex_md: shelf/current.md");
     let path = "shared/notes/limits/choice.MD";

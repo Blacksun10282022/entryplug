@@ -39,13 +39,17 @@ pub fn is_v2_schema(con: &Connection) -> bool {
     con.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get::<_, String>(0)).is_ok_and(|v| v == SCHEMA_VERSION)
 }
 
+// Same key as SearchRow::group. Keep counts index-only on each post-edit refresh.
+const DOCUMENT_GROUP: &str = "doc, CASE WHEN scope IN ('tools','proposals') THEN file END";
+
 pub fn create_chunk_indexes(con: &Connection) -> Result<(), String> {
-    con.execute_batch(
+    con.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file);
          CREATE INDEX IF NOT EXISTS idx_chunks_scope_tool_kind ON chunks(scope, tool, kind);
-         CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc);
+         CREATE INDEX IF NOT EXISTS idx_chunks_group ON chunks({DOCUMENT_GROUP});
+         DROP INDEX IF EXISTS idx_chunks_doc;
          CREATE INDEX IF NOT EXISTS idx_chunks_date ON chunks(date);",
-    ).map_err(|e| e.to_string())
+    )).map_err(|e| e.to_string())
 }
 
 pub fn init_schema(con: &Connection, include_state_tables: bool, with_indexes: bool) -> Result<(), String> {

@@ -243,7 +243,8 @@ fn resolve_supersedes(con:&Connection) -> rusqlite::Result<()> {
 }
 
 fn update_meta_counts(con: &Connection) -> Result<(usize, usize), String> {
-    let docs: i64 = con.query_row("SELECT COUNT(DISTINCT doc) FROM chunks", [], |r| r.get(0)).unwrap_or(0);
+    let sql = format!("SELECT count(*) FROM (SELECT DISTINCT {} FROM chunks)", store::DOCUMENT_GROUP);
+    let docs: i64 = con.query_row(&sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let chunks: i64 = con.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0)).unwrap_or(0);
     for (k, v) in [("docs_count", docs.to_string()), ("chunks_count", chunks.to_string()), ("built_at", util::now_iso()), ("engine_version", util::VERSION.into())] {
         con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)", params![k, v]).map_err(|e| e.to_string())?;
