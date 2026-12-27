@@ -79,13 +79,21 @@ fn envelope<'a>(s:&'a str,names:&[&str])->Option<(&'a str,&'a str)> {
     if !names.contains(&name){return None}
     let open=format!("<{name}");
     let close=format!("</{name}>");
-    let mut depth=1;
+    // Claude pastes can repeat the opening ID in the closing tag.
+    // Match it at the current nesting level. A mismatched ID cannot release a quote.
+    let mut stack=vec![head];
     for (i,_) in body.match_indices('<') {
-        if let Some(rest)=body[i..].strip_prefix(&close) {
-            depth-=1;
-            if depth==0 {return Some((&body[..i],rest))}
-        } else if body[i..].strip_prefix(&open).is_some_and(|r|r.starts_with(['>',' ','\t','\r','\n'])) {
-            depth+=1;
+        let here=&body[i..];
+        let matched=here.strip_prefix(&close).or_else(||{
+            if name!="pasted_content" {return None;}
+            here.strip_prefix("</")?.strip_prefix(*stack.last()?)?.strip_prefix('>')
+        });
+        if let Some(rest)=matched {
+            stack.pop();
+            if stack.is_empty(){return Some((&body[..i],rest))}
+        } else if here.strip_prefix(&open).is_some_and(|r|r.starts_with(['>',' ','\t','\r','\n'])) {
+            if stack.len()>=64 {break;}
+            if let Some((inner,_))=here[1..].split_once('>'){stack.push(inner);}
         }
     }
     // An unterminated wrapper does not prove that any of its text is outside.
