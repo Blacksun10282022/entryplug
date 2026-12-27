@@ -20,6 +20,10 @@ fn content(v:&Value,owner:bool)->String {
         } else {None}
     }).collect::<Vec<_>>().join("\n")
 }
+pub(super) fn has_text(p:&Value)->bool {
+    let text=content(p.get("content").or_else(||p.get("message")).unwrap_or(&p["text"]),true);
+    !text.trim().is_empty() && !harness(&text)
+}
 fn tag<'a>(s:&'a str,name:&str)->Option<&'a str>{
     s.split_once(&format!("<{name}>")).and_then(|(_,x)|x.split_once(&format!("</{name}>"))).map(|(t,_)|t.trim())
 }

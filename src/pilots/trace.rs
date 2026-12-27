@@ -4,6 +4,7 @@ mod files;
 mod lineage;
 mod mask;
 mod parse;
+mod scope;
 mod sources;
 
 pub use mask::mask_sensitive;
@@ -40,6 +41,8 @@ CREATE TABLE IF NOT EXISTS trace_checks(pilot TEXT PRIMARY KEY, report TEXT NOT 
 struct Cursor {
     offset: u64, anchor:String, line:u64, session:String, turn:String, parent:String,
     automation:bool, ordinal:u64, gaps:usize, seen:usize, stamp:String, outside:bool, nested:bool, segment:u64,
+    // Older Codex rollouts omit turn directories. Once provided, each new turn must prove its scope.
+    scoped:bool, turn_cwd:bool, awaiting_cwd:bool,
     // An event can precede a richer response item in the same rollout.
     pending:String, last:String, automated_parent:bool,
     // Persist only row IDs and the normalized digest, never unmasked transcripts.
@@ -64,6 +67,7 @@ struct Archive<'a> {
     db:&'a Connection,
     stats:TraceStats, days:BTreeSet<String>, coverage:Coverage,
     dry:bool, fixture:bool, legacy:Option<std::path::PathBuf>,
+    recheck:Option<std::collections::HashSet<String>>,
 }
 
 fn safe_id(raw:&str)->String {
@@ -91,7 +95,7 @@ impl Archive<'_> {
     fn insert(&mut self, pilot:&str, c:&mut Cursor, row:&parse::Row, source:&str, mirror:Option<&str>)->Fallible<String>{
         // A stop marker cannot establish who asked across a workspace boundary.
         let kind=if row.role!="assistant" {row.kind} else if c.automated_parent || c.automation {"automation"}
-            else if pilot!="codex" && c.parent.is_empty() {"unattributed"} else {row.kind};
+            else if c.parent.is_empty() && (pilot!="codex" || c.segment!=0) {"unattributed"} else {row.kind};
         if let Some(id)=mirror {
             // A richer item confirms the existing event, including one from an earlier sync.
             // Preserve the original identity, ordinal and links to the owner's prompt.
@@ -163,6 +167,12 @@ impl Archive<'_> {
         c.ordinal+=1;
         c.seen+=1;
         if row.at.is_empty() { c.gaps+=1; }
+        if pilot=="codex" && self.recheck.as_mut().is_some_and(|old|old.remove(&id)) && !self.dry {
+            // A rejected segment may previously have owned an in-scope reply.
+            self.db.prepare_cached("UPDATE messages SET ordinal=?,turn_id=?,parent_id=?,
+                kind=CASE WHEN ?='unattributed' THEN 'unattributed' ELSE kind END WHERE id=?")?
+                .execute(params![c.ordinal,c.turn,parent,kind,id])?;
+        }
         let added=if self.dry {
             !self.db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?
         } else {
@@ -210,13 +220,20 @@ impl Archive<'_> {
 
     fn report(&self,pilot:&str)->Fallible<()>{
         if self.dry {return Ok(())}
-        let total:i64=self.db.query_row("SELECT count(*) FROM messages WHERE pilot=?",[pilot],|r|r.get(0))?;
+        let (total,breaks):(i64,i64)=self.db.query_row(
+            "SELECT count(*), count(*) FILTER(WHERE kind='scope_break') FROM messages WHERE pilot=?",
+            [pilot],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let v=&self.coverage;
         let gaps=v.gaps + v.partial;
-        let report=json!({"name":pilot,"messages":total,"gaps":gaps,
-            "verified":v.checked>=total as usize && total>0 && gaps==0 && !self.fixture,
+        let mut report=json!({"name":pilot,"messages":total,"gaps":gaps,
+            "verified":v.checked>=total as usize && total>breaks && gaps==0 && !self.fixture,
             "sources":v.sources,"checked_messages":v.checked,"skipped_children":v.children,
             "database_sessions":v.database,"partial_lines":v.partial,"checked_at":util::now_iso()});
+        if pilot=="codex" && !self.fixture {
+            report["turn_scope"]=json!(1);
+            report["scope_breaks"]=json!(breaks);
+            report["quarantined"]=json!(scope::quarantined(self.db)?);
+        }
         self.db.execute("INSERT OR REPLACE INTO trace_checks VALUES(?,?)",params![pilot,report.to_string()])?;
         Ok(())
     }
@@ -277,7 +294,7 @@ fn run(cfg:&Config,root:&Path,filter:&str,dry:bool,fixtures:Option<String>)->Fal
         db
     };
     let legacy=fixtures.as_ref().and_then(|_|cfg.logs_dir()).filter(|p|p.file_name().is_some_and(|n|n=="logs"));
-    let mut a=Archive{db:&db,stats:TraceStats::default(),days:BTreeSet::new(),coverage:Coverage::default(),dry,fixture:fixtures.is_some(),legacy};
+    let mut a=Archive{db:&db,stats:TraceStats::default(),days:BTreeSet::new(),coverage:Coverage::default(),dry,fixture:fixtures.is_some(),legacy,recheck:None};
     if !dry {
         db.execute_batch("BEGIN IMMEDIATE")?;
         if upgrade_links {db.execute_batch("ALTER TABLE trace_links ADD COLUMN parent BLOB;

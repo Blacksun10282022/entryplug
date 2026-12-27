@@ -1,5 +1,5 @@
 //! Native discovery uses canonical project metadata, never a substring of message text.
-use super::{files, parse, safe_id, util, Archive, Cursor, Fallible};
+use super::{files, parse, safe_id, scope, util, Archive, Cursor, Fallible};
 use files::Session;
 use chrono::{DateTime,Utc};
 use rusqlite::{Connection,OpenFlags,OptionalExtension};
@@ -22,6 +22,7 @@ pub(super) fn norm(s:&str)->String {
         if s.as_bytes().get(2)==Some(&b':') && s.starts_with('/') {s.remove(0);}
     }
     let p=s.trim_start_matches("//?/").trim_end_matches('/');
+    if p.is_empty() && s.starts_with('/') {return "/".into()}
     if cfg!(windows) || p.as_bytes().get(1)==Some(&b':'){p.to_lowercase()} else {p.to_string()}
 }
 
@@ -65,7 +66,9 @@ pub(super) fn native(a:&mut Archive<'_>,pilot:&str,root:&str)->Fallible<()>{
         }
         "codex"=>{
             let base=std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(||home.join(".codex"));
-            codex(a,&base,root)?
+            scope::start(a)?;
+            codex(a,&base,root)?;
+            scope::finish(a)?
         }
         _=>agy(a,&home.join(".gemini"),root)?
     }
@@ -78,6 +81,7 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
     let existing:HashSet<String>=paths.iter().map(|p|norm(&util::posix_str(p))).collect();
     let state=base.join("state_5.sqlite");
     let mut mapped=HashSet::new();
+    let mut fallback=Vec::new();
     if state.is_file(){
         let result=(||->Fallible<()>{
             let db=native_db(&state)?;
@@ -85,7 +89,6 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
                 column(&db,"threads","source","''")?,column(&db,"threads","thread_source","''")?);
             let mut q=db.prepare(&query)?;
             let mut rows=q.query([])?;
-            let mut history=None;
             while let Some(row)=rows.next()?{
                 let cwd:String=row.get(2)?;
                 let id:String=row.get(0)?;
@@ -102,10 +105,7 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
                         mapped.insert(p);
                     }
                 } else {
-                    if history.is_none(){history=native_db(&base.join("thread_history_1.sqlite")).ok();}
-                    if let Some(h)=&history {
-                        history_rows(a,h,&id,root,job)?;
-                    }else{a.coverage.gaps+=1}
+                    fallback.push((id,job));
                 }
             }
             Ok(())
@@ -120,12 +120,31 @@ fn codex(a:&mut Archive<'_>,base:&Path,root:&str)->Fallible<()>{
     for p in paths{
         if !mapped.contains(&norm(&util::posix_str(&p))) {files::ingest(a,"codex",&p,root,Session::Unknown,false)?;}
     }
+    // A moved rollout can still be discovered above. Its workspace boundary
+    // must be known before considering a projection with only thread metadata.
+    if !fallback.is_empty() {
+        let Ok(history)=native_db(&base.join("thread_history_1.sqlite")) else {
+            a.coverage.gaps+=fallback.len();return Ok(())
+        };
+        for (id,job) in fallback {
+            if let Err(e)=history_rows(a,&history,&id,root,job) {
+                if !matches!(e.downcast_ref::<rusqlite::Error>(),Some(_)){return Err(e)}
+                a.coverage.gaps+=1;
+            }
+        }
+    }
     Ok(())
 }
 
 fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->Fallible<()>{
     let key=util::sha256_hex(format!("codex-db\0{root}\0{id}").as_bytes());
     a.coverage.database+=1;
+    if a.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages WHERE pilot='codex' AND session=?
+        AND kind='scope_break' AND source NOT LIKE 'thread_history_1.sqlite#%')")?
+        .query_row([safe_id(id)],|r|r.get::<_,bool>(0))? {
+        a.coverage.gaps+=1;return Ok(())
+    }
+    let cwd=if column(db,"thread_turns","cwd","")?=="cwd" {"t.cwd"}else{"NULL"};
     // Completing or cancelling a turn need not append an item or move the projection cursor.
     let stamp=db.prepare_cached("SELECT next_rollout_ordinal, next_rollout_byte_offset, items_revision,
             items_revision_byte_offset,(SELECT group_concat(turn_id||':'||coalesce(status,'')) FROM
@@ -135,15 +154,15 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
             r.get_ref(0)?,r.get_ref(1)?,r.get_ref(2)?,r.get_ref(3)?,r.get_ref(4)?,job))).optional().ok().flatten())
         .map(|s|util::sha256_hex(s.as_bytes())).unwrap_or_default();
     let prev=a.cursor(&key)?;
-    if !stamp.is_empty() && prev.stamp==stamp {
+    if cwd=="NULL" && !prev.turn_cwd && prev.scoped && a.recheck.is_none() && !stamp.is_empty() && prev.stamp==stamp {
         a.coverage.sources+=1;a.coverage.checked+=prev.seen;a.coverage.gaps+=prev.gaps;
         return Ok(())
     }
-    let mut c=Cursor{session:safe_id(id),automation:job,stamp,..Cursor::default()};
-    let mut q=db.prepare_cached("SELECT i.item_json,i.turn_id,i.rollout_ordinal,i.created_at_ms,i.item_id,t.status
+    let mut c=Cursor{session:safe_id(id),automation:job,stamp,scoped:true,..Cursor::default()};
+    let mut q=db.prepare_cached(&format!("SELECT i.item_json,i.turn_id,i.rollout_ordinal,i.created_at_ms,i.item_id,t.status,{cwd}
         FROM thread_items i LEFT JOIN thread_turns t ON t.thread_id=i.thread_id AND t.turn_id=i.turn_id
         WHERE i.thread_id=? AND i.item_type IN ('userMessage','agentMessage','user_message','agent_message')
-        ORDER BY i.rollout_ordinal")?;
+        ORDER BY i.rollout_ordinal"))?;
     let mut rows=q.query([id])?;
     while let Some(r)=rows.next()?{
         let body:String=r.get(0)?;
@@ -151,9 +170,21 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
         if !p.is_object(){c.gaps+=1;continue}
         let turn=safe_id(&r.get::<_,String>(1)?);
         let first=turn!=c.turn;
-        if first {c.begin(turn);}
         c.line=r.get(2)?;
         let at=DateTime::<Utc>::from_timestamp_millis(r.get(3)?).map(|t|t.to_rfc3339()).unwrap_or_default();
+        let locator=format!("thread_history_1.sqlite#{}:{}",c.session,c.line);
+        if first || p.get("cwd").is_some() {
+            let directory=r.get::<_,Option<String>>(6)?;
+            let explicit=p.get("cwd").map(|v|v.as_str().unwrap_or(""));
+            c.turn_cwd|=cwd!="NULL" || explicit.is_some();
+            let verified=directory.as_deref().or(explicit);
+            let local=verified.map_or(!c.turn_cwd,|s|norm(s)==root) && explicit.is_none_or(|s|norm(s)==root);
+            if c.turn_cwd && verified.is_none_or(str::is_empty){c.gaps+=1;}
+            if !local && !c.outside {scope::leave(a,&mut c,&locator,&turn,&parse::date(&at))?;}
+            if first || c.outside==local {c.begin(turn);}
+            c.outside=!local;
+        }
+        if c.outside {continue}
         p["id"]=Value::String(r.get(4)?);
         // A projection may lack either its assistant item or the turn row.
         // Propagate turn evidence once, or an explicit item stop when it is
@@ -164,7 +195,6 @@ fn history_rows(a:&mut Archive<'_>,db:&Connection,id:&str,root:&str,job:bool)->F
         if let Some(s)=state {p["status"]=Value::String(s);}
         let status=parse::status(parse::field(&p,"status"));
         if (settle && status!="unknown") || closing_item {a.finish_turn("codex",&c,&c.turn,status,&parse::date(&at))?;}
-        let locator=format!("thread_history_1.sqlite#{}:{}",c.session,c.line);
         parse::consume(a,"codex",&mut c,&json!({"payload":p,"timestamp":at}),&locator)?;
     }
     a.stats.files_scanned+=1;

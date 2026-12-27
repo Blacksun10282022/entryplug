@@ -1,4 +1,4 @@
-use super::{lineage::Links, parse, safe_id, sources, util, Archive, Cursor, Fallible};
+use super::{lineage::Links, parse, safe_id, scope, sources, util, Archive, Cursor, Fallible};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -22,11 +22,16 @@ fn anchor(f:&mut File,end:u64)->std::io::Result<String>{
 fn disposable_codex(b:&[u8])->bool{
     let Ok(s)=std::str::from_utf8(b.get(..b.len().min(512)).unwrap_or(b)) else{return false};
     let s=s.trim_start();
-    s.contains(r#""type":"compacted","payload":{"#) || s.split_once(r#""payload":{"type":""#).is_some_and(|(_,t)|{
+    // Only use a canonical top-level tag. Nested examples in turn metadata
+    // must never make the outer workspace change look disposable.
+    let Some(s)=s.strip_prefix(r#"{"type":""#).or_else(||s.strip_prefix(r#"{"timestamp":""#)
+        .and_then(|s|s.split_once('"')).and_then(|(_,s)|s.strip_prefix(r#","type":""#))) else{return false};
+    s.starts_with(r#"compacted","payload":{"#) || ["response_item","event_msg"].iter().any(|kind|
+        s.strip_prefix(kind).and_then(|s|s.strip_prefix(r#"","payload":{"type":""#)).is_some_and(|t|{
         ["reasoning\"","function_call\"","function_call_output\"","custom_tool_call","token_count\"",
          "item_completed\"","item_started\"","web_search_call\"","image_generation_call\"","mcp_tool_call","exec_command_"]
         .iter().any(|p|t.starts_with(p))
-    })
+    }))
 }
 
 enum Record { Json(Value), Skip, Malformed, Incomplete, End }
@@ -73,7 +78,8 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     if pilot=="antigravity" && mismatch && c.seen>0 {
         return Err("ambiguous Antigravity session cursor; keep this archive and run trace backfill in a fresh workspace".into())
     }
-    let same=!mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
+    let codex=pilot=="codex" && !root.is_empty();
+    let same=(!codex || c.scoped && a.recheck.is_none()) && !mismatch && c.offset>0 && length>=c.offset && (length!=c.offset || stamp==c.stamp)
         && anchor(&mut file,c.offset)?==c.anchor;
     if same && length==c.offset {
         a.coverage.sources+=1;a.coverage.checked+=c.seen;a.coverage.gaps+=c.gaps;
@@ -81,12 +87,13 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
     }
     let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("");
     if !same {
-        c=Cursor{session:known.map(safe_id).unwrap_or_else(||if root.is_empty(){key.clone()}else{safe_id(stem)}),automation:job,..Cursor::default()};
+        c=Cursor{session:known.map(safe_id).unwrap_or_else(||if root.is_empty(){key.clone()}else{safe_id(stem)}),automation:job,scoped:codex,..Cursor::default()};
     }
     file.seek(SeekFrom::Start(c.offset))?;
     let mut rd=BufReader::with_capacity(128*1024,Read::by_ref(&mut file).take(length-c.offset));
     let mut buf=Vec::new();
     let mut trusted=if same {!c.outside} else {root.is_empty() || mapped};
+    let mut admitted=same || mapped;
     let links=Links(hex::decode(&key)?);
     if pilot=="claude-code" {links.begin(a,same,c.segment)?;}
     let name=safe_id(stem);
@@ -98,11 +105,13 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             Record::Incomplete=>{if trusted || c.seen>0 {a.coverage.partial+=1;}break}
             _=>{c.offset+=n;c.line+=1;}
         }
+        let locator=format!("{name}.jsonl#L{}",c.line);
         let v=match item{
             Record::Json(v)=>v,
             Record::Malformed=>{
                 c.gaps+=1;
-                if matches!(pilot,"claude-code"|"antigravity") && !root.is_empty() {
+                if !root.is_empty() {
+                    if codex && trusted {scope::leave(a,&mut c,&locator,"","")?;}
                     c.segment=c.line;
                     trusted=false;c.begin(String::new());
                 }
@@ -119,13 +128,18 @@ pub(super) fn ingest(a:&mut Archive<'_>,pilot:&str,path:&Path,root:&str,session:
             let id=parse::field(p,"id");
             if !id.is_empty(){
                 if known.is_some_and(|k|k!=id){a.coverage.gaps+=1;return Ok(())}
+                if codex && admitted && safe_id(id)!=c.session {a.coverage.gaps+=1;return Ok(())}
                 c.session=safe_id(id);
             }
             if parse::is_child(p){a.coverage.children+=1;return Ok(())}
             c.automation|=parse::is_job(parse::field(p,"source")) || parse::is_job(parse::field(p,"thread_source"));
-            trusted=true;
+            if !admitted {trusted=true;}
+            admitted=true;
         }
-        let locator=format!("{name}.jsonl#L{}",c.line);
+        if codex {
+            if !admitted {return Ok(())}
+            if !scope::allows(a,&mut c,&v,root,&locator,&mut trusted)? {continue}
+        }
         if pilot=="claude-code" {
             links.consume(a,&mut c,&v,&locator,root,&mut trusted)?;
             if !trusted {continue}
