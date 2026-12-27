@@ -144,6 +144,12 @@ pub fn build_report(cfg: &Config) -> StatusReport {
 pub fn run(cfg: &Config, emit: Option<&str>, as_json: bool) -> i32 {
     // Resuming a private conversation must not probe the Base or inject due records and topics.
     if let Some(call)=emit.and_then(|_|pilots::detect_and_parse_stdin(&util::read_stdin_if_piped())) {
+        // Generated startup commands carry the installation root. A moved or
+        // nested workspace must not receive that project's boot information.
+        if config::find_root(call.cwd.as_deref().map(Path::new)).ok().as_ref()!=Some(&cfg.root) {
+            if call.pilot==PilotKind::Antigravity {println!("{{}}");}
+            return 0;
+        }
         if let Some(note)=crate::gates::privacy(cfg,&call,"") {
             let armed=check_sortie(cfg).0 && pilots::precommit_hook_ok(&pilots::precommit_path(&cfg.root)) && check_worktree(cfg).0;
             let brief=if armed {note.into()} else {format!("PATTERN ORANGE — check local protections. {note}")};

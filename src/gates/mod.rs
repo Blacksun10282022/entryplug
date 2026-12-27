@@ -1,4 +1,4 @@
-use crate::{config::{self, load_from_hint as load_cfg_from_hint, Config}, domain::{quotes, shapes}, pilots::{self, HookCall, PilotKind}, store::{self, index, telemetry}, util};
+use crate::{config::{self, Config}, domain::{quotes, shapes}, pilots::{self, HookCall, PilotKind}, store::{self, index, telemetry}, util};
 use regex::Regex;
 use serde_json::json;
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, time::{Instant, SystemTime, UNIX_EPOCH}};
@@ -8,6 +8,12 @@ mod shell;
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "apply_patch"];
 
 fn agy_empty(p: PilotKind) -> i32 { if p == PilotKind::Antigravity { println!("{{}}"); } 0 }
+
+// Route automatic context, capture and state by the host workspace. An
+// inherited CLI override must not silently select another conversation store.
+fn load_cfg_from_hint(cwd:Option<&str>) -> Result<Config,String> {
+    config::load(&config::find_root(cwd.map(Path::new))?)
+}
 
 // Session controls never share the pin, its expiry or the repository switch.
 // Only prompt events may change them. A turn ID is not a conversation.
@@ -63,17 +69,28 @@ fn check_worktree_lock(cfg: &Config, call: &HookCall) -> Option<String> {
 pub fn run_pretool() -> i32 {
     let t0 = Instant::now();
     let Some(call) = pilots::detect_and_parse_stdin(&util::read_stdin_if_piped()) else { return 0 };
-    let Ok(cfg) = load_cfg_from_hint(call.cwd.as_deref()) else { return 0 };
-    let quiet=cfg.plug_off() || privacy(&cfg,&call,"").is_some();
+    let active=load_cfg_from_hint(call.cwd.as_deref()).ok();
+    // Retain existing denials for a PLUG_ROOT project even if the tool is
+    // running outside it. No prompts, stamps, pins or telemetry go there.
+    if let Some(root)=std::env::var("PLUG_ROOT").ok().filter(|s|!s.trim().is_empty()) {
+        if let Ok(other)=config::load(Path::new(&root)) {
+            if active.as_ref().is_none_or(|c|c.root!=other.root) && deny_tool(other,&call,t0,false) {return 0;}
+        }
+    }
+    if let Some(cfg)=active {deny_tool(cfg,&call,t0,true);}
+    0
+}
+fn deny_tool(cfg:Config,call:&HookCall,t0:Instant,active:bool)->bool {
+    let quiet=!active || cfg.plug_off() || privacy(&cfg,call,"").is_some();
     let log=|event:&str,detail:&str,rule:&str| if !quiet {
         telemetry::log_span(&cfg,event,detail,call.pilot.name(),"",call.session_id.as_deref(),Some(rule),Some(t0.elapsed().as_secs_f64()*1000.0),None);
     };
-    if let Some(category) = check_worktree_lock(&cfg, &call) {
+    if let Some(category) = check_worktree_lock(&cfg, call) {
         let reason=format!("berserk lock: protected path [{category}] — use a proposal for owner review");
         log("gate_deny",&category,"berserk_lock");
-        println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
+        println!("{}", pilots::format_deny(call.pilot, &reason)); return true;
     }
-    util::stamp_hook(&cfg.hooks_dir(), "outbound");
+    if active {util::stamp_hook(&cfg.hooks_dir(), "outbound");}
     let target_text = call.command.clone().unwrap_or_else(|| serde_json::to_string(&call.raw_args).unwrap_or_default());
     let mut excepted = false;
     for (i,rule) in cfg.outbound.iter().enumerate() {
@@ -86,12 +103,12 @@ pub fn run_pretool() -> i32 {
             let hint = if rule.except.trim().is_empty() { "" } else { " · this rule's `except` in plug.yaml names the one whole-command shape it lets through" };
             let reason=format!("sortie lock: matched outbound rule #{} — outward actions need the owner's own hands{hint}",i+1);
             log("gate_deny",&format!("outbound/{}",i+1),"sortie_lock");
-            println!("{}", pilots::format_deny(call.pilot, &reason)); return 0;
+            println!("{}", pilots::format_deny(call.pilot, &reason)); return true;
         }
     }
-    if !quiet && EDIT_TOOLS.contains(&call.tool_name.as_str()) { pin::edit(&cfg, &call, false); }
+    if !quiet && EDIT_TOOLS.contains(&call.tool_name.as_str()) { pin::edit(&cfg, call, false); }
     if excepted {log("gate_allow","shell","sortie_except")} else {log("gate_allow",&call.tool_name,"allow")}
-    0
+    false
 }
 
 fn verify_record_quotes_fast(cfg: &Config, body: &str) -> (usize, Vec<String>) {

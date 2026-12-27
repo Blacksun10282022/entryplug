@@ -101,8 +101,14 @@ pub fn detect_and_parse_stdin(raw: &str) -> Option<HookCall> {
         collect_file_paths(&args, &mut file_paths);
         return Some(HookCall { pilot: PilotKind::Antigravity, tool_name, command, file_paths, raw_args: args, cwd, prompt: None, event_name: jstr(&val, "hookEventName").unwrap_or("PreToolUse").into(), transcript_path, session_id, conversation, tool_id, failed });
     }
+    // Resume can omit both the rollout path and turn ID. The host environment
+    // may identify the client, but must never supply a missing session ID.
+    let codex_session=match transcript_path.as_deref().filter(|s| !s.is_empty()) {
+        Some(path)=>path.rsplit(['/', '\\']).next().unwrap_or("").starts_with("rollout-"),
+        None=>conversation.as_deref().is_some_and(|id|std::env::var("CODEX_THREAD_ID").as_deref()==Ok(id)),
+    };
     let pilot = if obj.contains_key("hookEventName") || obj.contains_key("workspacePaths") || obj.contains_key("conversationId") { PilotKind::Antigravity }
-        else if obj.contains_key("turn_id") || transcript_path.as_deref().is_some_and(|p| p.rsplit(['/', '\\']).next().unwrap_or("").starts_with("rollout-")) { PilotKind::Codex } else { PilotKind::ClaudeCode };
+        else if obj.contains_key("turn_id") || codex_session { PilotKind::Codex } else { PilotKind::ClaudeCode };
     let (tool_name, args) = (jstr(&val, "tool_name").unwrap_or("").to_string(), val.get("tool_input").cloned().unwrap_or_else(|| json!({})));
     let (command, mut file_paths) = (jstr(&args, "command").map(String::from), Vec::new());
     collect_file_paths(&args, &mut file_paths);
