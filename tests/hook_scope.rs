@@ -17,11 +17,14 @@ impl Fixture {
         Self(dir)
     }
     fn call(&self,args:&[&str],event:Value,vars:&[(&str,&str)])->String {
+        self.raw(args,&event.to_string(),vars)
+    }
+    fn raw(&self,args:&[&str],event:&str,vars:&[(&str,&str)])->String {
         let mut child=Command::new(env!("CARGO_BIN_EXE_plug")).args(args).current_dir(&self.0)
             .env_remove("PLUG_ROOT").env_remove("CODEX_THREAD_ID").env_remove("ENTRYPLUG_BLIND_TICKET").env_remove("KB_APPROVE")
             .env("HOME",&self.0).env("USERPROFILE",&self.0).env("CODEX_HOME",&self.0)
             .envs(vars.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        writeln!(child.stdin.take().unwrap(),"{event}").unwrap();
+        child.stdin.take().unwrap().write_all(event.as_bytes()).unwrap();
         let out=child.wait_with_output().unwrap();
         assert!(out.status.success() || args.contains(&"--json"));
         String::from_utf8(out.stdout).unwrap().trim().into()
@@ -50,6 +53,21 @@ fn boot_matches_the_project_in_the_event_and_manual_status_stays_explicit() {
         }
     }
     assert!(f.call(&["--root",project.to_str().unwrap(),"status","--json"],json!({"cwd":f.0}),&[]).contains("layers"));
+}
+
+#[test]
+fn a_missing_or_incomplete_hook_payload_cannot_publish_another_project() {
+    let f=Fixture::new();
+    let path=f.0.join("sample 库");
+    let root=path.to_str().unwrap();
+    let encoded=hex::encode(root.as_bytes());
+    for raw in ["","null","{","{}","[]"] {
+        for client in ["claude-code","codex","antigravity"] {
+            let text=f.raw(&["--root",root,"status","--emit",client],raw,&[]);
+            assert!(text.is_empty() || text=="{}","unexpected startup from {client}");
+        }
+        assert!(f.raw(&["--root-hex",&encoded,"status","--emit"],raw,&[]).is_empty());
+    }
 }
 
 #[test]
