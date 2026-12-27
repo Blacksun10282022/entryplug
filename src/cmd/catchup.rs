@@ -7,6 +7,7 @@ pub fn schema()->Value{
     json!({"name":"catchup","description":"Read the local native transcript, grouped by owner turn. Includes source IDs, time and reply status. Use id for a quoted passage, full for verbatim text. No implicit sync. Filter by comma-separated pilots, literal topic in request or final reply, and local time [since,before). Blind returns owner messages only. Check unverified_followup in the source session. A contextual match cannot authorize an action.",
         "inputSchema":{"type":"object","properties":{
         "id":{"type":"string"},"session":{"type":"string"},"pilot":{"type":"string","description":"codex, claude-code, antigravity or comma-separated subset"},
+        "isolated":{"type":"boolean","description":"Only on an explicit owner request for separated history. Requires topic, session or id. Never use for handoff."},
         "topic":{"type":"string"},"blind":{"type":"boolean"},"since":{"type":"string","description":"15m, 2h, 3d or ISO time"},
         "k":{"type":"integer","minimum":1,"maximum":40},"before":{"type":"string"},"full":{"type":"boolean"}}}})
 }
@@ -104,15 +105,15 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     for (name,value) in a.as_object().into_iter().flatten() {
         let ok=match name.as_str(){
             "k"=>value.as_u64().is_some_and(|k|(1..=40).contains(&k)),
-            "full"|"blind"=>value.is_boolean(),
+            "isolated" if !owner_only=>value.is_boolean(),
+                "full"|"blind"=>value.is_boolean(),
             "pilot"|"topic"|"session"|"id"|"since"|"before"=>value.as_str().is_some_and(|s|!s.trim().is_empty() && s.len()<=1024 && !s.contains('\0')),
             _=>false,
         };
         if !ok{return Err("invalid catchup filter".into());}
     }
     let path=cfg.readable_archive()?;
-    let db=store::open_ro(&path).map_err(|_|"archive unavailable; run plug trace sync")?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN").map_err(|e|e.to_string())?;
+    let db=store::open_archive_ro(&path)?;
     let s=|k:&str|a[k].as_str().unwrap_or("");
     let (pilot,session,id,before)=(s("pilot"),s("session"),s("id"),s("before"));
     let pilots:Vec<_>=pilot.split(',').map(str::trim).collect();
@@ -124,6 +125,28 @@ pub(super) fn filtered(cfg:&Config,a:&Value,owner_only:bool)->Result<Value,Strin
     if blind && !id.is_empty(){return Err("blind mode does not accept an event id".into());}
     let full=a["full"].as_bool().unwrap_or(false);
     let k=a["k"].as_u64().unwrap_or(6).clamp(1,40) as i64;
+    if a["isolated"]==true {
+        if topic.is_empty() && id.is_empty() && session.is_empty(){return Err("isolated recall requires a topic, session or id".into());}
+        let err=|e:rusqlite::Error|e.to_string();
+        let mut q=db.prepare("SELECT m.id,m.pilot,m.session,m.at,i.role,i.kind,i.status,i.body,m.ordinal,''
+            FROM trace_isolated i JOIN messages m USING(id) JOIN trace_controls c USING(id)
+            WHERE c.isolated=1 AND c.paused=0 AND c.session=m.session AND c.pilot=m.pilot
+            AND m.kind='scope_break' AND m.body='' AND i.role IN ('user','assistant')
+            AND (?1=',,' OR instr(?1,','||m.pilot||',')) AND (?2='' OR m.session=?2)
+            AND (?3='' OR m.at<?3) AND (?4='' OR m.id=?4) AND m.at>=?5
+            AND (?6='' OR instr(lower(i.body),?6)) AND (NOT ?7 OR i.role='user')
+            ORDER BY m.at DESC,m.rowid DESC").map_err(err)?;
+        let rows=q.query_map(params![&pilot,session,&before,id,&since,&topic,blind],|r|read_row(r,full)).map_err(err)?;
+        let mut out=vec![];
+        for row in rows {
+            let row=row.map_err(err)?;
+            if cfg.is_excluded(&format!("archive-v3/{}.md",row["id"].as_str().unwrap_or(""))){continue;}
+            out.push(json!({"message":row}));
+            if out.len()>=k as usize {break;}
+        }
+        return Ok(json!({"source":"isolated","blind":blind,"turns":out,
+            "scope_note":"Separated transcript excerpts only. No implied reply pairing or permission to act."}));
+    }
     let columns="SELECT id,pilot,session,at,role,kind,status,body,ordinal,parent_id FROM messages ";
     let mut out=vec![];
     let err=|e:rusqlite::Error|e.to_string();
@@ -345,7 +368,7 @@ pub fn run(cfg:&Config,args:&[String])->i32{
         match k.as_str(){
             "--pilot"|"--since"|"--topic"|"--id"|"--before"|"--session"=>if let Some(v)=iter.next(){a[&k[2..]]=json!(v)}else{return 2},
             "-k"|"--k"=>if let Some(v)=iter.next().and_then(|v|v.parse::<u64>().ok()){a["k"]=json!(v)}else{return 2},
-            "--blind"=>a["blind"]=json!(true),"--full"=>a["full"]=json!(true),"--json"=>json_out=true,_=>{eprintln!("unknown catchup flag");return 2;}
+            "--isolated"=>a["isolated"]=json!(true),"--blind"=>a["blind"]=json!(true),"--full"=>a["full"]=json!(true),"--json"=>json_out=true,_=>{eprintln!("unknown catchup flag");return 2;}
         }
     }
     match get(cfg,&a){
@@ -367,7 +390,7 @@ pub fn run(cfg:&Config,args:&[String])->i32{
                     println!("{} · {} · {} · {} [{}]  {}\n{}",s("at"),s("pilot"),s("role"),s("kind"),s("status"),s("id"),s("text"));
                 }
                 if let Some(note)=item["window_note"].as_str(){println!("[{note}]");}
-                if v["blind"]!=true && item["message"]["role"]=="user" && item["reply"].is_null(){
+                if v["source"]!="isolated" && v["blind"]!=true && item["message"]["role"]=="user" && item["reply"].is_null(){
                     println!("[no verified final reply · {}]",item["reply_status"].as_str().unwrap_or("unknown"));
                 }
                 println!();
